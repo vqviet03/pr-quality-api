@@ -1,0 +1,25 @@
+name: api
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_USER: postgres, POSTGRES_HOST_AUTH_METHOD: trust }
+        ports: ["5433:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { global-json-file: global.json }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm i -g playwright@1.63.0 && npx playwright install --with-deps chromium
+      - run: psql -h localhost -p 5433 -U postgres -c "create role prq login password 'prq-dev-only' createdb;"
+      - run: dotnet build
+      # Tests run as root so the Linux runner sandbox (unshare + setpriv + prlimit) is exercised. Not yet verified on GitHub-hosted runners.
+      - run: sudo -E env "PATH=$PATH" NODE_PATH=$(npm root -g) dotnet test --no-build

@@ -129,8 +129,17 @@ public static class ProjectsEndpoints
         {
             await auth.RequireAsync(id, RepoAction.Configure);
             if (req.Any(s => s.Kind is not ("build" or "test" or "playwright" or "http"))) throw AppException.BadRequest("invalid_kind", "Loại kịch bản không hợp lệ.");
+            var existing = await db.Scenarios.AsNoTracking().Where(s => s.RepoId == id).ToDictionaryAsync(s => s.Id);
             db.Scenarios.RemoveRange(db.Scenarios.Where(s => s.RepoId == id));
-            db.Scenarios.AddRange(req.Select(s => new CheckScenario { Id = s.Id ?? Guid.NewGuid(), RepoId = id, Name = s.Name, Kind = s.Kind, Command = s.Command, ConfigJson = Json.Serialize(s.Config ?? new { }), CriteriaTagsJson = Json.Serialize(s.CriteriaTags), Required = s.Required, Enabled = s.Enabled }));
+            await db.SaveChangesAsync();
+            static bool IsEmpty(object? o) => o is null || Json.Serialize(o) is "{}" or "null";
+            // An empty config keeps the stored one (the read model does not expose configs to every member).
+            db.Scenarios.AddRange(req.Select(s => new CheckScenario
+            {
+                Id = s.Id ?? Guid.NewGuid(), RepoId = id, Name = s.Name, Kind = s.Kind, Command = s.Command,
+                ConfigJson = IsEmpty(s.Config) && s.Id is { } sid && existing.TryGetValue(sid, out var old) ? old.ConfigJson : Json.Serialize(s.Config ?? new { }),
+                CriteriaTagsJson = Json.Serialize(s.CriteriaTags), Required = s.Required, Enabled = s.Enabled,
+            }));
             await db.SaveChangesAsync();
             await audit.WriteAsync("repository.checks_changed", "repository", id.ToString(), new { count = req.Length }, id);
             return Ok(new { ok = true });

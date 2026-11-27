@@ -70,12 +70,14 @@ public static class RepoAnalyzer
                 var route = m.Groups[2].Value + m.Groups[4].Value + m.Groups[6].Value;
                 var line = LineOf(content, m.Index);
                 var lines = content.Split('\n');
-                var window = string.Join('\n', lines.Skip(line - 1).Take(30));
+                // The handler block ends where the next route begins (or after 20 lines).
+                var nextRoute = routeRx.Matches(content).Select(x => LineOf(content, x.Index)).Where(l => l > line).DefaultIfEmpty(line + 20).Min();
+                var window = string.Join('\n', lines.Skip(line - 1).Take(Math.Max(1, Math.Min(nextRoute - line, 20))));
                 var steps = new List<MapStep> { new($"{method} {route}", new MapSource(path, line)) };
-                var data = Regex.Match(window, @"(readFile\w*|writeFile\w*|db\.\w+|query\(|SaveChanges\w*|\.find\w*\()");
-                steps.Add(data.Success ? new MapStep($"Truy cập dữ liệu: {data.Value.TrimEnd('(')}", new MapSource(path, line + LineOf(window, data.Index) - 1))
+                var data = Regex.Match(window, @"(read(?!Body)\w*\(|write\w*\(|db\.\w+|query\(|SaveChanges\w*|\.find\w*\(|\.push\(|\.insert\w*\()");
+                steps.Add(data.Success ? new MapStep($"Truy cập dữ liệu: {data.Value.TrimEnd('(').TrimStart('.')}", new MapSource(path, line + LineOf(window, data.Index) - 1))
                     : new MapStep("Dữ liệu trong bộ nhớ hoặc không xác định", new MapSource(path, line), true));
-                var resp = Regex.Match(window, @"(res\.(json|end|writeHead|status)|Results\.\w+|return Ok)");
+                var resp = Regex.Match(window, @"(res\.(json|end|writeHead|status)|send\(res,\s*\d+|Results\.\w+|return Ok)");
                 steps.Add(resp.Success ? new MapStep($"Phản hồi: {resp.Value}", new MapSource(path, line + LineOf(window, resp.Index) - 1)) : new MapStep("Phản hồi chưa xác định", null, true));
                 apiItems.Add(new MapItem($"{method} {route}", "Điểm vào → xử lý → dữ liệu → phản hồi", [new MapSource(path, line)], steps.Any(s => s.NeedsVerification), steps));
             }

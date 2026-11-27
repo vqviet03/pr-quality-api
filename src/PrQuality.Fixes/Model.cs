@@ -38,6 +38,7 @@ public sealed class Draft
     public Guid? VerificationRunId { get; set; }
     public Guid? BeforeRunId { get; set; }
     public string? VerificationStatus { get; set; }
+    public string? VerificationSummaryJson { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 }
 

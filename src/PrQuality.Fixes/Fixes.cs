@@ -83,6 +83,7 @@ public static class FixesEndpoints
     private static object DraftDto(Draft d) => new
     {
         d.Id, d.Version, d.BaseSha, d.Origin, d.PatchHash, d.PatchText, d.CreatedAt, d.VerificationRunId, d.BeforeRunId, d.VerificationStatus,
+        verificationSummary = Json.Deserialize<object?>(d.VerificationSummaryJson, null),
         files = Json.Deserialize(d.ChangesJson, new List<FileChange>()).Select(c => new { c.Path, language = ReviewEndpoints.Lang(c.Path), diff = LineDiff.Diff(c.Before, c.After), c.Before, c.After }),
     };
 
@@ -116,7 +117,12 @@ public static class FixesEndpoints
         {
             var f = await review.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
             var (pr, a) = await ReviewEndpoints.LoadPr(f.PrId, projects, auth);
-            if (!await db.Solutions.AnyAsync(s => s.FindingId == id) && a.CanRead) await svc.ProposeAsync(f, a, pr, null, default);
+            if (!await db.Solutions.AnyAsync(s => s.FindingId == id) && a.CanRead)
+            {
+                // Concurrent first views race to create "A"; the unique (finding, label) index keeps one.
+                try { await svc.ProposeAsync(f, a, pr, null, default); }
+                catch (DbUpdateException) { db.ChangeTracker.Clear(); }
+            }
             var sols = await db.Solutions.AsNoTracking().Where(s => s.FindingId == id).OrderBy(s => s.Label).ToListAsync();
             var ids = sols.Select(s => s.Id).ToList();
             var drafts = await db.Drafts.AsNoTracking().Where(d => ids.Contains(d.SolutionId)).ToListAsync();
@@ -337,17 +343,33 @@ public static class FixesEndpoints
     }
 }
 
-/// <summary>Updates draft verification state when the "after" run completes.</summary>
-public sealed class FixRunListener(FixesDbContext db) : IRunCompletionListener
+/// <summary>
+/// Step 2 verdict once both runs finish: the draft passes when no scenario regressed versus the base commit and either
+/// a previously failing scenario now passes or the finding is a static (non-runtime) one.
+/// </summary>
+public sealed class FixRunListener(FixesDbContext db, ExecutionDbContext execution, ReviewDbContext review) : IRunCompletionListener
 {
+    private static readonly string[] Running = ["Queued", "Preparing", "Running", "Interrupted"];
+
     public async Task OnRunCompletedAsync(Run run, CancellationToken ct)
     {
-        if (run.SolutionId is not { } sid) return;
-        var d = await db.Drafts.FirstOrDefaultAsync(x => x.SolutionId == sid && x.VerificationRunId == run.Id, ct);
-        if (d is null) return;
-        d.VerificationStatus = run.Status == "Passed" ? "passed" : "failed";
-        var s = await db.Solutions.FirstAsync(x => x.Id == sid, ct);
-        if (s.CurrentVersion == d.Version) s.Status = run.Status == "Passed" ? "Verified" : "VerifyFailed";
+        var d = await db.Drafts.FirstOrDefaultAsync(x => x.VerificationRunId == run.Id || x.BeforeRunId == run.Id, ct);
+        if (d is null || d.VerificationRunId is null || d.BeforeRunId is null) return;
+        var runs = await execution.Runs.AsNoTracking().Where(r => r.Id == d.VerificationRunId || r.Id == d.BeforeRunId).ToListAsync(ct);
+        var after = runs.FirstOrDefault(r => r.Id == d.VerificationRunId); var before = runs.FirstOrDefault(r => r.Id == d.BeforeRunId);
+        if (after is null || before is null || Running.Contains(after.Status) || Running.Contains(before.Status)) return;
+        var b = Json.Deserialize(before.ResultsJson, new List<ScenarioResult>()).ToDictionary(x => x.ScenarioId, x => x.Status);
+        var a = Json.Deserialize(after.ResultsJson, new List<ScenarioResult>());
+        var regressions = a.Where(x => b.GetValueOrDefault(x.ScenarioId) == "passed" && x.Status != "passed").Select(x => x.Name).ToList();
+        var improved = a.Where(x => x.Status == "passed" && b.GetValueOrDefault(x.ScenarioId) is not null and not "passed").Select(x => x.Name).ToList();
+        var stillFailing = a.Where(x => x.Status != "passed" && b.GetValueOrDefault(x.ScenarioId) != "passed").Select(x => x.Name).ToList();
+        var s = await db.Solutions.FirstAsync(x => x.Id == d.SolutionId, ct);
+        var finding = await review.Findings.AsNoTracking().FirstAsync(x => x.Id == s.FindingId, ct);
+        var staticFinding = finding.Category != "functional";
+        var passed = after.Status != "Error" && regressions.Count == 0 && (improved.Count > 0 || staticFinding);
+        d.VerificationStatus = passed ? "passed" : "failed";
+        d.VerificationSummaryJson = Json.Serialize(new { regressions, improved, stillFailing, staticFinding });
+        if (s.CurrentVersion == d.Version) s.Status = passed ? "Verified" : "VerifyFailed";
         await db.SaveChangesAsync(ct);
     }
 }

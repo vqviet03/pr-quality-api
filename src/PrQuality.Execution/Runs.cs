@@ -177,11 +177,15 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
 
 public sealed class RunService(ExecutionDbContext db, ProjectsDbContext projects, JobQueue jobs, IClock clock)
 {
+    /// <summary>
+    /// Creates a verification run. Review-driven runs are idempotent per review run (a replayed job reuses the run);
+    /// user-initiated runs pass no key and always get a fresh run.
+    /// </summary>
     public async Task<Run> CreateAsync(Repository repo, PullRequest? pr, string sha, string version, IEnumerable<Guid> scenarioIds, string triggeredBy,
-        Guid? reviewRunId, Guid? solutionId, int? draftVersion, CancellationToken ct)
+        Guid? reviewRunId, Guid? solutionId, int? draftVersion, CancellationToken ct, string? idempotencyKey = null)
     {
         var ids = scenarioIds.ToList();
-        var key = $"run:{repo.Id}:{sha}:{version}:{string.Join(',', ids.OrderBy(x => x))}:{reviewRunId}:{solutionId}:{draftVersion}:{triggeredBy}";
+        var key = idempotencyKey ?? (reviewRunId is { } rr ? $"run:review:{rr}:{string.Join(',', ids.OrderBy(x => x))}" : $"run:{Guid.NewGuid()}");
         var run = new Run
         {
             Id = Guid.NewGuid(), OrgId = repo.OrgId, RepoId = repo.Id, PrId = pr?.Id, PrNumber = pr?.Number, HeadSha = sha, VersionLabel = version,

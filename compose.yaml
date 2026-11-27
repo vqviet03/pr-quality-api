@@ -1,0 +1,12 @@
+# Local PostgreSQL for development (port 5433). Credentials are dev-only samples.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: prq
+      POSTGRES_PASSWORD: prq-dev-only
+      POSTGRES_DB: prq
+    ports: ["5433:5432"]
+    volumes: [prq-db:/var/lib/postgresql/data]
+volumes:
+  prq-db: {}
