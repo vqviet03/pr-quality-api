@@ -27,7 +27,7 @@ Bí mật (OAuth client secret, webhook secret, token ứng dụng, API key AI) 
 ## Theo dõi
 
 - `/admin/health` (ADM-07): DB từng module, hàng đợi (đang chờ, đang chạy, thất bại 24h, tuổi job lâu nhất), AI (lượt, lỗi, p95), Runbox, máy chủ Git, dung lượng artifact; thử lại job thất bại.
-- Khi AI hoặc runner gián đoạn: dashboard và báo cáo đã lưu vẫn đọc được; job giữ trạng thái `Waiting`/retry, không mất dữ liệu.
+- Khi AI hoặc runner gián đoạn: dashboard và báo cáo đã lưu vẫn đọc được; job giữ trạng thái (`WaitingCi`, `WaitingQuota`, retry), không mất dữ liệu.
 - Hạn mức AI/runner theo tháng (ADM-04); vượt hạn mức → review chờ ("Chờ hạn mức AI").
 
 ## Sự cố thường gặp

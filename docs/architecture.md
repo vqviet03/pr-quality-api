@@ -13,7 +13,7 @@
 | Review | `review` | Lượt review, yêu cầu, phát hiện, đăng Git, thông báo, hỏi đáp | Shared, AI, Projects, Execution |
 | Fixes | `fixes` | Phương án sửa, bản nháp (patch hash), phê duyệt, thao tác Git chống trùng | Shared, Projects, Execution, Review |
 
-Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của mình; module khác đọc qua service/interface công khai, không join chéo schema. Migration là SQL thuần nhúng trong assembly (`<schema>.NNN_*.sql`), chạy theo thứ tự bằng `--migrate` và ghi lại trong `<schema>.__migrations`. `ConnectionStrings:<Module>` cho phép tách module sang DB/role riêng.
+Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của mình; module khác đọc qua service/interface công khai, không join chéo schema. Migration là SQL thuần nhúng trong assembly (`<schema>.NNN_*.sql`), chạy theo thứ tự bằng `--migrate` và ghi lại trong `<schema>.schema_version`. `ConnectionStrings:<Module>` cho phép tách module sang DB/role riêng.
 
 ## Luồng chính
 
@@ -25,11 +25,11 @@ Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của m�
 
 ## Hàng đợi job
 
-Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng `FOR UPDATE SKIP LOCKED` + lease (`Worker:LeaseSeconds`), **fencing token** tăng mỗi lần claim — kết quả từ worker hết lease bị từ chối. Handler ghi checkpoint để tiếp tục sau khi khởi động lại. Retry có backoff; giới hạn đồng thời theo tổ chức (`Worker:MaxConcurrentPerOrg`). Loại job: `review.run`, `run.verify`, `map.index`.
+Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng `FOR UPDATE SKIP LOCKED` + lease (`Worker:LeaseSeconds`), **fencing token** tăng mỗi lần claim — kết quả từ worker hết lease bị từ chối. Handler ghi checkpoint để tiếp tục sau khi khởi động lại. Retry có backoff lũy thừa (tối đa 5 phút); giới hạn đồng thời theo tổ chức (`Worker:MaxConcurrentPerOrg`). Loại job: `review.run`, `run.verify`, `map.index`.
 
 ## Quyền
 
-Thao tác trên repository = quyền Git hiện hành (hỏi máy chủ Git, cache ngắn) ∩ quyền ứng dụng theo vai trò ∩ phê duyệt ∩ chính sách nhánh. Không có quyền và không tồn tại cùng trả `404 not_found_or_forbidden`. Mọi thao tác ghi và phê duyệt ghi audit.
+Thao tác trên repository = quyền Git hiện hành (hỏi máy chủ Git, cache trong phạm vi một request) ∩ quyền ứng dụng theo vai trò ∩ phê duyệt ∩ chính sách nhánh. Không có quyền và không tồn tại cùng trả `404 not_found_or_forbidden`. Mọi thao tác ghi và phê duyệt ghi audit.
 
 ## AI
 
