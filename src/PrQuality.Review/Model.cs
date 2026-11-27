@@ -1,0 +1,143 @@
+using Microsoft.EntityFrameworkCore;
+using PrQuality.Shared.Data;
+
+namespace PrQuality.Review;
+
+public static class CriterionStatus
+{
+    public const string Passed = "passed", Failed = "failed", Unverified = "unverified", NeedsClarification = "needs_clarification", Stale = "stale";
+}
+
+public sealed class ReviewRun
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid PrId { get; set; }
+    public int PrNumber { get; set; }
+    public string HeadSha { get; set; } = "";
+    public int DescVersion { get; set; }
+    public string Trigger { get; set; } = "";
+    public string Actor { get; set; } = "";
+    /// <summary>Queued Reading Reviewing WaitingCi Verifying WaitingQuota Publishing Completed Failed Stale Cancelled</summary>
+    public string Status { get; set; } = "Queued";
+    public string? StatusDetail { get; set; }
+    public Guid? JobId { get; set; }
+    public Guid? VerificationRunId { get; set; }
+    public Guid? ReusedFromRunId { get; set; }
+    public string? Summary { get; set; }
+    public string? TestGuide { get; set; }
+    public string PlanJson { get; set; } = "[]";
+    public string AgentRunsJson { get; set; } = "[]";
+    public string? PublishedUrl { get; set; }
+    public string? PublishMarker { get; set; }
+    public bool PublishFellBack { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset? StartedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+}
+
+public sealed class Requirement
+{
+    public Guid Id { get; set; }
+    public Guid ReviewRunId { get; set; }
+    public Guid PrId { get; set; }
+    public string Code { get; set; } = "";
+    public string Text { get; set; } = "";
+    public string TextHash { get; set; } = "";
+    /// <summary>requirement | author_claim | system_evidence</summary>
+    public string Kind { get; set; } = "requirement";
+    public string Source { get; set; } = "description";
+    public string Status { get; set; } = CriterionStatus.Unverified;
+    public string? Rationale { get; set; }
+    public string EvidenceJson { get; set; } = "[]";
+    public string SourcesJson { get; set; } = "[]";
+    public bool Reused { get; set; }
+    public int Order { get; set; }
+}
+
+public sealed class Finding
+{
+    public Guid Id { get; set; }
+    public Guid ReviewRunId { get; set; }
+    public Guid PrId { get; set; }
+    public Guid RepoId { get; set; }
+    public string Code { get; set; } = "";
+    public string Title { get; set; } = "";
+    public string Summary { get; set; } = "";
+    public string? Condition { get; set; }
+    public string? Impact { get; set; }
+    /// <summary>critical | high | medium | low | info — independent from verification state.</summary>
+    public string Severity { get; set; } = "medium";
+    /// <summary>verified | unverified | needs_clarification — how strongly the finding is backed by evidence.</summary>
+    public string Verification { get; set; } = "unverified";
+    /// <summary>open | fixing | resolved | dismissed</summary>
+    public string Status { get; set; } = "open";
+    public string? FilePath { get; set; }
+    public int? Line { get; set; }
+    public int? EndLine { get; set; }
+    public string CommitSha { get; set; } = "";
+    public Guid? RequirementId { get; set; }
+    public string Category { get; set; } = "functional";
+    public string EvidenceJson { get; set; } = "[]";
+    public string SourcesJson { get; set; } = "[]";
+    public string Fingerprint { get; set; } = "";
+    public string? GitCommentId { get; set; }
+    public string? GitCommentUrl { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class AgentMessage
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public string ScopeType { get; set; } = ""; // finding | ask
+    public Guid? ScopeId { get; set; }
+    public Guid UserId { get; set; }
+    public string Role { get; set; } = "user"; // user | agent
+    public string Text { get; set; } = "";
+    public string SourcesJson { get; set; } = "[]";
+    public string? Kind { get; set; } // conclusion | hypothesis | request_change
+    public Guid? RepoId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class Notification
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid RepoId { get; set; }
+    public string Kind { get; set; } = "";
+    public string Title { get; set; } = "";
+    public string Link { get; set; } = "";
+    public string Severity { get; set; } = "info";
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class NotificationRead
+{
+    public Guid UserId { get; set; }
+    public Guid NotificationId { get; set; }
+}
+
+public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : ModuleDbContext(o)
+{
+    public override string Schema => "review";
+    public DbSet<ReviewRun> Runs => Set<ReviewRun>();
+    public DbSet<Requirement> Requirements => Set<Requirement>();
+    public DbSet<Finding> Findings => Set<Finding>();
+    public DbSet<AgentMessage> Messages => Set<AgentMessage>();
+    public DbSet<Notification> Notifications => Set<Notification>();
+    public DbSet<NotificationRead> Reads => Set<NotificationRead>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<ReviewRun>(e => { e.ToTable("review_runs"); e.HasIndex(x => new { x.PrId, x.CreatedAt }); e.Property(x => x.TestGuide).HasMaxLength(8000); e.Property(x => x.StatusDetail).HasMaxLength(2000); });
+        b.Entity<Requirement>(e => { e.ToTable("requirements"); e.HasIndex(x => x.ReviewRunId); e.Property(x => x.Text).HasMaxLength(2000); e.Property(x => x.Rationale).HasMaxLength(4000); });
+        b.Entity<Finding>(e => { e.ToTable("findings"); e.HasIndex(x => x.PrId); e.HasIndex(x => x.ReviewRunId); e.Property(x => x.Condition).HasMaxLength(4000); e.Property(x => x.Impact).HasMaxLength(4000); e.Property(x => x.GitCommentUrl).HasMaxLength(2000); });
+        b.Entity<AgentMessage>(e => { e.ToTable("agent_messages"); e.HasIndex(x => new { x.ScopeType, x.ScopeId }); });
+        b.Entity<Notification>(e => { e.ToTable("notifications"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.Link).HasMaxLength(2000); });
+        b.Entity<NotificationRead>(e => { e.ToTable("notification_reads"); e.HasKey(x => new { x.UserId, x.NotificationId }); });
+        base.OnModelCreating(b);
+    }
+}

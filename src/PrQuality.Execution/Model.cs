@@ -1,0 +1,148 @@
+using Microsoft.EntityFrameworkCore;
+using PrQuality.Shared.Data;
+
+namespace PrQuality.Execution;
+
+public sealed class Run
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid? PrId { get; set; }
+    public int? PrNumber { get; set; }
+    public Guid? ReviewRunId { get; set; }
+    public Guid? SolutionId { get; set; }
+    public int? DraftVersion { get; set; }
+    public string Kind { get; set; } = "verify";
+    public string ScenarioIdsJson { get; set; } = "[]";
+    public string HeadSha { get; set; } = "";
+    /// <summary>Label of the code version under test: commit short sha, or draft label (e.g. "A·v2").</summary>
+    public string VersionLabel { get; set; } = "";
+    public string Status { get; set; } = "Queued"; // Queued Preparing Running Passed Failed Error Cancelled Interrupted
+    public string TriggeredBy { get; set; } = "";
+    public Guid? JobId { get; set; }
+    public string? RunnerId { get; set; }
+    public string? Error { get; set; }
+    public string ResultsJson { get; set; } = "[]";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset? StartedAt { get; set; }
+    public DateTimeOffset? EndedAt { get; set; }
+}
+
+public sealed class RunLog
+{
+    public long Id { get; set; }
+    public Guid RunId { get; set; }
+    public string Source { get; set; } = "system"; // browser | stdout | stderr | http | system
+    public string Level { get; set; } = "info";    // debug | info | warn | error
+    public string Scenario { get; set; } = "";
+    public string Text { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class Artifact
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid? RunId { get; set; }
+    public Guid? SessionId { get; set; }
+    public string Kind { get; set; } = ""; // screenshot | trace | log | console
+    public string Name { get; set; } = "";
+    public string StorageKey { get; set; } = "";
+    public string ContentType { get; set; } = "";
+    public long Size { get; set; }
+    public string CommitSha { get; set; } = "";
+    public string VersionLabel { get; set; } = "";
+    public DateTimeOffset? ExpiresAt { get; set; }
+    public DateTimeOffset? DeletedAt { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class RunnerPool
+{
+    public Guid Id { get; set; }
+    public string Name { get; set; } = "";
+    public string Kind { get; set; } = "server"; // server | local-agent | enterprise
+    public string Region { get; set; } = "";
+    public int Capacity { get; set; }
+    public string Status { get; set; } = "online";
+    public string ContractVersion { get; set; } = "runner/v1";
+    public DateTimeOffset LastHeartbeat { get; set; }
+}
+
+public sealed class RunboxSession
+{
+    public Guid Id { get; set; }
+    public string Code { get; set; } = "";
+    public Guid OrgId { get; set; }
+    public Guid OwnerUserId { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid PrId { get; set; }
+    public int PrNumber { get; set; }
+    public string CommitSha { get; set; } = "";
+    public Guid? SolutionId { get; set; }
+    public string? SolutionLabel { get; set; }
+    public int? DraftVersion { get; set; }
+    public int WorkspaceVersion { get; set; } = 1;
+    public string Status { get; set; } = "Starting"; // Starting Ready Restarting Failed Ended
+    public string? EndReason { get; set; }
+    public string SettingsJson { get; set; } = "{}";
+    public string ToolsJson { get; set; } = "[]";
+    public long LastSeq { get; set; }
+    public string? RunnerId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset LastHeartbeat { get; set; }
+    public DateTimeOffset? EndedAt { get; set; }
+}
+
+public sealed class RunboxEvent
+{
+    public Guid SessionId { get; set; }
+    public long Seq { get; set; }
+    public string Channel { get; set; } = ""; // chat | activity | env
+    public int Version { get; set; }
+    public string Type { get; set; } = "";
+    public string PayloadJson { get; set; } = "{}";
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class RunboxChange
+{
+    public Guid Id { get; set; }
+    public Guid SessionId { get; set; }
+    public string Code { get; set; } = "";
+    public string Kind { get; set; } = "code"; // code | test | mock | fixture | request
+    public string Title { get; set; } = "";
+    public string ChangesJson { get; set; } = "[]";
+    public string? RequestJson { get; set; }
+    public string Status { get; set; } = "Proposed"; // Proposed Applied Reverted Discarded
+    public string ProposedBy { get; set; } = "agent";
+    public int? AppliedVersion { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) : ModuleDbContext(o)
+{
+    public override string Schema => "execution";
+    public DbSet<Run> Runs => Set<Run>();
+    public DbSet<RunLog> Logs => Set<RunLog>();
+    public DbSet<Artifact> Artifacts => Set<Artifact>();
+    public DbSet<RunnerPool> Pools => Set<RunnerPool>();
+    public DbSet<RunboxSession> Sessions => Set<RunboxSession>();
+    public DbSet<RunboxEvent> Events => Set<RunboxEvent>();
+    public DbSet<RunboxChange> Changes => Set<RunboxChange>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<Run>(e => { e.ToTable("runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.HasIndex(x => x.PrId); });
+        b.Entity<RunLog>(e => { e.ToTable("run_logs"); e.Property(x => x.Id).UseIdentityAlwaysColumn(); e.HasIndex(x => new { x.RunId, x.Id }); });
+        b.Entity<Artifact>(e => { e.ToTable("artifacts"); e.HasIndex(x => x.RunId); e.HasIndex(x => x.ExpiresAt); });
+        b.Entity<RunnerPool>(e => e.ToTable("runner_pools"));
+        b.Entity<RunboxSession>(e => { e.ToTable("runbox_sessions"); e.HasIndex(x => new { x.Status, x.ExpiresAt }); e.HasIndex(x => x.Code).IsUnique(); });
+        b.Entity<RunboxEvent>(e => { e.ToTable("runbox_events"); e.HasKey(x => new { x.SessionId, x.Seq }); });
+        b.Entity<RunboxChange>(e => { e.ToTable("runbox_changes"); e.HasIndex(x => x.SessionId); });
+        base.OnModelCreating(b);
+    }
+}

@@ -1,0 +1,174 @@
+using System.Text.RegularExpressions;
+using PrQuality.AI;
+using PrQuality.Shared;
+using PrQuality.Shared.Text;
+
+namespace PrQuality.Review;
+
+public sealed record ReaderContext(string Title, string Body);
+public sealed record ExtractedRequirement(string Text, string Kind, string Source);
+public sealed record ReaderOutput(string Summary, List<ExtractedRequirement> Requirements, string? TestGuide);
+
+public sealed record ReviewFile(string Path, string? Before, string? After);
+public sealed record ReviewerContext(List<(string Code, string Text)> Requirements, List<ReviewFile> Files);
+public sealed record SourceRef(string Path, int Line, int? EndLine = null, string? Sha = null);
+public sealed record Verdict(string Code, string Status, string Rationale, List<SourceRef> Sources);
+public sealed record ProposedFinding(string Title, string Summary, string Severity, string Category, string? Path, int? Line, string? RequirementCode, string? Condition, string? Impact, string Verification);
+public sealed record ReviewerOutput(string Summary, List<Verdict> Verdicts, List<ProposedFinding> Findings);
+
+public sealed record PlannerScenario(Guid Id, string Name, string Kind, string[] Tags);
+public sealed record PlannerContext(List<(string Code, string Text, string Status)> Requirements, List<PlannerScenario> Scenarios);
+public sealed record PlanItem(string Code, List<Guid> ScenarioIds, string? Note);
+public sealed record PlannerOutput(List<PlanItem> Plan);
+
+public sealed record ExplainContext(string Question, string? FindingTitle, string? FindingSummary, string? Condition, string? Impact, string? Verification,
+    List<SourceRef> Sources, List<string> EvidenceLines, List<(string Title, string Text, List<SourceRef> Sources)> Knowledge);
+public sealed record ExplainOutput(string Answer, string Kind, List<SourceRef> Sources, bool RequestChange);
+
+public sealed class PrReaderFixture : IFixtureResponder
+{
+    public string Role => AgentRole.PrReader.Name;
+
+    public static ReaderOutput Read(ReaderContext c)
+    {
+        string section = "description";
+        var reqs = new List<ExtractedRequirement>();
+        var guide = new List<string>();
+        var summary = new List<string>();
+        foreach (var raw in c.Body.Replace("\r", "").Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0) continue;
+            var heading = Regex.Match(line, @"^(#{1,6}\s*|\*\*)(.+?)(\*\*)?:?$");
+            if (heading.Success && (line.StartsWith('#') || line.StartsWith("**")))
+            {
+                var h = heading.Groups[2].Value.ToLowerInvariant();
+                section = Regex.IsMatch(h, "tiêu chí|acceptance|nghiệm thu|yêu cầu|criteria") ? "acceptance"
+                    : Regex.IsMatch(h, "hướng dẫn|how to test|testing|kiểm thử") ? "test"
+                    : Regex.IsMatch(h, "ghi chú|note|tác giả|author") ? "notes" : "description";
+                continue;
+            }
+            var item = Regex.Match(line, @"^(?:[-*+]|\d+[.)])\s+(\[( |x|X)\]\s+)?(.+)$");
+            var text = item.Success ? item.Groups[3].Value.Trim() : line;
+            var isChecked = item.Groups[2].Value is "x" or "X";
+            switch (section)
+            {
+                case "acceptance" when item.Success:
+                    reqs.Add(new ExtractedRequirement(text, "requirement", "acceptance"));
+                    if (isChecked) reqs.Add(new ExtractedRequirement($"Tác giả đánh dấu đã đạt: {text}", "author_claim", "acceptance"));
+                    break;
+                case "test": guide.Add(line); break;
+                case "notes": reqs.Add(new ExtractedRequirement(text, "author_claim", "notes")); break;
+                default:
+                    if (item.Success && section == "description") reqs.Add(new ExtractedRequirement(text, "requirement", "description"));
+                    else summary.Add(text);
+                    break;
+            }
+        }
+        if (!reqs.Any(r => r.Kind == "requirement"))
+            reqs.Add(new ExtractedRequirement("PR chưa nêu tiêu chí nghiệm thu rõ ràng — cần tác giả bổ sung", "requirement", "system"));
+        return new ReaderOutput(summary.Count > 0 ? string.Join(" ", summary) : c.Title, reqs, guide.Count > 0 ? string.Join("\n", guide) : null);
+    }
+
+    public string Respond(ModelRequest r) => Json.Serialize(Read((ReaderContext)r.Context!));
+}
+
+public sealed class ReviewerFixture : IFixtureResponder
+{
+    public string Role => AgentRole.Reviewer.Name;
+    private static readonly Regex Debug = new(@"console\.(log|debug)\(|\bdebugger;|^\s*print\(", RegexOptions.Compiled);
+    private static readonly Regex Vague = new(@"\b(tốt|nhanh|đẹp|ổn|hợp lý|mượt)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static ReviewerOutput Review(ReviewerContext c)
+    {
+        var findings = new List<ProposedFinding>();
+        var verdicts = new List<Verdict>();
+        var debugHits = new List<SourceRef>();
+        foreach (var f in c.Files)
+        {
+            foreach (var l in LineDiff.Diff(f.Before, f.After).Where(l => l.Kind == "add"))
+            {
+                if (Debug.IsMatch(l.Text)) debugHits.Add(new SourceRef(f.Path, l.NewLine!.Value));
+                if (Regex.IsMatch(l.Text, @"\b(TODO|FIXME)\b"))
+                    findings.Add(new ProposedFinding($"Còn TODO trong {Path.GetFileName(f.Path)}", l.Text.Trim(), "info", "maintainability", f.Path, l.NewLine, null, "Dòng mới thêm có ghi chú TODO/FIXME.", "Việc dang dở có thể bị quên sau khi merge.", "verified"));
+            }
+        }
+        var logReq = c.Requirements.FirstOrDefault(r => Regex.IsMatch(r.Text, @"\blog\b", RegexOptions.IgnoreCase));
+        foreach (var hit in debugHits)
+            findings.Add(new ProposedFinding($"Log debug dư thừa trong {Path.GetFileName(hit.Path)}", $"Dòng {hit.Line} gọi console.log khi chạy thật.", logReq.Code is null ? "low" : "medium", "hygiene",
+                hit.Path, hit.Line, logReq.Code, "Mỗi lần thao tác, mã ghi log debug ra console của trình duyệt.", "Lộ dữ liệu nội bộ trên console và gây nhiễu khi theo dõi lỗi.", "verified"));
+
+        foreach (var (code, text) in c.Requirements)
+        {
+            var sources = Locate(text, c.Files);
+            if (logReq.Code == code)
+                verdicts.Add(debugHits.Count > 0
+                    ? new Verdict(code, CriterionStatus.Failed, $"Diff thêm {debugHits.Count} lời gọi log debug.", debugHits)
+                    : new Verdict(code, CriterionStatus.Passed, "Không có lời gọi log debug mới trong diff (kiểm tra tĩnh).", sources));
+            else if (text.Length < 12 || (Vague.IsMatch(text) && !Regex.IsMatch(text, @"\d")))
+                verdicts.Add(new Verdict(code, CriterionStatus.NeedsClarification, "Tiêu chí chưa đo được — cần nêu ngưỡng hoặc hành vi cụ thể.", sources));
+            else
+                verdicts.Add(new Verdict(code, CriterionStatus.Unverified, sources.Count > 0 ? "Có mã liên quan trong diff; cần bằng chứng chạy thực tế." : "Chưa tìm thấy mã liên quan trong diff; cần bằng chứng chạy thực tế.", sources));
+        }
+        var summary = $"{c.Files.Count} file thay đổi, {c.Requirements.Count} tiêu chí, {findings.Count} phát hiện từ đọc mã.";
+        return new ReviewerOutput(summary, verdicts, findings);
+    }
+
+    /// <summary>Finds code in the changed files that matches quoted phrases or distinctive words of the requirement.</summary>
+    public static List<SourceRef> Locate(string text, List<ReviewFile> files)
+    {
+        var needles = Regex.Matches(text, "[\"“«']([^\"”»']{3,})[\"”»']").Select(m => m.Groups[1].Value).ToList();
+        needles.AddRange(Regex.Matches(text, @"(/[a-z0-9/_-]{3,}|[A-Z]{3,6}\s+/\S+)").Select(m => m.Value.Split(' ').Last()));
+        var result = new List<SourceRef>();
+        foreach (var n in needles.Distinct())
+            foreach (var f in files.Where(f => f.After is not null))
+            {
+                var lines = LineDiff.Lines(f.After);
+                for (var i = 0; i < lines.Length; i++)
+                    if (lines[i].Contains(n, StringComparison.OrdinalIgnoreCase)) { result.Add(new SourceRef(f.Path, i + 1)); break; }
+            }
+        return result.Take(5).ToList();
+    }
+
+    public string Respond(ModelRequest r) => Json.Serialize(Review((ReviewerContext)r.Context!));
+}
+
+public sealed class PlannerFixture : IFixtureResponder
+{
+    public string Role => AgentRole.VerificationPlanner.Name;
+
+    public static PlannerOutput Plan(PlannerContext c) => new(c.Requirements.Where(r => r.Status == CriterionStatus.Unverified).Select(r =>
+    {
+        var ids = c.Scenarios.Where(s => s.Tags.Any(t => r.Text.Contains(t, StringComparison.OrdinalIgnoreCase))).Select(s => s.Id).ToList();
+        return new PlanItem(r.Code, ids, ids.Count > 0 ? null : $"Chưa có kịch bản kiểm thử cho \"{r.Text}\". Cần thêm kịch bản hoặc kiểm tra thủ công.");
+    }).ToList());
+
+    public string Respond(ModelRequest r) => Json.Serialize(Plan((PlannerContext)r.Context!));
+}
+
+public sealed class ExplainerFixture : IFixtureResponder
+{
+    public string Role => AgentRole.Explainer.Name;
+
+    public string Respond(ModelRequest r)
+    {
+        var c = (ExplainContext)r.Context!;
+        var q = c.Question.ToLowerInvariant();
+        var change = Regex.IsMatch(q, "cách khác|phương án|đổi cách|thay vì|giải pháp khác|another way");
+        if (c.FindingTitle is not null)
+        {
+            var verified = c.Verification == "verified";
+            var answer = change
+                ? "Đã ghi nhận yêu cầu đổi cách sửa. Một phương án mới sẽ được tạo với định danh riêng để so sánh trong tab Giải pháp."
+                : $"{c.FindingTitle}. Điều kiện: {c.Condition ?? "chưa xác định"}. Tác động: {c.Impact ?? "chưa xác định"}." +
+                  (c.EvidenceLines.Count > 0 ? $" Bằng chứng: {c.EvidenceLines[0]}" : " Chưa có bằng chứng chạy thực tế.") +
+                  (verified ? "" : " Đây là giả thuyết, cần kiểm chứng thêm.");
+            return Json.Serialize(new ExplainOutput(answer, change ? "request_change" : verified ? "conclusion" : "hypothesis", c.Sources, change));
+        }
+        var words = Regex.Matches(q, @"[\p{L}\d/._-]{3,}").Select(m => m.Value).ToHashSet();
+        var hits = c.Knowledge.Select(k => (k, score: words.Count(w => (k.Title + " " + k.Text).Contains(w, StringComparison.OrdinalIgnoreCase)))).Where(x => x.score > 0).OrderByDescending(x => x.score).Take(3).ToList();
+        if (hits.Count == 0) return Json.Serialize(new ExplainOutput("Chưa tìm thấy thông tin liên quan trong dữ liệu bạn có quyền xem. Hãy hỏi cụ thể hơn (tên file, route, PR).", "hypothesis", [], false));
+        var text = string.Join(" ", hits.Select(h => $"{h.k.Title}: {h.k.Text}."));
+        return Json.Serialize(new ExplainOutput(text, hits.All(h => h.k.Sources.Count > 0) ? "conclusion" : "hypothesis", hits.SelectMany(h => h.k.Sources).Take(6).ToList(), false));
+    }
+}

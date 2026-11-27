@@ -1,0 +1,67 @@
+using PrQuality.Access;
+using PrQuality.Shared.Text;
+
+namespace PrQuality.Projects.Git;
+
+public sealed record GitCapabilities(bool Login, bool Api, bool Webhook, bool Review, bool InlineComments, bool Checks, bool DraftPullRequests)
+{
+    public Dictionary<string, bool> ToMap() => new()
+    {
+        ["login"] = Login, ["api"] = Api, ["webhook"] = Webhook, ["review"] = Review,
+        ["inlineComments"] = InlineComments, ["checks"] = Checks, ["draftPullRequests"] = DraftPullRequests,
+    };
+}
+
+public sealed record GitRepoRef(string Owner, string Name)
+{
+    public string FullName => $"{Owner}/{Name}";
+}
+
+public sealed record GitPullInfo(int Number, string Title, string Body, string AuthorId, string AuthorLogin, string? AuthorName,
+    string HeadBranch, string BaseBranch, string HeadSha, string BaseSha, string State, bool Draft,
+    DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string HtmlUrl, string[] Labels);
+
+public sealed record GitChangedFile(string Path, string Status, int Additions, int Deletions, string? Patch);
+public sealed record GitCheckRun(string Name, string Status, string? Conclusion, string? DetailsUrl, string? ConfigHash, DateTimeOffset? CompletedAt, string? Summary);
+public sealed record GitInlineComment(string Path, int Line, string Body);
+public sealed record GitPostedComment(string Id, string Url, string? Path, int? Line);
+public sealed record GitReviewResult(string? ReviewId, string? ReviewUrl, List<GitPostedComment> Comments, bool InlineFellBackToSummary);
+public sealed record GitBranchPolicy(bool Exists, bool Protected, bool AllowForcePush, string? HeadSha);
+public sealed record GitWriteResult(string Sha, string Url, int? PullNumber);
+public sealed record GitRepoSummary(string Owner, string Name, string DefaultBranch, string Permission);
+
+/// <summary>
+/// Git server adapter boundary. Every write takes a marker/idempotency key so callers can
+/// reconcile after an interrupted send instead of posting twice.
+/// </summary>
+public interface IGitHost
+{
+    string Kind { get; }
+    Task<GitCapabilities> ProbeAsync(GitServer server, CancellationToken ct);
+    /// <summary>Current permission of the user (by their own token) on the repo: admin|write|read|null.</summary>
+    Task<string?> GetPermissionAsync(GitServer server, GitIdentity identity, GitRepoRef repo, CancellationToken ct);
+    Task<List<GitRepoSummary>> ListUserReposAsync(GitServer server, GitIdentity identity, CancellationToken ct);
+    Task<List<GitPullInfo>> ListOpenPullsAsync(GitServer server, GitRepoRef repo, CancellationToken ct);
+    Task<GitPullInfo?> GetPullAsync(GitServer server, GitRepoRef repo, int number, CancellationToken ct);
+    Task<List<GitChangedFile>> GetPullFilesAsync(GitServer server, GitRepoRef repo, int number, CancellationToken ct);
+    Task<string?> GetFileAsync(GitServer server, GitRepoRef repo, string sha, string path, CancellationToken ct);
+    Task<List<string>> GetTreeAsync(GitServer server, GitRepoRef repo, string sha, CancellationToken ct);
+    Task<string?> GetBranchHeadAsync(GitServer server, GitRepoRef repo, string branch, CancellationToken ct);
+    Task<List<GitCheckRun>> GetCheckRunsAsync(GitServer server, GitRepoRef repo, string sha, CancellationToken ct);
+    Task<List<GitPostedComment>> FindCommentsByMarkerAsync(GitServer server, GitRepoRef repo, int number, string marker, CancellationToken ct);
+    Task<GitReviewResult> PostReviewAsync(GitServer server, GitRepoRef repo, int number, string commitSha, string summary, IReadOnlyList<GitInlineComment> inline, string marker, CancellationToken ct);
+    Task<GitBranchPolicy> GetBranchPolicyAsync(GitServer server, GitRepoRef repo, string branch, CancellationToken ct);
+    Task<GitWriteResult> CommitAsync(GitServer server, GitRepoRef repo, string branch, string expectedHeadSha, IReadOnlyList<FileChange> changes, string message, bool amend, CancellationToken ct);
+    Task<GitWriteResult?> FindPullByHeadAsync(GitServer server, GitRepoRef repo, string headBranch, CancellationToken ct);
+    Task<GitWriteResult> CreateDraftPullAsync(GitServer server, GitRepoRef repo, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct);
+    Task<bool> EnsureWebhookAsync(GitServer server, GitRepoRef repo, string callbackUrl, string secret, CancellationToken ct);
+}
+
+public static class GitLinks
+{
+    public static string Base(GitServer s, GitRepoRef r) => s.Kind == "fake" ? $"{s.WebUrl.TrimEnd('/')}/{r.FullName}" : $"{s.WebUrl.TrimEnd('/')}/{r.FullName}";
+    public static string Pull(GitServer s, GitRepoRef r, int n) => $"{Base(s, r)}/pull/{n}";
+    public static string File(GitServer s, GitRepoRef r, string sha, string path, int? line = null, int? endLine = null) =>
+        $"{Base(s, r)}/blob/{sha}/{path}" + (line is null ? "" : $"#L{line}" + (endLine is > 0 && endLine != line ? $"-L{endLine}" : ""));
+    public static string Commit(GitServer s, GitRepoRef r, string sha) => $"{Base(s, r)}/commit/{sha}";
+}

@@ -1,0 +1,218 @@
+using System.Diagnostics;
+using Anthropic;
+using Anthropic.Models.Messages;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using PrQuality.Shared;
+using PrQuality.Shared.Data;
+
+namespace PrQuality.AI;
+
+/// <summary>Data classes an agent may send to a provider. A provider only receives classes it is approved for.</summary>
+public static class DataClass
+{
+    public const string PrText = "pr_text", Source = "source", Logs = "logs", Screenshots = "screenshots", Chat = "chat";
+}
+
+/// <summary>Agent roles with their own data scope, tool permissions and limits. Backend grants tools; prompts never do.</summary>
+public sealed record AgentRole(string Name, string PromptVersion, string[] DataClasses, string[] Tools, int MaxTokens, int MaxToolCalls, TimeSpan Timeout)
+{
+    public static readonly AgentRole PrReader = new("pr_reader", "pr-reader/v1", [DataClass.PrText], ["read_pr", "read_docs"], 4000, 4, TimeSpan.FromMinutes(2));
+    public static readonly AgentRole Reviewer = new("reviewer", "reviewer/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_diff", "read_ci"], 8000, 12, TimeSpan.FromMinutes(5));
+    public static readonly AgentRole VerificationPlanner = new("verification_planner", "planner/v1", [DataClass.PrText], ["list_scenarios"], 2000, 2, TimeSpan.FromMinutes(1));
+    public static readonly AgentRole Explainer = new("explainer", "explainer/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_report", "read_source", "read_logs"], 3000, 6, TimeSpan.FromMinutes(2));
+    public static readonly AgentRole FixProposer = new("fix_proposer", "fixer/v1", [DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_source", "write_workspace", "run_tests"], 8000, 20, TimeSpan.FromMinutes(5));
+    public static readonly AgentRole ProjectMapper = new("project_mapper", "mapper/v1", [DataClass.Source], ["read_tree", "read_source"], 6000, 30, TimeSpan.FromMinutes(5));
+    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper];
+}
+
+public sealed class AiProvider
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public string Name { get; set; } = "";
+    public string Kind { get; set; } = "fixture"; // anthropic | fixture
+    public string DefaultModel { get; set; } = "";
+    public string TaskModelsJson { get; set; } = "{}";
+    public string DataClassesJson { get; set; } = "[]";
+    public int Priority { get; set; }
+    public bool Enabled { get; set; } = true;
+    public string? ApiKeySecretRef { get; set; }
+    public decimal InputPricePerMTok { get; set; }
+    public decimal OutputPricePerMTok { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class AgentRun
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid? RepoId { get; set; }
+    public string Role { get; set; } = "";
+    public string PromptVersion { get; set; } = "";
+    public string ProviderName { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string PolicyJson { get; set; } = "{}";
+    public string SourcesJson { get; set; } = "[]";
+    public string? FallbackFrom { get; set; }
+    public long InputTokens { get; set; }
+    public long OutputTokens { get; set; }
+    public decimal CostUsd { get; set; }
+    public string Status { get; set; } = "Running";
+    public string? Error { get; set; }
+    public long DurationMs { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class AiDbContext(DbContextOptions<AiDbContext> o) : ModuleDbContext(o)
+{
+    public override string Schema => "ai";
+    public DbSet<AiProvider> Providers => Set<AiProvider>();
+    public DbSet<AgentRun> AgentRuns => Set<AgentRun>();
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<AiProvider>(e => { e.ToTable("providers"); e.HasIndex(x => new { x.OrgId, x.Name }).IsUnique(); });
+        b.Entity<AgentRun>(e => { e.ToTable("agent_runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.CostUsd).HasPrecision(12, 6); });
+        b.Entity<AiProvider>().Property(x => x.InputPricePerMTok).HasPrecision(10, 4);
+        b.Entity<AiProvider>().Property(x => x.OutputPricePerMTok).HasPrecision(10, 4);
+        base.OnModelCreating(b);
+    }
+}
+
+public sealed record ModelRequest(AgentRole Role, string Model, string System, string User, object? Context, int MaxTokens);
+public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens);
+
+public interface IModelProvider
+{
+    string Kind { get; }
+    Task<ModelResponse> CompleteAsync(AiProvider config, ModelRequest request, CancellationToken ct);
+}
+
+/// <summary>Deterministic responses for dev/test (no data leaves the server). Each role registers a responder.</summary>
+public interface IFixtureResponder
+{
+    string Role { get; }
+    string Respond(ModelRequest request);
+}
+
+public sealed class FixtureModelProvider(IEnumerable<IFixtureResponder> responders) : IModelProvider
+{
+    public string Kind => "fixture";
+    public Task<ModelResponse> CompleteAsync(AiProvider config, ModelRequest r, CancellationToken ct)
+    {
+        var responder = responders.FirstOrDefault(x => x.Role == r.Role.Name)
+            ?? throw new InvalidOperationException($"No fixture responder for {r.Role.Name}");
+        var text = responder.Respond(r);
+        return Task.FromResult(new ModelResponse(text, (r.System.Length + r.User.Length) / 4, text.Length / 4));
+    }
+}
+
+/// <summary>Claude via the official Anthropic SDK. API key comes from the secret store, never from the DB.</summary>
+public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvider
+{
+    public string Kind => "anthropic";
+
+    public async Task<ModelResponse> CompleteAsync(AiProvider config, ModelRequest r, CancellationToken ct)
+    {
+        var key = secrets.Get(config.ApiKeySecretRef) ?? throw new TransientAiException($"Missing secret {config.ApiKeySecretRef}");
+        var client = new AnthropicClient { ApiKey = key };
+        try
+        {
+            var response = await client.Messages.Create(new MessageCreateParams
+            {
+                Model = r.Model,
+                MaxTokens = r.MaxTokens,
+                System = r.System,
+                OutputConfig = new OutputConfig { Effort = Effort.Medium },
+                Messages = [new UserMessageParam { Content = r.User }],
+            }, ct);
+            if (response.StopReason == "refusal") throw new TransientAiException("Model declined the request (refusal)");
+            var text = string.Concat(response.Content.Select(b => b.Value).OfType<TextBlock>().Select(t => t.Text));
+            return new ModelResponse(text, response.Usage.InputTokens, response.Usage.OutputTokens);
+        }
+        catch (Anthropic.Exceptions.AnthropicRateLimitException ex) { throw new TransientAiException(ex.Message); }
+        catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
+        catch (HttpRequestException ex) { throw new TransientAiException(ex.Message); }
+    }
+}
+
+public sealed class TransientAiException(string message) : Exception(message);
+
+public sealed record AgentResult(string Text, Guid RunId, string Provider, string Model, bool UsedFallback);
+
+/// <summary>
+/// Runs one agent call: picks the org's providers allowed to receive the role's data classes,
+/// enforces quota/budget/timeout, falls back only to equally-approved providers, and records cost.
+/// </summary>
+public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> providers, IUsageMeter usage, IClock clock, ILogger<AgentRunner> log)
+{
+    public async Task<AgentResult> RunAsync(Guid orgId, Guid? repoId, AgentRole role, string system, string user, object? context,
+        IEnumerable<string> sources, CancellationToken ct)
+    {
+        await usage.EnsureWithinQuotaAsync(orgId, "ai_tokens", repoId, ct);
+        var configs = await db.Providers.Where(p => p.OrgId == orgId && p.Enabled).OrderBy(p => p.Priority).ToListAsync(ct);
+        var eligible = configs.Where(p => role.DataClasses.All(Json.Deserialize(p.DataClassesJson, Array.Empty<string>()).Contains)).ToList();
+        if (eligible.Count == 0)
+            throw AppException.Conflict("no_eligible_provider", $"Không có nhà cung cấp AI nào được phép nhận dữ liệu cho vai trò {role.Name}.");
+
+        string? previous = null;
+        foreach (var cfg in eligible)
+        {
+            var model = Json.Deserialize(cfg.TaskModelsJson, new Dictionary<string, string>()).GetValueOrDefault(role.Name, cfg.DefaultModel);
+            var run = new AgentRun
+            {
+                Id = Guid.NewGuid(), OrgId = orgId, RepoId = repoId, Role = role.Name, PromptVersion = role.PromptVersion,
+                ProviderName = cfg.Name, Model = model, FallbackFrom = previous, CreatedAt = clock.UtcNow,
+                PolicyJson = Json.Serialize(new { role.DataClasses, role.Tools, role.MaxTokens, role.MaxToolCalls, TimeoutSec = role.Timeout.TotalSeconds }),
+                SourcesJson = Json.Serialize(sources),
+            };
+            db.AgentRuns.Add(run);
+            await db.SaveChangesAsync(ct);
+            var impl = providers.First(p => p.Kind == cfg.Kind);
+            var sw = Stopwatch.StartNew();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(role.Timeout);
+            try
+            {
+                var res = await impl.CompleteAsync(cfg, new ModelRequest(role, model, system, user, context, role.MaxTokens), timeout.Token);
+                run.InputTokens = res.InputTokens; run.OutputTokens = res.OutputTokens;
+                run.CostUsd = (res.InputTokens * cfg.InputPricePerMTok + res.OutputTokens * cfg.OutputPricePerMTok) / 1_000_000m;
+                run.Status = "Succeeded"; run.DurationMs = sw.ElapsedMilliseconds;
+                await db.SaveChangesAsync(CancellationToken.None);
+                await usage.RecordAsync(orgId, "ai_tokens", res.InputTokens + res.OutputTokens, run.CostUsd, cfg.Name, model, repoId, run.Id, CancellationToken.None);
+                return new AgentResult(res.Text, run.Id, cfg.Name, model, previous is not null);
+            }
+            catch (Exception ex) when (ex is TransientAiException || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+            {
+                run.Status = "Failed"; run.Error = ex.Message; run.DurationMs = sw.ElapsedMilliseconds;
+                await db.SaveChangesAsync(CancellationToken.None);
+                log.LogWarning("Provider {Provider} failed for {Role}: {Error}", cfg.Name, role.Name, ex.Message);
+                previous = cfg.Name;
+            }
+        }
+        throw new TransientAiException($"Tất cả nhà cung cấp đủ điều kiện đều lỗi cho vai trò {role.Name}.");
+    }
+
+    /// <summary>Extracts the first JSON object/array from model text (models may wrap JSON in prose or fences).</summary>
+    public static T ParseJson<T>(string text, T fallback)
+    {
+        var start = text.IndexOfAny(['{', '[']);
+        var end = Math.Max(text.LastIndexOf('}'), text.LastIndexOf(']'));
+        if (start < 0 || end <= start) return fallback;
+        try { return Json.Deserialize(text[start..(end + 1)], fallback); } catch { return fallback; }
+    }
+}
+
+public static class AiRegistration
+{
+    public static IServiceCollection AddAi(this IServiceCollection s, IConfiguration config)
+    {
+        s.AddModuleDb<AiDbContext>(config, "AI");
+        s.AddScoped<IModelProvider, FixtureModelProvider>();
+        s.AddScoped<IModelProvider, AnthropicModelProvider>();
+        s.AddScoped<AgentRunner>();
+        return s;
+    }
+}

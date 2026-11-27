@@ -1,0 +1,121 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using PrQuality.Api;
+using PrQuality.Shared.Data;
+
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
+
+namespace PrQuality.Tests;
+
+/// <summary>
+/// Boots the real API against a throwaway PostgreSQL database (PRQ_TEST_PG, default localhost:5433),
+/// applies module migrations and the demo seed. Uses the fake Git server, fixture AI provider and the local sandbox runner.
+/// </summary>
+public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
+{
+    public static readonly string Admin = Environment.GetEnvironmentVariable("PRQ_TEST_PG_ADMIN") ?? "Host=localhost;Port=5433;Username=postgres;Database=postgres";
+    public readonly string Database = $"prq_test_{Guid.NewGuid():N}"[..24];
+    public string ConnectionString => $"Host=localhost;Port=5433;Database={Database};Username=prq;Password=prq-dev-only";
+    public string Root { get; } = Path.Combine(Path.GetTempPath(), "prq-tests-" + Guid.NewGuid().ToString("N")[..8]);
+
+    protected virtual Dictionary<string, string?> Overrides => new();
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseEnvironment("Development");
+        // UseSetting feeds host configuration early enough for service registration (ConfigureAppConfiguration runs too late).
+        var settings = new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = ConnectionString,
+            ["App:PublicApiUrl"] = "http://localhost",
+            ["App:FrontendUrl"] = "http://localhost",
+            ["Storage:LocalRoot"] = Path.Combine(Root, "artifacts"),
+            ["DataProtection:KeysPath"] = Path.Combine(Root, "keys"),
+            ["Runner:Root"] = Path.Combine(Root, "runner"),
+            ["Runbox:HeartbeatGraceSeconds"] = "6",
+            ["Runbox:ReaperSeconds"] = "1",
+            ["Review:CiWaitMinutes"] = "1",
+        };
+        foreach (var (k, v) in settings.Concat(Overrides)) builder.UseSetting(k, v);
+    }
+
+    public async Task InitializeAsync()
+    {
+        await using (var conn = new NpgsqlConnection(Admin))
+        {
+            await conn.OpenAsync();
+            await new NpgsqlCommand($"CREATE DATABASE {Database} OWNER prq", conn).ExecuteNonQueryAsync();
+        }
+        using var scope = Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<Migrator>().MigrateAsync();
+        await DemoSeed.RunAsync(scope.ServiceProvider);
+    }
+
+    public new async Task DisposeAsync()
+    {
+        await base.DisposeAsync();
+        NpgsqlConnection.ClearAllPools();
+        await using var conn = new NpgsqlConnection(Admin);
+        await conn.OpenAsync();
+        await new NpgsqlCommand($"DROP DATABASE IF EXISTS {Database} WITH (FORCE)", conn).ExecuteNonQueryAsync();
+        try { Directory.Delete(Root, true); } catch { }
+    }
+
+    public HttpClient Anonymous() => CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
+
+    /// <summary>Signs in through the real OAuth endpoints against the fake Git server consent page.</summary>
+    public async Task<HttpClient> LoginAsync(string login)
+    {
+        var c = Anonymous();
+        var start = await c.GetAsync($"/v1/auth/github/start?serverId={DemoSeed.FakeServerId}&returnUrl=/");
+        Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+        var consent = await c.GetStringAsync(start.Headers.Location!.PathAndQuery);
+        var href = WebUtility.HtmlDecode(Regex.Match(consent, $"data-login='{login}'[^>]*href='([^']*)'").Groups[1].Value);
+        var basePath = start.Headers.Location!.AbsolutePath[..start.Headers.Location!.AbsolutePath.LastIndexOf('/')];
+        var approve = await c.GetAsync($"{basePath}/{href}");
+        var callback = await c.GetAsync(approve.Headers.Location!.PathAndQuery);
+        Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+        c.DefaultRequestHeaders.Add("X-PRQ-CSRF", "1");
+        return c;
+    }
+}
+
+public static class Http
+{
+    public static async Task<JsonElement> Data(this HttpResponseMessage r)
+    {
+        var text = await r.Content.ReadAsStringAsync();
+        Assert.True(r.IsSuccessStatusCode, $"{(int)r.StatusCode} {r.RequestMessage?.RequestUri}: {text}");
+        return JsonDocument.Parse(text).RootElement.GetProperty("data");
+    }
+
+    public static async Task<string> ErrorCode(this HttpResponseMessage r)
+    {
+        var text = await r.Content.ReadAsStringAsync();
+        Assert.False(r.IsSuccessStatusCode, text);
+        return JsonDocument.Parse(text).RootElement.GetProperty("error").GetProperty("code").GetString()!;
+    }
+
+    public static Task<HttpResponseMessage> Post(this HttpClient c, string url, object? body = null) => c.PostAsJsonAsync(url, body ?? new { });
+    public static async Task<JsonElement> GetData(this HttpClient c, string url) => await (await c.GetAsync(url)).Data();
+
+    public static async Task<T> Eventually<T>(Func<Task<T>> probe, Func<T, bool> done, int seconds = 90)
+    {
+        var until = DateTime.UtcNow.AddSeconds(seconds);
+        T last;
+        do { last = await probe(); if (done(last)) return last; await Task.Delay(700); } while (DateTime.UtcNow < until);
+        throw new TimeoutException($"Condition not met; last value: {last}");
+    }
+}
+
+public sealed class NoWorkerFactory : ApiFactory
+{
+    protected override Dictionary<string, string?> Overrides => new() { ["Worker:Enabled"] = "false" };
+}

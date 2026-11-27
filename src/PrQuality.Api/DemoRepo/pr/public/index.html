@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <base href="/">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ees edu · Tạo bài tập</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top"><b>Ees edu</b><button class="ghost">Lưu nháp</button></header>
+  <main class="card">
+    <h1>Tạo bài tập</h1>
+    <label class="field">Tên bài tập<input id="title" value="Bài luyện tập"></label>
+    <section class="editor">
+      <div class="toolbar">
+        <button data-testid="add-question">+ Thêm câu hỏi</button>
+        <button data-testid="import">Nhập từ ngân hàng câu hỏi</button>
+        <button data-testid="add-group">+ Thêm nhóm</button>
+      </div>
+      <div id="items"></div>
+    </section>
+    <p class="hint">Đây là vùng người dùng tương tác với ứng dụng đang chạy.</p>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

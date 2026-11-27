@@ -1,0 +1,191 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using PrQuality.Access;
+using PrQuality.Projects.Git;
+using PrQuality.Shared;
+
+namespace PrQuality.Projects;
+
+/// <summary>Implemented by Review/AI: reacts to PR changes (stale marking, re-reading requirements, CI wake-up).</summary>
+public interface IPrChangeListener
+{
+    Task OnCommitChangedAsync(PullRequest pr, Repository repo, string oldSha, bool cancelOld, CancellationToken ct);
+    Task OnDescriptionChangedAsync(PullRequest pr, Repository repo, CancellationToken ct);
+    Task OnChecksUpdatedAsync(Repository repo, string sha, CancellationToken ct);
+}
+
+/// <summary>Implemented by Review/AI: queues a review run (idempotent per PR + commit + description version).</summary>
+public interface IReviewScheduler
+{
+    Task<(Guid JobId, bool Created)> ScheduleAsync(PullRequest pr, Repository repo, string trigger, string actor, CancellationToken ct);
+}
+
+public static class Glob
+{
+    public static bool Match(string pattern, string value)
+    {
+        var rx = "^" + Regex.Escape(pattern).Replace(@"\*\*/", "(.*/)?").Replace(@"\*\*", ".*").Replace(@"\*", "[^/]*").Replace(@"\?", ".") + "$";
+        return Regex.IsMatch(value, rx);
+    }
+}
+
+public sealed record SyncResult(PullRequest Pr, bool Created, bool CommitChanged, bool DescriptionChanged, string? OldSha);
+
+public sealed class PrSyncService(ProjectsDbContext db, IClock clock, IEnumerable<IPrChangeListener> listeners)
+{
+    public async Task<SyncResult> UpsertAsync(Repository repo, GitPullInfo info, bool cancelOldOnCommit, CancellationToken ct)
+    {
+        var pr = await db.Pulls.FirstOrDefaultAsync(p => p.RepoId == repo.Id && p.Number == info.Number, ct);
+        var descHash = Hashing.Sha256Hex(info.Title + "\n" + info.Body);
+        var created = pr is null;
+        string? oldSha = pr?.HeadSha;
+        var commitChanged = !created && pr!.HeadSha != info.HeadSha;
+        var descChanged = !created && pr!.DescHash != descHash;
+        pr ??= new PullRequest { Id = Guid.NewGuid(), RepoId = repo.Id, OrgId = repo.OrgId, Number = info.Number, DescVersion = 1 };
+        if (created) db.Pulls.Add(pr);
+        pr.Title = info.Title; pr.Body = info.Body; pr.AuthorGitId = info.AuthorId; pr.AuthorLogin = info.AuthorLogin; pr.AuthorName = info.AuthorName ?? pr.AuthorName;
+        pr.HeadBranch = info.HeadBranch; pr.BaseBranch = info.BaseBranch; pr.HeadSha = info.HeadSha; pr.BaseSha = info.BaseSha;
+        pr.State = info.State; pr.Draft = info.Draft; pr.LabelsJson = Json.Serialize(info.Labels); pr.HtmlUrl = info.HtmlUrl;
+        pr.CreatedAt = info.CreatedAt; pr.UpdatedAt = info.UpdatedAt; pr.SyncedAt = clock.UtcNow;
+        if (descChanged) pr.DescVersion++;
+        pr.DescHash = descHash;
+        if (created || commitChanged || descChanged)
+            db.Revisions.Add(new PrRevision
+            {
+                Id = Guid.NewGuid(), PrId = pr.Id, Kind = created ? "opened" : commitChanged ? "commit" : "description",
+                HeadSha = pr.HeadSha, DescVersion = pr.DescVersion, DescHash = descHash, Body = pr.Body, CreatedAt = clock.UtcNow,
+            });
+        await db.SaveChangesAsync(ct);
+        foreach (var l in listeners)
+        {
+            if (commitChanged) await l.OnCommitChangedAsync(pr, repo, oldSha!, cancelOldOnCommit, ct);
+            else if (descChanged) await l.OnDescriptionChangedAsync(pr, repo, ct);
+        }
+        return new SyncResult(pr, created, commitChanged, descChanged, oldSha);
+    }
+}
+
+public sealed class TriggerEvaluator
+{
+    public static (bool Match, string? Reason) Evaluate(Trigger t, string evt, PullRequest pr, string[] changedPaths, string? addedLabel)
+    {
+        if (!t.Enabled) return (false, $"Trigger \"{t.Name}\" đang tắt");
+        var events = Json.Deserialize(t.EventsJson, Array.Empty<string>());
+        if (!events.Contains(evt)) return (false, $"Sự kiện {evt} không nằm trong trigger \"{t.Name}\"");
+        var branches = Json.Deserialize(t.BranchesJson, new[] { "*" });
+        if (branches.Length > 0 && !branches.Any(b => Glob.Match(b, pr.BaseBranch))) return (false, $"Nhánh đích {pr.BaseBranch} không khớp {string.Join(", ", branches)}");
+        var labels = Json.Deserialize(t.LabelsJson, Array.Empty<string>());
+        if (evt == "labeled" && labels.Length > 0 && (addedLabel is null || !labels.Contains(addedLabel))) return (false, $"Nhãn {addedLabel} không thuộc danh sách theo dõi");
+        var paths = Json.Deserialize(t.PathsJson, Array.Empty<string>());
+        if (paths.Length > 0 && evt != "manual" && !changedPaths.Any(p => paths.Any(g => Glob.Match(g, p))))
+            return (false, $"Không có file thay đổi trong đường dẫn theo dõi ({string.Join(", ", paths)})");
+        return (true, null);
+    }
+}
+
+/// <summary>Webhook intake: HMAC verification, delivery de-duplication, PR sync and trigger evaluation.</summary>
+public sealed class WebhookProcessor(ProjectsDbContext db, AccessDbContext access, ISecretStore secrets, PrSyncService sync,
+    IEnumerable<IGitHost> hosts, IEnumerable<IReviewScheduler> schedulers, IEnumerable<IPrChangeListener> listeners, IClock clock, ILogger<WebhookProcessor> log)
+{
+    public static bool VerifySignature(string secret, byte[] body, string? header)
+    {
+        if (string.IsNullOrEmpty(header) || !header.StartsWith("sha256=")) return false;
+        var expected = "sha256=" + Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body));
+        return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(header));
+    }
+
+    public async Task<(int Status, string Outcome)> HandleHttpAsync(Guid serverId, string? deliveryId, string? evt, string? signature, byte[] body, CancellationToken ct)
+    {
+        var server = await access.GitServers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == serverId, ct);
+        if (server is null) return (404, "unknown_server");
+        var secret = secrets.Get(server.WebhookSecretRef);
+        if (secret is null || !VerifySignature(secret, body, signature)) return (401, "bad_signature");
+        if (string.IsNullOrEmpty(deliveryId) || string.IsNullOrEmpty(evt)) return (400, "missing_headers");
+        return (202, await ProcessAsync(server, deliveryId, evt, body, ct));
+    }
+
+    public async Task<string> ProcessAsync(GitServer server, string deliveryId, string evt, byte[] body, CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(body);
+        var root = doc.RootElement;
+        var action = root.TryGetProperty("action", out var a) ? a.GetString() : null;
+        var repoName = root.TryGetProperty("repository", out var r) ? r.GetProperty("full_name").GetString() : null;
+
+        // Insert first: the primary key (server, delivery) makes redelivered webhooks a no-op.
+        var inserted = await db.Database.ExecuteSqlInterpolatedAsync($@"INSERT INTO projects.webhook_deliveries (""GitServerId"",""DeliveryId"",""Event"",""Action"",""RepoFullName"",""Outcome"",""ReceivedAt"")
+VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.UtcNow}) ON CONFLICT DO NOTHING", ct);
+        if (inserted == 0) return "duplicate";
+
+        string outcome;
+        try { outcome = await RouteAsync(server, deliveryId, evt, action, repoName, root, ct); }
+        catch (Exception ex) { log.LogError(ex, "Webhook {Delivery} failed", deliveryId); outcome = "error"; await SetOutcome(server.Id, deliveryId, "error", ex.Message, ct); throw; }
+        await SetOutcome(server.Id, deliveryId, outcome, null, ct);
+        return outcome;
+    }
+
+    private Task SetOutcome(Guid serverId, string deliveryId, string outcome, string? detail, CancellationToken ct) =>
+        db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE projects.webhook_deliveries SET ""Outcome""={outcome}, ""Detail""={detail} WHERE ""GitServerId""={serverId} AND ""DeliveryId""={deliveryId}", ct);
+
+    private async Task<string> RouteAsync(GitServer server, string deliveryId, string evt, string? action, string? repoName, JsonElement root, CancellationToken ct)
+    {
+        if (repoName is null) return "ignored";
+        var parts = repoName.Split('/');
+        var repo = await db.Repos.FirstOrDefaultAsync(x => x.GitServerId == server.Id && x.Owner == parts[0] && x.Name == parts[1], ct);
+        if (repo is null || !repo.Enabled) return "repo_not_connected";
+        var host = hosts.First(h => h.Kind == server.Kind);
+        var gref = new GitRepoRef(repo.Owner, repo.Name);
+
+        if (evt == "check_run" || evt == "check_suite" || evt == "status")
+        {
+            var sha = root.TryGetProperty("check_run", out var cr) ? cr.GetProperty("head_sha").GetString() : root.TryGetProperty("sha", out var s) ? s.GetString() : null;
+            if (sha is not null) foreach (var l in listeners) await l.OnChecksUpdatedAsync(repo, sha, ct);
+            return "checks_updated";
+        }
+        if (evt != "pull_request") return "ignored";
+
+        var number = root.GetProperty("number").GetInt32();
+        var info = await host.GetPullAsync(server, gref, number, ct);
+        if (info is null) return "pull_not_found";
+        var triggers = await db.Triggers.Where(t => t.RepoId == repo.Id).ToListAsync(ct);
+        var cancelOld = triggers.Any(t => t.Enabled && t.CancelOnNewCommit);
+        var synced = await sync.UpsertAsync(repo, info, cancelOld, ct);
+        var mapped = action switch { "opened" or "reopened" or "ready_for_review" => "opened", "synchronize" => "synchronize", "edited" => "edited", "labeled" => "labeled", _ => null };
+        if (mapped is null || info.State != "open") return "synced";
+        if (mapped == "edited" && !synced.DescriptionChanged) return "synced";
+        string? label = root.TryGetProperty("label", out var lb) ? lb.GetProperty("name").GetString() : null;
+        var sender = root.TryGetProperty("sender", out var snd) ? snd.GetProperty("login").GetString() ?? "" : "";
+        var files = (await host.GetPullFilesAsync(server, gref, number, ct)).Select(f => f.Path).ToArray();
+        return await EvaluateAndQueueAsync(repo, synced.Pr, mapped, sender, files, label, deliveryId, ct);
+    }
+
+    public async Task<string> EvaluateAndQueueAsync(Repository repo, PullRequest pr, string evt, string actor, string[] files, string? label, string? deliveryId, CancellationToken ct)
+    {
+        var triggers = await db.Triggers.Where(t => t.RepoId == repo.Id).ToListAsync(ct);
+        var reasons = new List<string>();
+        Trigger? matched = null;
+        foreach (var t in triggers)
+        {
+            var (ok, reason) = TriggerEvaluator.Evaluate(t, evt, pr, files, label);
+            if (ok) { matched = t; break; }
+            reasons.Add(reason!);
+        }
+        if (triggers.Count == 0) reasons.Add("Repository chưa có trigger nào");
+        var run = new TriggerRun { Id = Guid.NewGuid(), RepoId = repo.Id, PrId = pr.Id, PrNumber = pr.Number, Event = evt, Actor = actor, HeadSha = pr.HeadSha, DeliveryId = deliveryId, CreatedAt = clock.UtcNow };
+        if (matched is null) { run.Outcome = "skipped"; run.Reason = string.Join("; ", reasons); }
+        else
+        {
+            var scheduler = schedulers.FirstOrDefault() ?? throw new InvalidOperationException("No review scheduler");
+            var (jobId, created) = await scheduler.ScheduleAsync(pr, repo, evt, actor, ct);
+            run.Outcome = created ? "queued" : "skipped";
+            run.Reason = created ? $"Khớp trigger \"{matched.Name}\"" : "Đã có lượt review cho commit và mô tả này";
+            run.JobId = jobId;
+        }
+        db.TriggerRuns.Add(run);
+        await db.SaveChangesAsync(ct);
+        return run.Outcome;
+    }
+}

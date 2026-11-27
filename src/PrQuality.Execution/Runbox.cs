@@ -1,0 +1,278 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using PrQuality.AI;
+using PrQuality.Projects;
+using PrQuality.Shared;
+using PrQuality.Shared.Text;
+
+namespace PrQuality.Execution;
+
+public static class Channels { public const string Chat = "chat", Activity = "activity", Env = "env"; }
+
+/// <summary>Appends ordered events (seq per session) and wakes SSE tails. Safe to call from any thread.</summary>
+public sealed class RunboxEvents(IServiceScopeFactory scopes, Notifier notifier, IClock clock)
+{
+    public async Task<long> AppendAsync(Guid sessionId, string channel, string type, object payload, int? version = null)
+    {
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var row = await db.Database.SqlQuery<SeqRow>($@"UPDATE execution.runbox_sessions SET ""LastSeq""=""LastSeq""+1 WHERE ""Id""={sessionId} RETURNING ""LastSeq"" AS ""Seq"", ""WorkspaceVersion"" AS ""Version""").ToListAsync();
+        if (row.Count == 0) return 0;
+        db.Events.Add(new RunboxEvent { SessionId = sessionId, Seq = row[0].Seq, Channel = channel, Type = type, Version = version ?? row[0].Version, PayloadJson = Json.Serialize(payload), CreatedAt = clock.UtcNow });
+        await db.SaveChangesAsync();
+        await tx.CommitAsync();
+        notifier.Publish($"runbox:{sessionId}");
+        return row[0].Seq;
+    }
+    public sealed record SeqRow(long Seq, int Version);
+}
+
+/// <summary>Live processes/workspaces of Runbox sessions on this runner. DB rows remain the source of truth.</summary>
+public sealed class RunboxLive
+{
+    public sealed class State
+    {
+        public string Workspace = "";
+        public Process? App;
+        public RuntimeConfig Config = new();
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        public readonly ConcurrentQueue<HttpExchangeRequest> RecentRequests = new();
+    }
+    public readonly ConcurrentDictionary<Guid, State> Sessions = new();
+}
+
+public sealed record HttpExchangeRequest(string Method, string Path, Dictionary<string, string>? Headers, string? Body);
+
+public sealed record AgentProposal(string Kind, string Title, List<FileChange>? Changes, HttpExchangeRequest? Request);
+public sealed record AgentReply(string Reply, AgentProposal? Proposal, List<string> FilesRead);
+public sealed record FixAgentContext(Dictionary<string, string> Files, string Instruction, string? FindingTitle, string? FindingPath);
+
+/// <summary>Deterministic fix/test/mock proposer for dev; the Claude provider answers the same JSON contract.</summary>
+public sealed class FixProposerFixture : IFixtureResponder
+{
+    public string Role => AgentRole.FixProposer.Name;
+
+    public string Respond(ModelRequest r)
+    {
+        var ctx = (FixAgentContext)r.Context!;
+        var text = ctx.Instruction.ToLowerInvariant();
+        // Fix proposals for a finding are code changes; keyword routing below is for Runbox chat requests.
+        if (ctx.FindingTitle is not null && !(ctx.FindingTitle.Contains("Log debug", StringComparison.OrdinalIgnoreCase))) text = "sửa " + Regex.Replace(text, @"\b(test|mock|fixture|request|http|api|assertion)\w*", " ");
+        var read = new List<string>();
+        AgentProposal? p = null;
+        string reply;
+        if (ctx.FindingTitle is { } ft && ft.Contains("Log debug", StringComparison.OrdinalIgnoreCase) && ctx.FindingPath is { } fp && ctx.Files.TryGetValue(fp, out var src))
+        {
+            read.Add(fp);
+            var kept = src.Split('\n').Where(l => !Regex.IsMatch(l, @"console\.(log|debug)\(|\bdebugger;")).ToArray();
+            p = new AgentProposal("code", "Bỏ log debug", [new FileChange(fp, src, string.Join('\n', kept))], null);
+            reply = $"Xóa lời gọi log debug trong {fp}. Không đổi hành vi nghiệp vụ.";
+        }
+        else if (text.Contains("mock"))
+        {
+            var empty = text.Contains("rỗng") || text.Contains("empty");
+            var path = "mocks/groups.json";
+            read.Add(path);
+            p = new AgentProposal("mock", empty ? "Mock danh sách nhóm rỗng" : "Mock danh sách nhóm mẫu",
+                [new FileChange(path, ctx.Files.GetValueOrDefault(path), empty ? "[]\n" : "[\n  { \"id\": \"g-1\", \"title\": \"Dữ kiện chung\", \"questions\": [] }\n]\n")], null);
+            reply = $"Đề xuất {p.Title.ToLowerInvariant()} tại {path}. Server của ứng dụng đọc thư mục mocks/ nên cần khởi động lại để áp dụng.";
+        }
+        else if (text.Contains("test") || text.Contains("assertion") || text.Contains("kiểm thử"))
+        {
+            var path = "tests/runbox/toolbar-390.scenario.json";
+            var scenario = new
+            {
+                name = "Nút Thêm nhóm hiển thị đủ ở 390 px", route = "/exercises/new", viewport = new[] { 390, 844 },
+                steps = new object[] { new { action = "expectVisibleInViewport", selector = "[data-testid=add-group]", name = "Nút Thêm nhóm không bị che hoặc cắt" } },
+            };
+            p = new AgentProposal("test", "Assertion: nút Thêm nhóm vẫn hiển thị ở 390 px", [new FileChange(path, ctx.Files.GetValueOrDefault(path), Json.Serialize(scenario) + "\n")], null);
+            reply = $"Thêm kịch bản kiểm thử {path} với assertion vị trí và vùng nhấn của nút Thêm nhóm tại viewport 390 px.";
+        }
+        else if (text.Contains("fixture"))
+        {
+            var path = "fixtures/exercise.json";
+            p = new AgentProposal("fixture", "Fixture bài tập có 3 nhóm", [new FileChange(path, ctx.Files.GetValueOrDefault(path), "{\n  \"title\": \"Bài luyện tập\",\n  \"groups\": 3\n}\n")], null);
+            reply = $"Tạo fixture {path} để dựng sẵn bài tập có ba nhóm.";
+        }
+        else if (text.Contains("request") || text.Contains("http") || text.Contains("api"))
+        {
+            p = new AgentProposal("request", "POST /api/groups mẫu", null, new HttpExchangeRequest("POST", "/api/groups", new() { ["Content-Type"] = "application/json" }, "{\n  \"title\": \"Nhóm đọc hiểu\",\n  \"sharedContext\": \"Đọc đoạn văn và chọn đáp án.\"\n}"));
+            reply = "Điền sẵn request tạo nhóm mới. Sửa tham số trong tab HTTP rồi bấm Gửi.";
+        }
+        else if (Regex.IsMatch(text, "sửa|wrap|tràn|fix|390|che|cắt|xuống dòng"))
+        {
+            var (path, content) = ctx.Files.FirstOrDefault(f => f.Key.EndsWith(".css") && Regex.IsMatch(f.Value, @"\.toolbar\s*\{[^}]*display:\s*flex"));
+            read.AddRange(ctx.Files.Keys.Where(k => k.EndsWith(".css")));
+            if (path is null) { reply = "Không tìm thấy quy tắc CSS của toolbar trong workspace nên chưa đề xuất thay đổi. Hãy chỉ rõ file cần sửa."; }
+            else if (Regex.IsMatch(content, @"\.toolbar\s*\{[^}]*flex-wrap"))
+            {
+                reply = $"{path} đã có flex-wrap. Vấn đề có thể nằm ở chiều rộng cố định của nút — cần xem thêm.";
+            }
+            else
+            {
+                var after = Regex.Replace(content, @"(\.toolbar\s*\{[^}]*display:\s*flex;)", "$1\n  flex-wrap: wrap;");
+                p = new AgentProposal("code", "Cho toolbar xuống dòng ở màn hẹp", [new FileChange(path, content, after)], null);
+                reply = $"Thêm flex-wrap: wrap cho .toolbar trong {path}. Thay đổi chỉ trong CSS nên preview cập nhật nóng, không cần khởi động lại.";
+            }
+        }
+        else reply = "Mình có thể chỉnh code nháp, thêm test/assertion, tạo mock, chỉnh fixture hoặc tạo request mẫu. Hãy mô tả thay đổi bạn muốn thử.";
+        return Json.Serialize(new AgentReply(reply, p, read));
+    }
+}
+
+public sealed class RunboxOptions
+{
+    public static TimeSpan MaxLifetime(IConfiguration c) => TimeSpan.FromMinutes(Math.Min(20, c.GetValue("Runbox:MaxMinutes", 20)));
+    public static TimeSpan HeartbeatGrace(IConfiguration c) => TimeSpan.FromSeconds(c.GetValue("Runbox:HeartbeatGraceSeconds", 45));
+}
+
+/// <summary>Runbox lifecycle on the server runner: start, apply/revert (hot reload or restart), terminal, HTTP, stop and cleanup.</summary>
+public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, RunboxEvents events, IRunner runner, IClock clock, ILogger<RunboxEngine> log)
+{
+    public async Task StartAsync(Guid sessionId, Dictionary<string, string> files, RuntimeConfig rc)
+    {
+        var st = live.Sessions.GetOrAdd(sessionId, _ => new RunboxLive.State());
+        st.Config = rc;
+        await st.Gate.WaitAsync();
+        try
+        {
+            await events.AppendAsync(sessionId, Channels.Env, "env.preparing", new { message = "Chuẩn bị workspace cô lập", files = files.Count });
+            st.Workspace = await runner.PrepareAsync($"rb-{sessionId:N}", files, CancellationToken.None);
+            await BootAsync(sessionId, st, "Khởi động ứng dụng");
+        }
+        catch (Exception ex)
+        {
+            log.LogWarning(ex, "Runbox {Id} failed to start", sessionId);
+            await SetStatus(sessionId, "Failed");
+            await events.AppendAsync(sessionId, Channels.Env, "env.failed", new { message = ex.Message });
+        }
+        finally { st.Gate.Release(); }
+    }
+
+    private async Task BootAsync(Guid sessionId, RunboxLive.State st, string message)
+    {
+        if (st.App is { HasExited: false }) { try { st.App.Kill(true); } catch { } await st.App.WaitForExitAsync(); }
+        await SetStatus(sessionId, "Restarting");
+        await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message });
+        if (st.Config.BuildCommand is { } build)
+        {
+            var b = await runner.ExecAsync(st.Workspace, build, st.Config, (s, l) => _ = events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream = s, text = l, source = "build" }), CancellationToken.None);
+            if (b.ExitCode != 0) throw new InvalidOperationException($"Build thất bại (mã {b.ExitCode})");
+        }
+        st.App = await runner.StartAppAsync(st.Workspace, st.Config, (s, l) => _ = events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream = s, text = l, source = "app" }), CancellationToken.None);
+        var ok = await runner.WaitReadyAsync(st.Workspace, st.Config.ReadinessPath, TimeSpan.FromSeconds(30), CancellationToken.None);
+        if (!ok) throw new InvalidOperationException("Ứng dụng không đạt readiness trong 30 giây");
+        await SetStatus(sessionId, "Ready");
+        await events.AppendAsync(sessionId, Channels.Env, "env.ready", new { message = "Readiness đạt", readinessPath = st.Config.ReadinessPath });
+    }
+
+    private async Task SetStatus(Guid id, string status, Action<RunboxSession>? also = null)
+    {
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+        var s = await db.Sessions.FirstAsync(x => x.Id == id);
+        if (s.Status == "Ended") return;
+        s.Status = status; also?.Invoke(s);
+        await db.SaveChangesAsync();
+    }
+
+    /// <summary>Applies or reverts file changes, bumps the workspace version, then hot-reloads or rebuilds/restarts and checks readiness.</summary>
+    public async Task<(int Version, string Mode)> ChangeFilesAsync(Guid sessionId, List<FileChange> changes, bool revert, string label)
+    {
+        var st = live.Sessions.GetValueOrDefault(sessionId) ?? throw AppException.Conflict("runbox_not_running", "Môi trường của phiên không chạy trên runner này.");
+        await st.Gate.WaitAsync();
+        try
+        {
+            foreach (var c in changes)
+            {
+                var path = Path.Combine(st.Workspace, c.Path);
+                var current = File.Exists(path) ? await File.ReadAllTextAsync(path) : null;
+                var expected = revert ? c.After : c.Before;
+                if (Normalize(current) != Normalize(expected))
+                    throw AppException.Conflict("workspace_conflict", $"{c.Path} đã thay đổi so với bản nháp. Hoàn tác thay đổi sau trước.");
+            }
+            await runner.WriteFilesAsync(st.Workspace, changes.Select(c => (c.Path, revert ? c.Before : c.After)), CancellationToken.None);
+            int version = 0;
+            await SetStatus(sessionId, "Restarting", s => { s.WorkspaceVersion++; version = s.WorkspaceVersion; });
+            var hot = changes.All(c => st.Config.HotReloadGlobs.Any(g => Glob.Match(g, c.Path))) || changes.All(c => c.Path.StartsWith("tests/"));
+            await events.AppendAsync(sessionId, Channels.Activity, revert ? "change.reverted" : "change.applied", new { label, files = changes.Select(c => c.Path), mode = hot ? "hot" : "restart" }, version);
+            if (hot)
+            {
+                await SetStatus(sessionId, "Ready");
+                await events.AppendAsync(sessionId, Channels.Env, "env.hot_reload", new { message = $"Cập nhật nóng xong · phiên bản v{version}", files = changes.Select(c => c.Path) }, version);
+                return (version, "hot");
+            }
+            await BootAsync(sessionId, st, $"Áp dụng thay đổi cần khởi động lại · v{version}");
+            return (version, "restart");
+        }
+        finally { st.Gate.Release(); }
+    }
+
+    private static string? Normalize(string? s) => s?.Replace("\r\n", "\n").TrimEnd();
+
+    public async Task StopAsync(Guid sessionId, string reason)
+    {
+        using (var scope = scopes.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+            var s = await db.Sessions.FirstOrDefaultAsync(x => x.Id == sessionId);
+            if (s is null || s.Status == "Ended") return;
+            await events.AppendAsync(sessionId, Channels.Env, "session.ended", new { reason });
+            s.Status = "Ended"; s.EndReason = reason; s.EndedAt = clock.UtcNow;
+            await db.SaveChangesAsync();
+        }
+        if (live.Sessions.TryRemove(sessionId, out var st))
+        {
+            if (st.App is { HasExited: false }) { try { st.App.Kill(true); } catch { } }
+            if (st.Workspace != "") runner.Destroy(st.Workspace);
+        }
+        log.LogInformation("Runbox {Id} ended: {Reason}", sessionId, reason);
+    }
+}
+
+/// <summary>Reclaims sessions whose 20-minute lifetime ended or whose client stopped sending heartbeats.</summary>
+public sealed class RunboxReaper(IServiceScopeFactory scopes, IConfiguration config, IClock clock, ILogger<RunboxReaper> log) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        // After a restart this runner holds no live processes: end its open sessions and remove orphaned workspaces.
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+            var runner = scope.ServiceProvider.GetRequiredService<IRunner>();
+            var engine = scope.ServiceProvider.GetRequiredService<RunboxEngine>();
+            foreach (var s in await db.Sessions.AsNoTracking().Where(s => s.Status != "Ended" && s.RunnerId == runner.Id).ToListAsync(stop))
+                await engine.StopAsync(s.Id, "runner_restarted");
+            var root = Path.GetFullPath(config["Runner:Root"] ?? Path.Combine(Path.GetTempPath(), "prq-runner"));
+            if (Directory.Exists(root))
+                foreach (var dir in Directory.EnumerateDirectories(root, "rb-*").Concat(Directory.EnumerateDirectories(root, "run-*")))
+                    runner.Destroy(dir);
+        }
+        catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Startup cleanup failed"); }
+
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                using var scope = scopes.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+                var engine = scope.ServiceProvider.GetRequiredService<RunboxEngine>();
+                var now = clock.UtcNow;
+                var grace = RunboxOptions.HeartbeatGrace(config);
+                var due = await db.Sessions.AsNoTracking().Where(s => s.Status != "Ended" && (s.ExpiresAt < now || s.LastHeartbeat < now - grace)).ToListAsync(stop);
+                foreach (var s in due) await engine.StopAsync(s.Id, s.ExpiresAt < now ? "expired" : "heartbeat_lost");
+            }
+            catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Reaper failed"); }
+            await Task.Delay(TimeSpan.FromSeconds(config.GetValue("Runbox:ReaperSeconds", 5)), stop).ContinueWith(_ => { });
+        }
+    }
+}

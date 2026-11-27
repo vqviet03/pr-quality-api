@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../PrQuality.Shared/PrQuality.Shared.csproj" />
+    <ProjectReference Include="../PrQuality.Access/PrQuality.Access.csproj" />
+    <ProjectReference Include="../PrQuality.Projects/PrQuality.Projects.csproj" />
+    <ProjectReference Include="../PrQuality.Execution/PrQuality.Execution.csproj" />
+    <ProjectReference Include="../PrQuality.Review/PrQuality.Review.csproj" />
+    <ProjectReference Include="../PrQuality.AI/PrQuality.AI.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Migrations/*.sql" />
+  </ItemGroup>
+</Project>

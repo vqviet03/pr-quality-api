@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+  <ItemGroup>
+    <ProjectReference Include="../PrQuality.Shared/PrQuality.Shared.csproj" />
+    <ProjectReference Include="../PrQuality.AI/PrQuality.AI.csproj" />
+    <ProjectReference Include="../PrQuality.Usage/PrQuality.Usage.csproj" />
+    <ProjectReference Include="../PrQuality.Access/PrQuality.Access.csproj" />
+    <ProjectReference Include="../PrQuality.Projects/PrQuality.Projects.csproj" />
+    <ProjectReference Include="../PrQuality.Execution/PrQuality.Execution.csproj" />
+    <ProjectReference Include="../PrQuality.Review/PrQuality.Review.csproj" />
+    <ProjectReference Include="../PrQuality.Fixes/PrQuality.Fixes.csproj" />
+  </ItemGroup>
+</Project>

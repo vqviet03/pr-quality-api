@@ -1,0 +1,220 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using PrQuality.Access;
+using PrQuality.Shared;
+using PrQuality.Shared.Text;
+
+namespace PrQuality.Projects.Git;
+
+/// <summary>GitHub.com / GitHub Enterprise Server REST adapter. App/bot token from the secret store performs writes.</summary>
+public sealed class GitHubHost(IHttpClientFactory http, ISecretStore secrets, TokenProtector protector) : IGitHost
+{
+    public string Kind => "github";
+
+    private HttpClient Client => http.CreateClient("git");
+
+    private HttpRequestMessage Req(HttpMethod m, GitServer s, string path, string? token, object? body = null)
+    {
+        var r = new HttpRequestMessage(m, $"{s.ApiUrl.TrimEnd('/')}/{path.TrimStart('/')}");
+        r.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        r.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+        if (token is not null) r.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (body is not null) r.Content = JsonContent.Create(body);
+        return r;
+    }
+
+    private string AppToken(GitServer s) => secrets.Get(s.AppTokenSecretRef) ?? throw new AppException(503, "git_token_missing", "Máy chủ Git chưa cấu hình token ứng dụng.");
+
+    private async Task<JsonNode?> Send(HttpRequestMessage req, CancellationToken ct, bool allow404 = false)
+    {
+        using var res = await Client.SendAsync(req, ct);
+        if (allow404 && res.StatusCode == HttpStatusCode.NotFound) return null;
+        var text = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode) throw new AppException(502, "git_error", $"Máy chủ Git trả lỗi {(int)res.StatusCode}.", text.Length > 300 ? text[..300] : text);
+        return string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
+    }
+
+    public async Task<GitCapabilities> ProbeAsync(GitServer s, CancellationToken ct)
+    {
+        var meta = await Send(Req(HttpMethod.Get, s, "meta", secrets.Get(s.AppTokenSecretRef)), ct, allow404: true);
+        var api = meta is not null;
+        // GHES < 3.x may lack inline review comments on outdated diffs or draft PRs; meta exposes installed_version.
+        var version = meta?["installed_version"]?.GetValue<string>();
+        var major = version is null ? 99 : int.TryParse(version.Split('.')[0], out var v) ? v : 0;
+        return new GitCapabilities(Login: api && !string.IsNullOrEmpty(s.OAuthClientId), Api: api, Webhook: api, Review: api,
+            InlineComments: api && major >= 3, Checks: api && major >= 3, DraftPullRequests: api && major >= 3);
+    }
+
+    public async Task<string?> GetPermissionAsync(GitServer s, GitIdentity identity, GitRepoRef r, CancellationToken ct)
+    {
+        var token = protector.Unprotect(identity.AccessTokenProtected);
+        if (token is null) return null;
+        var repo = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}", token), ct, allow404: true);
+        var p = repo?["permissions"];
+        if (p is null) return null;
+        bool B(string k) => p[k]?.GetValue<bool>() == true;
+        return B("admin") ? "admin" : B("maintain") || B("push") ? "write" : B("pull") ? "read" : null;
+    }
+
+    public async Task<List<GitRepoSummary>> ListUserReposAsync(GitServer s, GitIdentity identity, CancellationToken ct)
+    {
+        var token = protector.Unprotect(identity.AccessTokenProtected) ?? throw AppException.Forbidden("git_identity_required", "Cần liên kết lại tài khoản GitHub.");
+        var arr = (await Send(Req(HttpMethod.Get, s, "user/repos?per_page=100&sort=updated", token), ct))!.AsArray();
+        return arr.Select(x => new GitRepoSummary(x!["owner"]!["login"]!.GetValue<string>(), x["name"]!.GetValue<string>(), x["default_branch"]!.GetValue<string>(),
+            x["permissions"]?["admin"]?.GetValue<bool>() == true ? "admin" : x["permissions"]?["push"]?.GetValue<bool>() == true ? "write" : "read")).ToList();
+    }
+
+    private static GitPullInfo MapPull(JsonNode p) => new(
+        p["number"]!.GetValue<int>(), p["title"]!.GetValue<string>(), p["body"]?.GetValue<string>() ?? "",
+        p["user"]!["id"]!.ToJsonString(), p["user"]!["login"]!.GetValue<string>(), null,
+        p["head"]!["ref"]!.GetValue<string>(), p["base"]!["ref"]!.GetValue<string>(), p["head"]!["sha"]!.GetValue<string>(), p["base"]!["sha"]!.GetValue<string>(),
+        p["merged_at"] is not null ? "merged" : p["state"]!.GetValue<string>(), p["draft"]?.GetValue<bool>() ?? false,
+        DateTimeOffset.Parse(p["created_at"]!.GetValue<string>()), DateTimeOffset.Parse(p["updated_at"]!.GetValue<string>()),
+        p["html_url"]!.GetValue<string>(), p["labels"]?.AsArray().Select(l => l!["name"]!.GetValue<string>()).ToArray() ?? []);
+
+    public async Task<List<GitPullInfo>> ListOpenPullsAsync(GitServer s, GitRepoRef r, CancellationToken ct) =>
+        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls?state=open&per_page=50", AppToken(s)), ct))!.AsArray().Select(p => MapPull(p!)).ToList();
+
+    public async Task<GitPullInfo?> GetPullAsync(GitServer s, GitRepoRef r, int n, CancellationToken ct)
+    {
+        var p = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls/{n}", AppToken(s)), ct, allow404: true);
+        return p is null ? null : MapPull(p);
+    }
+
+    public async Task<List<GitChangedFile>> GetPullFilesAsync(GitServer s, GitRepoRef r, int n, CancellationToken ct) =>
+        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls/{n}/files?per_page=100", AppToken(s)), ct))!.AsArray()
+        .Select(f => new GitChangedFile(f!["filename"]!.GetValue<string>(), f["status"]!.GetValue<string>(), f["additions"]!.GetValue<int>(), f["deletions"]!.GetValue<int>(), f["patch"]?.GetValue<string>())).ToList();
+
+    public async Task<string?> GetFileAsync(GitServer s, GitRepoRef r, string sha, string path, CancellationToken ct)
+    {
+        var f = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/contents/{Uri.EscapeDataString(path).Replace("%2F", "/")}?ref={sha}", AppToken(s)), ct, allow404: true);
+        var content = f?["content"]?.GetValue<string>();
+        return content is null ? null : Encoding.UTF8.GetString(Convert.FromBase64String(content.Replace("\n", "")));
+    }
+
+    public async Task<List<string>> GetTreeAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>
+        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", AppToken(s)), ct))!["tree"]!.AsArray()
+        .Where(t => t!["type"]!.GetValue<string>() == "blob").Select(t => t!["path"]!.GetValue<string>()).ToList();
+
+    public async Task<string?> GetBranchHeadAsync(GitServer s, GitRepoRef r, string branch, CancellationToken ct) =>
+        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/ref/heads/{branch}", AppToken(s)), ct, allow404: true))?["object"]?["sha"]?.GetValue<string>();
+
+    public async Task<List<GitCheckRun>> GetCheckRunsAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>
+        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/commits/{sha}/check-runs?per_page=50", AppToken(s)), ct))!["check_runs"]!.AsArray()
+        .Select(c => new GitCheckRun(c!["name"]!.GetValue<string>(), c["status"]!.GetValue<string>(), c["conclusion"]?.GetValue<string>(), c["details_url"]?.GetValue<string>(),
+            c["external_id"]?.GetValue<string>(), c["completed_at"] is null ? null : DateTimeOffset.Parse(c["completed_at"]!.GetValue<string>()), c["output"]?["summary"]?.GetValue<string>())).ToList();
+
+    public async Task<List<GitPostedComment>> FindCommentsByMarkerAsync(GitServer s, GitRepoRef r, int n, string marker, CancellationToken ct)
+    {
+        var list = new List<GitPostedComment>();
+        foreach (var path in new[] { $"repos/{r.FullName}/issues/{n}/comments?per_page=100", $"repos/{r.FullName}/pulls/{n}/comments?per_page=100", $"repos/{r.FullName}/pulls/{n}/reviews?per_page=100" })
+        {
+            var arr = (await Send(Req(HttpMethod.Get, s, path, AppToken(s)), ct))!.AsArray();
+            list.AddRange(arr.Where(c => c!["body"]?.GetValue<string>()?.Contains(marker) == true)
+                .Select(c => new GitPostedComment(c!["id"]!.ToJsonString(), c["html_url"]!.GetValue<string>(), c["path"]?.GetValue<string>(), c["line"]?.GetValue<int?>())));
+        }
+        return list;
+    }
+
+    public async Task<GitReviewResult> PostReviewAsync(GitServer s, GitRepoRef r, int n, string sha, string summary, IReadOnlyList<GitInlineComment> inline, string marker, CancellationToken ct)
+    {
+        var body = $"{summary}\n\n<!-- {marker} -->";
+        try
+        {
+            var review = await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/pulls/{n}/reviews", AppToken(s), new
+            {
+                commit_id = sha, body, @event = "COMMENT",
+                comments = inline.Select(c => new { path = c.Path, line = c.Line, side = "RIGHT", body = $"{c.Body}\n\n<!-- {marker} -->" }),
+            }), ct);
+            var reviewId = review!["id"]!.ToJsonString();
+            var posted = await FindCommentsByMarkerAsync(s, r, n, marker, ct);
+            return new GitReviewResult(reviewId, review["html_url"]?.GetValue<string>(), posted.Where(p => p.Path is not null).ToList(), false);
+        }
+        catch (AppException ex) when (ex.Code == "git_error" && inline.Count > 0)
+        {
+            // Position no longer valid on the diff (422): fall back to one summary comment with Portal links.
+            var fallback = body + "\n\n" + string.Join("\n", inline.Select(c => $"- `{c.Path}:{c.Line}` — {c.Body}"));
+            var c = await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/issues/{n}/comments", AppToken(s), new { body = fallback }), ct);
+            return new GitReviewResult(null, c!["html_url"]!.GetValue<string>(), [new(c["id"]!.ToJsonString(), c["html_url"]!.GetValue<string>(), null, null)], true);
+        }
+    }
+
+    public async Task<GitBranchPolicy> GetBranchPolicyAsync(GitServer s, GitRepoRef r, string branch, CancellationToken ct)
+    {
+        var b = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/branches/{branch}", AppToken(s)), ct, allow404: true);
+        if (b is null) return new GitBranchPolicy(false, false, false, null);
+        var prot = b["protected"]?.GetValue<bool>() == true;
+        var allowForce = false;
+        if (prot)
+        {
+            var p = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/branches/{branch}/protection", AppToken(s)), ct, allow404: true);
+            allowForce = p?["allow_force_pushes"]?["enabled"]?.GetValue<bool>() == true;
+        }
+        else allowForce = true;
+        return new GitBranchPolicy(true, prot, allowForce, b["commit"]!["sha"]!.GetValue<string>());
+    }
+
+    private async Task<string> CreateCommitObject(GitServer s, GitRepoRef r, string parentSha, IReadOnlyList<FileChange> changes, string message, CancellationToken ct, string? parentOverride = null)
+    {
+        var parent = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/commits/{parentSha}", AppToken(s)), ct);
+        var baseTree = parent!["tree"]!["sha"]!.GetValue<string>();
+        var tree = await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/git/trees", AppToken(s), new
+        {
+            base_tree = baseTree,
+            tree = changes.Select(c => c.After is null
+                ? (object)new { path = c.Path, mode = "100644", type = "blob", sha = (string?)null }
+                : new { path = c.Path, mode = "100644", type = "blob", content = c.After }),
+        }), ct);
+        var commit = await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/git/commits", AppToken(s), new
+        {
+            message, tree = tree!["sha"]!.GetValue<string>(), parents = new[] { parentOverride ?? parentSha },
+        }), ct);
+        return commit!["sha"]!.GetValue<string>();
+    }
+
+    public async Task<GitWriteResult> CommitAsync(GitServer s, GitRepoRef r, string branch, string expectedHeadSha, IReadOnlyList<FileChange> changes, string message, bool amend, CancellationToken ct)
+    {
+        string newSha;
+        if (amend)
+        {
+            var head = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/commits/{expectedHeadSha}", AppToken(s)), ct);
+            var grandParent = head!["parents"]!.AsArray()[0]!["sha"]!.GetValue<string>();
+            newSha = await CreateCommitObject(s, r, expectedHeadSha, changes, message, ct, grandParent);
+        }
+        else newSha = await CreateCommitObject(s, r, expectedHeadSha, changes, message, ct);
+        // force=false makes GitHub reject the update when the branch moved (non fast-forward) for normal commits.
+        await Send(Req(HttpMethod.Patch, s, $"repos/{r.FullName}/git/refs/heads/{branch}", AppToken(s), new { sha = newSha, force = amend }), ct);
+        return new GitWriteResult(newSha, GitLinks.Commit(s, r, newSha), null);
+    }
+
+    public async Task<GitWriteResult?> FindPullByHeadAsync(GitServer s, GitRepoRef r, string headBranch, CancellationToken ct)
+    {
+        var arr = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls?state=all&head={r.Owner}:{headBranch}", AppToken(s)), ct))!.AsArray();
+        var p = arr.FirstOrDefault();
+        return p is null ? null : new GitWriteResult(p["head"]!["sha"]!.GetValue<string>(), p["html_url"]!.GetValue<string>(), p["number"]!.GetValue<int>());
+    }
+
+    public async Task<GitWriteResult> CreateDraftPullAsync(GitServer s, GitRepoRef r, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct)
+    {
+        var sha = await CreateCommitObject(s, r, baseSha, changes, title, ct);
+        await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/git/refs", AppToken(s), new { @ref = $"refs/heads/{newBranch}", sha }), ct);
+        var p = await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/pulls", AppToken(s), new { title, body, head = newBranch, @base = baseBranch, draft = true }), ct);
+        return new GitWriteResult(sha, p!["html_url"]!.GetValue<string>(), p["number"]!.GetValue<int>());
+    }
+
+    public async Task<bool> EnsureWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct)
+    {
+        var hooks = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/hooks", AppToken(s)), ct))!.AsArray();
+        if (hooks.Any(h => h!["config"]?["url"]?.GetValue<string>() == callbackUrl)) return true;
+        await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/hooks", AppToken(s), new
+        {
+            name = "web", active = true, events = new[] { "pull_request", "check_run", "push" },
+            config = new { url = callbackUrl, content_type = "json", secret, insecure_ssl = "0" },
+        }), ct);
+        return true;
+    }
+}

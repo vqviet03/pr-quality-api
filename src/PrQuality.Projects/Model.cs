@@ -1,0 +1,171 @@
+using Microsoft.EntityFrameworkCore;
+using PrQuality.Shared.Data;
+
+namespace PrQuality.Projects;
+
+public sealed class Repository
+{
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid GitServerId { get; set; }
+    public string Owner { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string DefaultBranch { get; set; } = "main";
+    /// <summary>review | check | comment | none — what is posted back to Git when a review completes.</summary>
+    public string PostPolicy { get; set; } = "review";
+    public bool InlineComments { get; set; } = true;
+    public bool Enabled { get; set; } = true;
+    public bool WebhookInstalled { get; set; }
+    public Guid ConnectedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset? LastSyncAt { get; set; }
+    public string FullName => $"{Owner}/{Name}";
+}
+
+public sealed class Trigger
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public string Name { get; set; } = "";
+    public string EventsJson { get; set; } = "[\"opened\",\"synchronize\",\"edited\",\"manual\"]";
+    public string BranchesJson { get; set; } = "[\"*\"]";
+    public string PathsJson { get; set; } = "[]";
+    public string LabelsJson { get; set; } = "[]";
+    public bool CancelOnNewCommit { get; set; } = true;
+    public bool Enabled { get; set; } = true;
+}
+
+public sealed class CheckScenario
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public string Name { get; set; } = "";
+    public string Kind { get; set; } = "playwright"; // build | test | playwright | http
+    public string? Command { get; set; }
+    public string ConfigJson { get; set; } = "{}";
+    public string CriteriaTagsJson { get; set; } = "[]";
+    public bool Required { get; set; } = true;
+    public bool Enabled { get; set; } = true;
+}
+
+/// <summary>Runner profile: what tools a repo exposes in Runbox and how to start/check the app. No secrets here.</summary>
+public sealed class RuntimeProfile
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public string Name { get; set; } = "default";
+    public string ToolsJson { get; set; } = "[\"web\",\"terminal\",\"http\"]";
+    public string ConfigJson { get; set; } = "{}";
+    public bool Enabled { get; set; } = true;
+}
+
+public sealed class PullRequest
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid OrgId { get; set; }
+    public int Number { get; set; }
+    public string Title { get; set; } = "";
+    public string Body { get; set; } = "";
+    public string AuthorGitId { get; set; } = "";
+    public string AuthorLogin { get; set; } = "";
+    public string? AuthorName { get; set; }
+    public string HeadBranch { get; set; } = "";
+    public string BaseBranch { get; set; } = "";
+    public string HeadSha { get; set; } = "";
+    public string BaseSha { get; set; } = "";
+    public string State { get; set; } = "open";
+    public bool Draft { get; set; }
+    public string LabelsJson { get; set; } = "[]";
+    public string HtmlUrl { get; set; } = "";
+    public int DescVersion { get; set; } = 1;
+    public string DescHash { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset SyncedAt { get; set; }
+}
+
+public sealed class PrRevision
+{
+    public Guid Id { get; set; }
+    public Guid PrId { get; set; }
+    public string Kind { get; set; } = ""; // opened | commit | description
+    public string HeadSha { get; set; } = "";
+    public int DescVersion { get; set; }
+    public string DescHash { get; set; } = "";
+    public string? Body { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class WebhookDelivery
+{
+    public Guid GitServerId { get; set; }
+    public string DeliveryId { get; set; } = "";
+    public string Event { get; set; } = "";
+    public string? Action { get; set; }
+    public string? RepoFullName { get; set; }
+    public string Outcome { get; set; } = "received";
+    public string? Detail { get; set; }
+    public DateTimeOffset ReceivedAt { get; set; }
+}
+
+public sealed class TriggerRun
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid? PrId { get; set; }
+    public int? PrNumber { get; set; }
+    public string Event { get; set; } = "";
+    public string Actor { get; set; } = "";
+    public string Outcome { get; set; } = ""; // queued | skipped
+    public string? Reason { get; set; }
+    public Guid? JobId { get; set; }
+    public string? HeadSha { get; set; }
+    public string? DeliveryId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class ProjectMap
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public string Branch { get; set; } = "";
+    public string CommitSha { get; set; } = "";
+    public string Status { get; set; } = "Queued"; // Queued | Indexing | Ready | Failed
+    public string? Error { get; set; }
+    public string ContentJson { get; set; } = "{}";
+    public string ChangedPathsJson { get; set; } = "[]";
+    public Guid? AgentRunId { get; set; }
+    public Guid? JobId { get; set; }
+    public Guid RequestedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+}
+
+public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : ModuleDbContext(o)
+{
+    public override string Schema => "projects";
+    public DbSet<Repository> Repos => Set<Repository>();
+    public DbSet<Trigger> Triggers => Set<Trigger>();
+    public DbSet<CheckScenario> Scenarios => Set<CheckScenario>();
+    public DbSet<RuntimeProfile> Runtimes => Set<RuntimeProfile>();
+    public DbSet<PullRequest> Pulls => Set<PullRequest>();
+    public DbSet<PrRevision> Revisions => Set<PrRevision>();
+    public DbSet<WebhookDelivery> Deliveries => Set<WebhookDelivery>();
+    public DbSet<TriggerRun> TriggerRuns => Set<TriggerRun>();
+    public DbSet<ProjectMap> Maps => Set<ProjectMap>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<Repository>(e => { e.ToTable("repositories"); e.HasIndex(x => new { x.GitServerId, x.Owner, x.Name }).IsUnique(); e.Ignore(x => x.FullName); });
+        b.Entity<Trigger>(e => e.ToTable("triggers"));
+        b.Entity<CheckScenario>(e => e.ToTable("check_scenarios"));
+        b.Entity<RuntimeProfile>(e => e.ToTable("runtime_profiles"));
+        b.Entity<PullRequest>(e => { e.ToTable("pull_requests"); e.HasIndex(x => new { x.RepoId, x.Number }).IsUnique(); e.HasIndex(x => new { x.OrgId, x.UpdatedAt }); });
+        b.Entity<PrRevision>(e => { e.ToTable("pr_revisions"); e.HasIndex(x => x.PrId); });
+        b.Entity<WebhookDelivery>(e => { e.ToTable("webhook_deliveries"); e.HasKey(x => new { x.GitServerId, x.DeliveryId }); });
+        b.Entity<TriggerRun>(e => { e.ToTable("trigger_runs"); e.HasIndex(x => new { x.RepoId, x.CreatedAt }); });
+        b.Entity<ProjectMap>(e => { e.ToTable("project_maps"); e.HasIndex(x => new { x.RepoId, x.CreatedAt }); });
+        base.OnModelCreating(b);
+    }
+}

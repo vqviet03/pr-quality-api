@@ -1,0 +1,48 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using PrQuality.Api;
+
+namespace PrQuality.Tests;
+
+public static class Flows
+{
+    public const string Repo = DemoSeed.RepoName;
+    public static readonly Guid Server = DemoSeed.FakeServerId;
+
+    public static async Task<HttpResponseMessage> SendWebhook(HttpClient c, string evt, object payload, string? deliveryId = null, string secret = "dev-only-webhook-secret")
+    {
+        var body = JsonSerializer.SerializeToUtf8Bytes(payload);
+        var req = new HttpRequestMessage(HttpMethod.Post, $"/v1/webhooks/{Server}") { Content = new ByteArrayContent(body) };
+        req.Headers.Add("X-GitHub-Event", evt);
+        req.Headers.Add("X-GitHub-Delivery", deliveryId ?? Guid.NewGuid().ToString());
+        req.Headers.Add("X-Hub-Signature-256", "sha256=" + Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body)));
+        return await c.SendAsync(req);
+    }
+
+    public static object PrEvent(string action) => new { action, number = 128, repository = new { full_name = Repo }, sender = new { login = "linh-nguyen" } };
+
+    public static async Task<JsonElement> PullRow(HttpClient c) => (await c.GetData("/v1/pulls")).GetProperty("items")[0];
+
+    /// <summary>Waits until the newest review of PR #128 is Completed (optionally on a given commit).</summary>
+    public static async Task<JsonElement> WaitReview(HttpClient c, string? sha = null, int seconds = 120) =>
+        await Http.Eventually(() => PullRow(c), r => r.GetProperty("review").ValueKind == JsonValueKind.Object
+            && r.GetProperty("review").GetProperty("status").GetString() == "Completed"
+            && (sha is null || r.GetProperty("review").GetProperty("headSha").GetString() == sha), seconds);
+
+    public static async Task<(HttpClient Owner, string PrId)> Reviewed(ApiFactory f)
+    {
+        var owner = await f.LoginAsync("minh-tran");
+        var rows = (await owner.GetData("/v1/pulls")).GetProperty("items");
+        if (rows.GetArrayLength() == 0 || rows[0].GetProperty("review").ValueKind != JsonValueKind.Object)
+        {
+            Assert.True((await SendWebhook(owner, "pull_request", PrEvent("opened"))).IsSuccessStatusCode);
+        }
+        var row = await WaitReview(owner);
+        return (owner, row.GetProperty("id").GetString()!);
+    }
+
+    public static Dictionary<string, string> Statuses(JsonElement requirements) =>
+        requirements.GetProperty("items").EnumerateArray().Where(i => i.GetProperty("kind").GetString() == "requirement")
+            .ToDictionary(i => i.GetProperty("code").GetString()!, i => i.GetProperty("status").GetString()!);
+}
