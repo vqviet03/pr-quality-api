@@ -1,0 +1,45 @@
+# Vận hành
+
+## Tiến trình
+
+- **API** (`PrQuality.Api`): HTTP, phiên + CSRF, SSE, phục vụ web tĩnh (`App:StaticRoot`) cùng origin.
+- **Worker** (`PrQuality.Worker`): chạy job; có thể scale ngang (lease + fencing đảm bảo mỗi job một chủ). Trong dev, API tự chạy worker nhúng (`Worker:Enabled`).
+- Migration: `dotnet PrQuality.Api.dll --migrate` trước khi deploy phiên bản mới.
+
+## Cấu hình chính
+
+| Khóa | Ý nghĩa |
+|---|---|
+| `ConnectionStrings:Postgres` / `ConnectionStrings:<Module>` | Kết nối DB chung / theo module |
+| `App:FrontendUrl`, `App:PublicApiUrl`, `App:StaticRoot` | URL công khai, thư mục web build |
+| `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
+| `DataProtection:KeysPath` | Khóa Data Protection (phải bền vững khi chạy nhiều instance) |
+| `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
+| `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox (`linux` / `none` chỉ dev) |
+| `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
+| `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
+| `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
+| `Storage:LocalRoot` | Lưu artifact cục bộ |
+| `FakeGit:Enabled`, `Seed:ManagerPassword` | **Chỉ dev** |
+
+Bí mật (OAuth client secret, webhook secret, token ứng dụng, API key AI) đặt trong biến môi trường/kho bí mật `Secrets:<tên>`; cấu hình trong DB chỉ tham chiếu tên. Xem `.env.example`.
+
+## Theo dõi
+
+- `/admin/health` (ADM-07): DB từng module, hàng đợi (đang chờ, đang chạy, thất bại 24h, tuổi job lâu nhất), AI (lượt, lỗi, p95), Runbox, máy chủ Git, dung lượng artifact; thử lại job thất bại.
+- Khi AI hoặc runner gián đoạn: dashboard và báo cáo đã lưu vẫn đọc được; job giữ trạng thái `Waiting`/retry, không mất dữ liệu.
+- Hạn mức AI/runner theo tháng (ADM-04); vượt hạn mức → review chờ ("Chờ hạn mức AI").
+
+## Sự cố thường gặp
+
+| Triệu chứng | Xử lý |
+|---|---|
+| Webhook bị từ chối 401 | Kiểm tra secret webhook của máy chủ Git trùng `Secrets:<webhookSecretRef>` |
+| Job treo `Running` | Lease hết hạn sẽ tự trả về hàng đợi; xem worker còn sống không |
+| Runner báo lỗi sandbox | Worker cần quyền root cho `unshare`/`setpriv`; kiểm tra `Runner:Sandbox` |
+| Đăng nhập máy chủ Git nội bộ lỗi | ADM-08 → "Kiểm tra khả năng"; cần OAuth app và API tương thích GitHub |
+| Artifact hết hạn | Theo TTL ở ADM-05; chạy lại kiểm chứng để tạo lại |
+
+## Sao lưu
+
+Sao lưu PostgreSQL (toàn bộ schema) và thư mục `Storage:LocalRoot` (hoặc object storage). Khóa `DataProtection` phải được sao lưu cùng, nếu không phiên hiện có sẽ mất hiệu lực.
