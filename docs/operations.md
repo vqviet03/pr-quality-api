@@ -4,7 +4,8 @@
 
 - **API** (`PrQuality.Api`): HTTP, phiên + CSRF, SSE, phục vụ web tĩnh (`App:StaticRoot`) cùng origin.
 - **Worker** (`PrQuality.Worker`): chạy job; có thể scale ngang (lease + fencing đảm bảo mỗi job một chủ). Trong dev, API tự chạy worker nhúng (`Worker:Enabled`).
-- Migration: `dotnet PrQuality.Api.dll --migrate` trước khi deploy phiên bản mới.
+- Migration: `--migrate` (chạy riêng, hoặc làm tham số khởi động `--migrate --serve`; advisory lock đảm bảo chạy một lần). Lần đầu thêm `--bootstrap` để tạo tổ chức và tài khoản chủ sở hữu.
+- Triển khai Cloud Run + Neon: [deploy-cloud-run.md](deploy-cloud-run.md).
 
 ## Cấu hình chính
 
@@ -13,13 +14,14 @@
 | `ConnectionStrings:Postgres` / `ConnectionStrings:<Module>` | Kết nối DB chung / theo module |
 | `App:FrontendUrl`, `App:PublicApiUrl`, `App:StaticRoot` | URL công khai, thư mục web build |
 | `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
-| `DataProtection:KeysPath` | Khóa Data Protection (phải bền vững khi chạy nhiều instance) |
+| `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
 | `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
-| `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox (`linux` / `none` chỉ dev) |
+| `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng — Cloud Run), `none` (chỉ dev) |
 | `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
-| `Storage:LocalRoot` | Lưu artifact cục bộ |
+| `Storage:Provider`, `Storage:LocalRoot` | Lưu artifact: `postgres` (trong DB, dùng trên Cloud Run) hoặc `local` (thư mục `Storage:LocalRoot`) |
+| `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd`, `AiModel`, `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |
 | `FakeGit:Enabled`, `Seed:ManagerPassword` | **Chỉ dev** |
 
 Bí mật (OAuth client secret, webhook secret, token ứng dụng, API key AI) đặt trong biến môi trường/kho bí mật `Secrets:<tên>`; cấu hình trong DB chỉ tham chiếu tên. Xem `.env.example`.

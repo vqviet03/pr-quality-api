@@ -36,8 +36,9 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["ConnectionStrings:Postgres"] = ConnectionString,
             ["App:PublicApiUrl"] = "http://localhost",
             ["App:FrontendUrl"] = "http://localhost",
-            ["Storage:LocalRoot"] = Path.Combine(Root, "artifacts"),
-            ["DataProtection:KeysPath"] = Path.Combine(Root, "keys"),
+            // Same storage as the Cloud Run deployment: artifacts and the key ring live in PostgreSQL.
+            ["Storage:Provider"] = "postgres",
+            ["DataProtection:Store"] = "postgres",
             ["Runner:Root"] = Path.Combine(Root, "runner"),
             ["Runbox:HeartbeatGraceSeconds"] = "6",
             ["Runbox:ReaperSeconds"] = "1",
