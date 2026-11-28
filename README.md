@@ -41,7 +41,7 @@ docker compose up -d db                      # hoặc PostgreSQL có sẵn: role
 cd src/PrQuality.Api && dotnet run           # http://localhost:5080, môi trường Development
 ```
 
-**Triển khai production (Cloud Run + Neon, không cần dịch vụ nào khác):** [docs/deploy-cloud-run.md](docs/deploy-cloud-run.md).
+**Triển khai production (Neon làm database):** [một VM + Docker Compose](docs/deploy-vm.md) (khuyên dùng: sandbox runner đầy đủ) hoặc [Cloud Run](docs/deploy-cloud-run.md).
 
 `appsettings.Development.json` chỉ chứa giá trị **dev-only** (máy chủ Git giả lập, secret webhook giả, mật khẩu seed). Production: xem `.env.example` (mọi bí mật qua kho bí mật / biến môi trường; DB chỉ lưu *tên* secret).
 

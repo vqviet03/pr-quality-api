@@ -5,7 +5,7 @@
 - **API** (`PrQuality.Api`): HTTP, phiên + CSRF, SSE, phục vụ web tĩnh (`App:StaticRoot`) cùng origin.
 - **Worker** (`PrQuality.Worker`): chạy job; có thể scale ngang (lease + fencing đảm bảo mỗi job một chủ). Trong dev, API tự chạy worker nhúng (`Worker:Enabled`).
 - Migration: `--migrate` (chạy riêng, hoặc làm tham số khởi động `--migrate --serve`; advisory lock đảm bảo chạy một lần). Lần đầu thêm `--bootstrap` để tạo tổ chức và tài khoản chủ sở hữu.
-- Triển khai Cloud Run + Neon: [deploy-cloud-run.md](deploy-cloud-run.md).
+- Triển khai: [VM + Docker Compose](deploy-vm.md) hoặc [Cloud Run](deploy-cloud-run.md), database Neon.
 
 ## Cấu hình chính
 
