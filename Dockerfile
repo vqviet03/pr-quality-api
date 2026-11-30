@@ -40,7 +40,8 @@ EXPOSE 8080
 ENTRYPOINT ["dotnet", "PrQuality.RunnerHost.dll"]
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS api
-RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+# No package installs: the health check below uses bash's /dev/tcp, so building this image never depends on apt mirrors.
+COPY deploy/vm/healthcheck.sh /usr/local/bin/prq-healthcheck
 # Small heap for a 1 GB machine: workstation GC, conserve memory.
 ENV ASPNETCORE_URLS=http://+:8080 \
     App__StaticRoot=/app/web \
@@ -52,7 +53,7 @@ WORKDIR /app
 COPY --from=build /out/api .
 COPY --from=web /web/apps/shell/dist ./web
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["bash", "/usr/local/bin/prq-healthcheck"]
 ENTRYPOINT ["dotnet", "PrQuality.Api.dll"]
 
 FROM runner-base AS allinone
