@@ -59,9 +59,11 @@ public static class DemoSeed
                 OAuthClientId = config["GitHub:ClientId"], OAuthClientSecretRef = "github-oauth-secret", WebhookSecretRef = "github-webhook", AppTokenSecretRef = "github-app-token",
                 CapabilitiesJson = Json.Serialize(new Dictionary<string, bool> { ["login"] = !string.IsNullOrEmpty(config["GitHub:ClientId"]), ["api"] = true, ["webhook"] = true, ["review"] = true, ["inlineComments"] = true, ["checks"] = true, ["draftPullRequests"] = true }) });
 
-                foreach (var p in People)
+        var userIds = new Dictionary<string, Guid>();
+        foreach (var p in People)
         {
             var u = new User { Id = Guid.NewGuid(), DisplayName = p.Name, CreatedAt = now };
+            userIds[p.Login] = u.Id;
             access.Users.Add(u);
             access.Memberships.Add(new Membership { OrgId = OrgId, UserId = u.Id, Role = p.Role, JoinedAt = now });
             // Identity by (server, Git user id); the access token is stored at first login.
@@ -117,7 +119,7 @@ public static class DemoSeed
         await fake.SaveChangesAsync();
 
         // Portal: connected repository with triggers, scenarios and runtime profile.
-        projects.Repos.Add(new Repository { Id = RepoId, OrgId = OrgId, GitServerId = FakeServerId, Owner = "ees-edu", Name = "question-bank", DefaultBranch = "develop", ConnectedBy = managerUser.Id, CreatedAt = now, WebhookInstalled = true });
+        projects.Repos.Add(new Repository { Id = RepoId, OrgId = OrgId, GitServerId = FakeServerId, Owner = "ees-edu", Name = "question-bank", DefaultBranch = "develop", ConnectedBy = userIds["minh-tran"], CreatedAt = now, WebhookInstalled = true });
         projects.Triggers.Add(new Trigger { Id = Guid.NewGuid(), RepoId = RepoId, Name = "PR vào develop", BranchesJson = "[\"develop\",\"release/*\"]", EventsJson = "[\"opened\",\"synchronize\",\"edited\",\"labeled\",\"manual\"]", PathsJson = "[\"public/**\",\"server.js\",\"lib/**\"]", LabelsJson = "[\"review\"]" });
         var api201 = new CheckScenario { Id = Guid.NewGuid(), RepoId = RepoId, Name = "API tạo nhóm", Kind = "http", ConfigJson = Json.Serialize(new { method = "POST", path = "/api/groups", body = new { title = "Nhóm kiểm thử" }, expectStatus = 201 }), CriteriaTagsJson = "[\"/api/groups\"]" };
         projects.Scenarios.AddRange(

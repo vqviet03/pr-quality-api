@@ -27,9 +27,17 @@ Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của m�
 
 Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng `FOR UPDATE SKIP LOCKED` + lease (`Worker:LeaseSeconds`), **fencing token** tăng mỗi lần claim — kết quả từ worker hết lease bị từ chối. Handler ghi checkpoint để tiếp tục sau khi khởi động lại. Retry có backoff lũy thừa (tối đa 5 phút); giới hạn đồng thời theo tổ chức (`Worker:MaxConcurrentPerOrg`). Loại job: `review.run`, `run.verify`, `map.index`.
 
-## Quyền
+## Quyền và tài khoản Git
 
-Thao tác trên repository = quyền Git hiện hành (hỏi máy chủ Git, cache trong phạm vi một request) ∩ quyền ứng dụng theo vai trò ∩ phê duyệt ∩ chính sách nhánh. Không có quyền và không tồn tại cùng trả `404 not_found_or_forbidden`. Mọi thao tác ghi và phê duyệt ghi audit.
+- **Không cần đăng ký.** Nhân viên đăng nhập bằng Git của công ty là được tự thêm vào tổ chức, với vai trò mặc định do staff đặt (`member.auto_joined` trong nhật ký). Mỗi máy chủ Git có công tắc "Tự thêm nhân viên". Máy chủ tắt công tắc này thì người dùng vẫn cần lời mời.
+- **Thao tác trên repository** = quyền Git hiện hành của người dùng (đọc qua token của họ, mỗi request) ∩ quyền ứng dụng theo vai trò ∩ phê duyệt ∩ chính sách nhánh. Mặc định vai trò `member` có đủ quyền thao tác repo, nên Git quyết định: `read` xem, `write` chạy Runbox, duyệt và ghi bản sửa, `admin` kết nối và cấu hình repo. Staff có thể thu hẹp quyền theo vai trò trong portal.
+- **Token Git** (`GitTokenResolver`):
+  1. Request của người dùng thì dùng token mà chính họ cấp cho app khi đăng nhập. Commit, PR sửa lỗi và webhook đứng tên người thao tác.
+  2. Việc nền (review khi có webhook, bản đồ dự án) dùng token của người đã kết nối repository.
+  3. Token bot `AppTokenSecretRef` chỉ dùng nếu staff cấu hình, và chỉ khi hai nguồn trên không có.
+
+  Nhật ký ghi lại `gitUser` và `tokenOf` cho mỗi lần ghi lên Git.
+- Không có quyền và không tồn tại cùng trả `404 not_found_or_forbidden`.
 
 ## AI
 

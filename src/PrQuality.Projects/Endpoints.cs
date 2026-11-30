@@ -242,6 +242,7 @@ public static class ProjectsEndpoints
                 Id = Guid.NewGuid(), Name = req.Name, Kind = req.Kind is "fake" ? "fake" : "github", WebUrl = req.WebUrl.TrimEnd('/'),
                 ApiUrl = req.ApiUrl?.TrimEnd('/') ?? (web.Host == "github.com" ? "https://api.github.com" : $"{req.WebUrl.TrimEnd('/')}/api/v3"),
                 OAuthClientId = req.OAuthClientId, OAuthClientSecretRef = req.OAuthClientSecretRef, WebhookSecretRef = req.WebhookSecretRef, AppTokenSecretRef = req.AppTokenSecretRef,
+                AutoJoin = req.AutoJoin ?? true,
             };
             db.GitServers.Add(s);
             await db.SaveChangesAsync();
@@ -254,9 +255,9 @@ public static class ProjectsEndpoints
             await policy.RequireAsync(Permissions.GitServers);
             var s = await db.GitServers.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("máy chủ");
             s.Name = req.Name; s.OAuthClientId = req.OAuthClientId; s.OAuthClientSecretRef = req.OAuthClientSecretRef;
-            s.WebhookSecretRef = req.WebhookSecretRef; s.AppTokenSecretRef = req.AppTokenSecretRef; s.Enabled = req.Enabled ?? s.Enabled;
+            s.WebhookSecretRef = req.WebhookSecretRef; s.AppTokenSecretRef = req.AppTokenSecretRef; s.Enabled = req.Enabled ?? s.Enabled; s.AutoJoin = req.AutoJoin ?? s.AutoJoin;
             await db.SaveChangesAsync();
-            await audit.WriteAsync("git_server.updated", "git_server", id.ToString(), new { s.Name, s.Enabled });
+            await audit.WriteAsync("git_server.updated", "git_server", id.ToString(), new { s.Name, s.Enabled, s.AutoJoin });
             return Ok(new { ok = true });
         });
 
@@ -284,13 +285,14 @@ public sealed record RepoSettingsRequest(string? PostPolicy, bool? InlineComment
 public sealed record TriggerDto(string Name, bool Enabled, bool CancelOnNewCommit, string[] Events, string[] Branches, string[] Paths, string[] Labels);
 public sealed record ScenarioDto(Guid? Id, string Name, string Kind, string? Command, object? Config, string[] CriteriaTags, bool Required, bool Enabled);
 public sealed record MapRefreshRequest(string? Branch);
-public sealed record GitServerRequest(string Name, string? Kind, string WebUrl, string? ApiUrl, string? OAuthClientId, string? OAuthClientSecretRef, string? WebhookSecretRef, string? AppTokenSecretRef, bool? Enabled);
+public sealed record GitServerRequest(string Name, string? Kind, string WebUrl, string? ApiUrl, string? OAuthClientId, string? OAuthClientSecretRef, string? WebhookSecretRef, string? AppTokenSecretRef, bool? Enabled, bool? AutoJoin = null);
 
 public static class ProjectsRegistration
 {
     public static IServiceCollection AddProjects(this IServiceCollection s, IConfiguration config)
     {
         s.AddModuleDb<ProjectsDbContext>(config, "Projects");
+        s.AddScoped<GitTokenResolver>();
         s.AddScoped<IGitHost, GitHubHost>();
         s.AddScoped<RepoAuthorizer>();
         s.AddScoped<PrSyncService>();

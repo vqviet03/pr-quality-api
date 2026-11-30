@@ -136,7 +136,7 @@ public sealed class AccessPolicy(AccessDbContext db, ICurrentUser user)
     public void RequireMember()
     {
         if (!user.IsAuthenticated) throw AppException.Unauthorized();
-        if (user.OrgId == Guid.Empty) throw AppException.Forbidden("no_organization", "Tài khoản chưa thuộc tổ chức nào. Hãy dùng lời mời để tham gia.");
+        if (user.OrgId == Guid.Empty) throw AppException.Forbidden("no_organization", "Tài khoản chưa thuộc tổ chức. Máy chủ Git này không tự thêm thành viên; liên hệ quản trị để được mời.");
     }
 
     public static async Task SeedRoleMatrixAsync(AccessDbContext db, Guid orgId)

@@ -72,10 +72,10 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     public HttpClient Anonymous() => CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = true });
 
     /// <summary>Signs in through the real OAuth endpoints against the fake Git server consent page.</summary>
-    public async Task<HttpClient> LoginAsync(string login)
+    public async Task<HttpClient> LoginAsync(string login, Guid? serverId = null)
     {
         var c = Anonymous();
-        var start = await c.GetAsync($"/v1/auth/github/start?serverId={DemoSeed.FakeServerId}&returnUrl=/");
+        var start = await c.GetAsync($"/v1/auth/github/start?serverId={serverId ?? DemoSeed.FakeServerId}&returnUrl=/");
         Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
         var consent = await c.GetStringAsync(start.Headers.Location!.PathAndQuery);
         var href = WebUtility.HtmlDecode(Regex.Match(consent, $"data-login='{login}'[^>]*href='([^']*)'").Groups[1].Value);

@@ -13,7 +13,7 @@ public static class AccessEndpoints
 
     public static object ServerDto(GitServer s) => new
     {
-        s.Id, s.Name, s.Kind, s.WebUrl, s.IsDefault, s.Enabled, s.LastProbeAt, s.LastProbeError,
+        s.Id, s.Name, s.Kind, s.WebUrl, s.IsDefault, s.Enabled, s.AutoJoin, s.LastProbeAt, s.LastProbeError,
         capabilities = Json.Deserialize(s.CapabilitiesJson, new Dictionary<string, bool>()),
         oauthConfigured = s.Kind == "fake" || !string.IsNullOrEmpty(s.OAuthClientId),
     };
@@ -78,6 +78,14 @@ public static class AccessEndpoints
             if (st.Mode == "login")
             {
                 var org = await db.Memberships.Where(m => m.UserId == userId).OrderBy(m => m.JoinedAt).Select(m => m.OrgId).FirstOrDefaultAsync();
+                // Internal company Git: whoever can sign in is an employee and joins without an invitation.
+                if (org == Guid.Empty && server.AutoJoin && await db.Orgs.OrderBy(o => o.CreatedAt).FirstOrDefaultAsync() is { } company)
+                {
+                    db.Memberships.Add(new Membership { OrgId = company.Id, UserId = userId, Role = company.DefaultRole, JoinedAt = clock.UtcNow });
+                    await db.SaveChangesAsync();
+                    await audit.WriteAsync("member.auto_joined", "user", userId.ToString(), new { login = info.Login, server = server.Name, role = company.DefaultRole });
+                    org = company.Id;
+                }
                 await sessions.CreateAsync(userId, org, AuthKind.GitHub, server.Id, http.Response, http.RequestAborted);
             }
             return Results.Redirect(frontend + st.ReturnUrl);
@@ -206,7 +214,7 @@ public static class AccessEndpoints
             var invites = await db.Invitations.AsNoTracking().Where(i => i.OrgId == user.OrgId && i.AcceptedAt == null).Select(i => new { i.Id, i.Invitee, i.Role, i.ExpiresAt }).ToListAsync();
             return Ok(new
             {
-                org.Id, org.Name, org.Slug, org.MaxConcurrentJobs,
+                org.Id, org.Name, org.Slug, org.MaxConcurrentJobs, org.DefaultRole,
                 members = members.Select(m => new
                 {
                     m.userId, m.DisplayName, m.Email, m.Role, m.JoinedAt,
@@ -226,6 +234,20 @@ public static class AccessEndpoints
             await db.SaveChangesAsync();
             await audit.WriteAsync("member.invited", "invitation", req.Invitee, new { req.Role });
             return Ok(new { url = $"{config["App:FrontendUrl"]?.TrimEnd('/')}/invite/{token}", expiresInDays = 7 });
+        });
+
+        a.MapPatch("/organization", async (OrgSettingsRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
+        {
+            await policy.RequireAsync(Permissions.MembersManage);
+            var org = await db.Orgs.FirstAsync(o => o.Id == user.OrgId);
+            if (req.DefaultRole is { } role)
+            {
+                if (role == Roles.Owner || !Permissions.Defaults.ContainsKey(role)) throw AppException.BadRequest("invalid_role", "Vai trò mặc định không hợp lệ.");
+                org.DefaultRole = role;
+            }
+            await db.SaveChangesAsync();
+            await audit.WriteAsync("organization.updated", "organization", org.Id.ToString(), new { org.DefaultRole });
+            return Ok(new { org.DefaultRole });
         });
 
         a.MapPatch("/members/{userId:guid}", async (Guid userId, RoleChangeRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
@@ -315,3 +337,5 @@ public sealed record InviteRequest(string Invitee, string Role);
 public sealed record RoleChangeRequest(string Role);
 public sealed record RolePermissionsRequest(string[] Permissions);
 public sealed record ManagerAccountRequest(string Username, string Password, string DisplayName, string? Email, string Role);
+
+public sealed record OrgSettingsRequest(string? DefaultRole);
