@@ -10,10 +10,27 @@ namespace PrQuality.Shared;
 
 public static class SharedRegistration
 {
-    /// <summary>Registers a module DbContext. Connection "ConnectionStrings:{module}" falls back to "ConnectionStrings:Postgres".</summary>
+    /// <summary>
+    /// Database group of each module, so a deployment can give each group its own database (e.g. one Neon project
+    /// per group) with four connection strings instead of one per module.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> ModuleGroups = new Dictionary<string, string>
+    {
+        ["Access"] = "Identity", ["Usage"] = "Identity",
+        ["Projects"] = "Projects", ["AI"] = "Projects", ["FakeGit"] = "Projects",
+        ["Review"] = "Review", ["Fixes"] = "Review",
+        ["Execution"] = "Execution", ["Jobs"] = "Execution", ["Platform"] = "Execution",
+    };
+
+    /// <summary>
+    /// Registers a module DbContext. Connection lookup: "ConnectionStrings:{module}", then the module's group
+    /// ("ConnectionStrings:Identity|Projects|Review|Execution"), then "ConnectionStrings:Postgres".
+    /// </summary>
     public static IServiceCollection AddModuleDb<T>(this IServiceCollection s, IConfiguration config, string module) where T : ModuleDbContext
     {
-        var cs = config.GetConnectionString(module) ?? config.GetConnectionString("Postgres")
+        var cs = config.GetConnectionString(module)
+            ?? (ModuleGroups.TryGetValue(module, out var group) && module != group ? config.GetConnectionString(group) : null)
+            ?? config.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required");
         s.AddDbContext<T>(o => o.UseNpgsql(cs, n => n.MigrationsHistoryTable("__ef", module.ToLowerInvariant())));
         s.AddSingleton(new ModuleRegistration(module, typeof(T), typeof(T).Assembly));

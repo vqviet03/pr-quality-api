@@ -7,8 +7,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # single: one database, schema per module (local/dev). split: one database per module group, as on Neon.
+        db_layout: [single, split]
+    name: test (${{ matrix.db_layout }} database)
     env:
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
+      PRQ_TEST_DB_LAYOUT: ${{ matrix.db_layout }}
     services:
       postgres:
         image: postgres:17
@@ -26,4 +33,4 @@ jobs:
       - run: dotnet build
       # Tests run as root so the Linux runner sandbox (unshare + setpriv + prlimit) is exercised.
       # sudo resets the environment: pass PATH (setup-node / setup-dotnet), node modules and the browser location explicitly.
-      - run: sudo env "PATH=$PATH" "DOTNET_ROOT=$DOTNET_ROOT" "NODE_PATH=$(npm root -g)" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" dotnet test --no-build --logger "console;verbosity=normal"
+      - run: sudo env "PATH=$PATH" "DOTNET_ROOT=$DOTNET_ROOT" "NODE_PATH=$(npm root -g)" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" "PRQ_TEST_DB_LAYOUT=$PRQ_TEST_DB_LAYOUT" dotnet test --no-build --logger "console;verbosity=normal"

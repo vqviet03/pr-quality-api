@@ -31,17 +31,24 @@ Gói Free cho mỗi project **100 CU-giờ/tháng** (compute 0,25 CU chạy đư
 
 Đã đo trên bản chạy thử: trong nhiều phút đứng yên, app không mở kết nối nào tới DB.
 
-## 1. Database Neon
+## 1. Database Neon (4 project)
 
-Project **`pr-quality`** đã được tạo sẵn: region AWS Singapore, Postgres 17, database `prq`, role `prq_owner`.
+Dữ liệu chia theo nhóm module, mỗi nhóm một project Neon. Mỗi project có hạn mức Free riêng (100 CU-giờ, 1 GB lưu trữ, 5 GB băng thông mỗi tháng), và phần ghi nhiều (lượt chạy, sự kiện Runbox, hàng đợi) không làm đầy dung lượng của phần còn lại. Cả 4 project đã được tạo sẵn ở **AWS US West 2 (Oregon)**, Postgres 17, database `prq`, role `prq_owner`:
 
-Neon Console → project `pr-quality` → **Connect** → chọn branch `main`, database `prq`, role `prq_owner`, **tắt Connection pooling** → chép các giá trị vào chuỗi theo định dạng Npgsql:
+| Project Neon | Biến cấu hình | Module |
+|---|---|---|
+| `prq-identity` | `ConnectionStrings__Identity` | Người dùng, phiên, quyền, nhật ký, hạn mức |
+| `prq-projects` | `ConnectionStrings__Projects` | Repository, PR, webhook, bản đồ dự án, cấu hình và lượt gọi AI |
+| `prq-review` | `ConnectionStrings__Review` | Yêu cầu, phát hiện, phương án sửa, phê duyệt |
+| `prq-execution` | `ConnectionStrings__Execution` | Lượt chạy, Runbox, hàng đợi job, khóa mã hóa, khóa bí mật |
+
+Với mỗi project: Neon Console → project → **Connect** → database `prq`, role `prq_owner`, **tắt Connection pooling** → chép host và mật khẩu vào chuỗi:
 
 ```text
-Host=<endpoint>.c-5.ap-southeast-1.aws.neon.tech;Port=5432;Database=prq;Username=prq_owner;Password=<mật khẩu>;SSL Mode=Require;Keepalive=30
+Host=<endpoint>.<cell>.us-west-2.aws.neon.tech;Port=5432;Database=prq;Username=prq_owner;Password=<mật khẩu>;SSL Mode=Require;Keepalive=30
 ```
 
-Migration chạy tự động mỗi lần deploy.
+Một trang chỉ chạm các project cần thiết. Khi không ai dùng app, cả 4 project đều ngủ. Migration chạy tự động mỗi lần deploy, trên đúng project của từng module. Muốn dùng một DB duy nhất (ví dụ khi cài trong công ty) thì chỉ đặt `ConnectionStrings__Postgres`.
 
 ## 2. GitHub OAuth App và token
 
@@ -54,7 +61,7 @@ Mở [Cloud Shell](https://shell.cloud.google.com), chạy:
 ```bash
 gh auth login                               # đăng nhập GitHub CLI (repo private); script cũng dùng phiên này để tự đặt secret
 gh api repos/vqviet03/pr-quality-api/contents/deploy/vm/gcp-create.sh -H 'Accept: application/vnd.github.raw' > gcp-create.sh
-bash gcp-create.sh <project-id>             # mặc định zone asia-southeast1-b, máy e2-standard-2
+bash gcp-create.sh <project-id>             # mặc định zone us-west1-b (Oregon, cùng vùng với Neon), máy e2-standard-2
 ```
 
 Nếu không muốn dùng `gh`: mở file `deploy/vm/gcp-create.sh` trên GitHub, bấm **Download raw file**, rồi dùng menu **Upload** của Cloud Shell.
@@ -108,7 +115,7 @@ VM giữ 3 release gần nhất trong `/opt/prq/releases`.
 ## 7. Vận hành
 
 ```bash
-gcloud compute ssh prq --zone asia-southeast1-b
+gcloud compute ssh prq --zone us-west1-b
 cd /opt/prq
 docker compose -p prq -f current/deploy/vm/compose.yaml logs -f app     # log
 bash current/deploy/vm/deploy.sh --restart                              # tạo lại container với image hiện tại

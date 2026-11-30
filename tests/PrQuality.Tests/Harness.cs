@@ -22,6 +22,15 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
     public static readonly string Admin = Environment.GetEnvironmentVariable("PRQ_TEST_PG_ADMIN") ?? "Host=localhost;Port=5433;Username=postgres;Database=postgres";
     public readonly string Database = $"prq_test_{Guid.NewGuid():N}"[..24];
+
+    /// <summary>
+    /// PRQ_TEST_DB_LAYOUT=split runs every module group in its own database, like the production layout of separate
+    /// Neon projects (identity, projects, review, execution). Default: one database with a schema per module.
+    /// </summary>
+    public static readonly bool Split = Environment.GetEnvironmentVariable("PRQ_TEST_DB_LAYOUT") == "split";
+    private static readonly string[] Groups = ["identity", "projects", "review", "execution"];
+    private IEnumerable<string> Databases => Split ? Groups.Select(g => $"{Database}_{g}") : [Database];
+    private string ConnectionFor(string db) => $"Host=localhost;Port=5433;Database={db};Username=prq;Password=prq-dev-only";
     public string ConnectionString => $"Host=localhost;Port=5433;Database={Database};Username=prq;Password=prq-dev-only";
     public string Root { get; } = Path.Combine(Path.GetTempPath(), "prq-tests-" + Guid.NewGuid().ToString("N")[..8]);
 
@@ -33,7 +42,7 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         // UseSetting feeds host configuration early enough for service registration (ConfigureAppConfiguration runs too late).
         var settings = new Dictionary<string, string?>
         {
-            ["ConnectionStrings:Postgres"] = ConnectionString,
+            ["ConnectionStrings:Postgres"] = Split ? ConnectionFor($"{Database}_execution") : ConnectionString,
             ["App:PublicApiUrl"] = "http://localhost",
             ["App:FrontendUrl"] = "http://localhost",
             // Same storage as the Cloud Run deployment: artifacts and the key ring live in PostgreSQL.
@@ -44,6 +53,8 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["Runbox:ReaperSeconds"] = "1",
             ["Review:CiWaitMinutes"] = "1",
         };
+        if (Split)   // the documented production keys: one connection string per group
+            foreach (var g in Groups) settings[$"ConnectionStrings:{char.ToUpperInvariant(g[0])}{g[1..]}"] = ConnectionFor($"{Database}_{g}");
         foreach (var (k, v) in settings.Concat(Overrides)) builder.UseSetting(k, v);
     }
 
@@ -52,7 +63,7 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         await using (var conn = new NpgsqlConnection(Admin))
         {
             await conn.OpenAsync();
-            await new NpgsqlCommand($"CREATE DATABASE {Database} OWNER prq", conn).ExecuteNonQueryAsync();
+            foreach (var db in Databases) await new NpgsqlCommand($"CREATE DATABASE {db} OWNER prq", conn).ExecuteNonQueryAsync();
         }
         using var scope = Services.CreateScope();
         await scope.ServiceProvider.GetRequiredService<Migrator>().MigrateAsync();
@@ -65,7 +76,7 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         NpgsqlConnection.ClearAllPools();
         await using var conn = new NpgsqlConnection(Admin);
         await conn.OpenAsync();
-        await new NpgsqlCommand($"DROP DATABASE IF EXISTS {Database} WITH (FORCE)", conn).ExecuteNonQueryAsync();
+        foreach (var db in Databases) await new NpgsqlCommand($"DROP DATABASE IF EXISTS {db} WITH (FORCE)", conn).ExecuteNonQueryAsync();
         try { Directory.Delete(Root, true); } catch { }
     }
 

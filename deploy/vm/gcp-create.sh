@@ -9,7 +9,7 @@
 set -euo pipefail
 
 PROJECT=${1:?usage: gcp-create.sh <project-id> [zone]}
-ZONE=${2:-asia-southeast1-b}
+ZONE=${2:-us-west1-b}   # Oregon, next to the Neon projects (aws-us-west-2)
 REGION=${ZONE%-*}
 NAME=${PRQ_VM_NAME:-prq}
 MACHINE=${PRQ_MACHINE_TYPE:-e2-standard-2}
