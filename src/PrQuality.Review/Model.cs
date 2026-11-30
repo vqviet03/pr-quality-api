@@ -98,6 +98,9 @@ public sealed class AgentMessage
     public string Text { get; set; } = "";
     public string SourcesJson { get; set; } = "[]";
     public string? Kind { get; set; } // conclusion | hypothesis | request_change
+    /// <summary>answering | done | failed — agent replies are written in the background.</summary>
+    public string Status { get; set; } = "done";
+    public bool RequestChange { get; set; }
     public Guid? RepoId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 }

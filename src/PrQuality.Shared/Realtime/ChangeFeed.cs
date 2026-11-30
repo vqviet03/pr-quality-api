@@ -9,14 +9,17 @@ namespace PrQuality.Shared.Realtime;
 /// <summary>"Something about these records changed": entity name and ids only, never content. Clients refetch through the API.</summary>
 public sealed record ChangeNotice(Guid? OrgId, string Entity, string[] Ids);
 
+/// <summary>Part of an answer being written for one user (e.g. an AI reply); delivered only to that user's open tabs.</summary>
+public sealed record TextDelta(Guid UserId, string Key, string Text);
+
 /// <summary>In-process fan-out of change notices to open browser streams (one channel per connection).</summary>
 public sealed class ChangeFeed
 {
-    private readonly ConcurrentDictionary<Guid, Channel<ChangeNotice>> _subscribers = new();
+    private readonly ConcurrentDictionary<Guid, Channel<object>> _subscribers = new();
 
-    public (Guid Id, ChannelReader<ChangeNotice> Reader) Subscribe()
+    public (Guid Id, ChannelReader<object> Reader) Subscribe()
     {
-        var channel = Channel.CreateBounded<ChangeNotice>(new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
+        var channel = Channel.CreateBounded<object>(new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
         var id = Guid.NewGuid();
         _subscribers[id] = channel;
         return (id, channel.Reader);
@@ -27,6 +30,8 @@ public sealed class ChangeFeed
     public int Subscribers => _subscribers.Count;
 
     public void Publish(ChangeNotice notice) { foreach (var c in _subscribers.Values) c.Writer.TryWrite(notice); }
+
+    public void Publish(TextDelta delta) { foreach (var c in _subscribers.Values) c.Writer.TryWrite(delta); }
 }
 
 /// <summary>

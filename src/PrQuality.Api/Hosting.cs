@@ -132,15 +132,24 @@ public static class Hosting
                     }
                     if (!await waiting) break;
                     waiting = null;
-                    await Task.Delay(250, ct);   // coalesce bursts (a review writes many rows) into one message
+                    await Task.Delay(120, ct);   // coalesce bursts (a review writes many rows) into one message
                     var batch = new Dictionary<string, HashSet<string>>();
-                    while (reader.TryRead(out var n))
-                        if (n.OrgId is null || n.OrgId == user.OrgId)
+                    var deltas = new List<(string Key, System.Text.StringBuilder Text)>();
+                    while (reader.TryRead(out var item))
+                    {
+                        if (item is PrQuality.Shared.Realtime.ChangeNotice n && (n.OrgId is null || n.OrgId == user.OrgId))
                             (batch.TryGetValue(n.Entity, out var ids) ? ids : batch[n.Entity] = []).UnionWith(n.Ids);
-                    if (batch.Count == 0) continue;
-                    var data = Json.Serialize(new { changes = batch.Select(kv => new { entity = kv.Key, ids = kv.Value }) });
-                    await http.Response.WriteAsync($"event: change\ndata: {data}\n\n", ct);
-                    await http.Response.Body.FlushAsync(ct);
+                        else if (item is PrQuality.Shared.Realtime.TextDelta d && d.UserId == user.UserId)
+                        {
+                            if (deltas.Count > 0 && deltas[^1].Key == d.Key) deltas[^1].Text.Append(d.Text);
+                            else deltas.Add((d.Key, new System.Text.StringBuilder(d.Text)));
+                        }
+                    }
+                    foreach (var (key, text) in deltas)
+                        await http.Response.WriteAsync($"event: delta\ndata: {Json.Serialize(new { key, text = text.ToString() })}\n\n", ct);
+                    if (batch.Count > 0)
+                        await http.Response.WriteAsync($"event: change\ndata: {Json.Serialize(new { changes = batch.Select(kv => new { entity = kv.Key, ids = kv.Value }) })}\n\n", ct);
+                    if (deltas.Count > 0 || batch.Count > 0) await http.Response.Body.FlushAsync(ct);
                 }
             }
             catch (OperationCanceledException) { }

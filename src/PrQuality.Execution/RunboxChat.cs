@@ -35,7 +35,7 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
             foreach (var f in Directory.EnumerateFiles(st.Workspace, "*", SearchOption.AllDirectories).Where(f => !f.Contains("/.prq/") && new FileInfo(f).Length < 200_000).Take(200))
                 files[Path.GetRelativePath(st.Workspace, f)] = await File.ReadAllTextAsync(f, ctx.CancellationToken);
 
-        var stream = new ReplyStream(t => events.AppendAsync(p.SessionId, Channels.Chat, "chat.agent_delta", new { replyTo = p.MessageId, text = t }));
+        var stream = new MarkerStream(Marker, t => events.AppendAsync(p.SessionId, Channels.Chat, "chat.agent_delta", new { replyTo = p.MessageId, text = t }));
         AgentResult result;
         try
         {
@@ -74,48 +74,13 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
     /// <summary>Reply text before the marker; after it, the proposal JSON. Plain JSON answers (older prompts) are accepted too.</summary>
     public static (string Reply, AgentProposal? Proposal, List<string> FilesRead) Parse(string text)
     {
-        var i = text.IndexOf(Marker, StringComparison.Ordinal);
-        if (i < 0 && text.TrimStart().StartsWith('{') && AgentRunner.ParseJson<AgentReply?>(text, null) is { } legacy)
+        var (prose, json) = MarkerStream.Split(text, Marker);
+        if (json is null && prose.StartsWith('{') && AgentRunner.ParseJson<AgentReply?>(prose, null) is { } legacy)
             return (legacy.Reply, legacy.Proposal, legacy.FilesRead ?? []);
-        if (i < 0) return (text.Trim(), null, []);
-        var tail = AgentRunner.ParseJson<ProposalTail?>(text[(i + Marker.Length)..], null);
-        return (text[..i].Trim(), tail?.Proposal, tail?.FilesRead ?? []);
+        if (json is null) return (prose, null, []);
+        var tail = AgentRunner.ParseJson<ProposalTail?>(json, null);
+        return (prose, tail?.Proposal, tail?.FilesRead ?? []);
     }
 
     private sealed record ProposalTail(AgentProposal? Proposal, List<string>? FilesRead);
-
-    /// <summary>
-    /// Forwards streamed text in small batches and stops at the proposal marker; text that could be the start of the marker is
-    /// held back until it is clear.
-    /// </summary>
-    private sealed class ReplyStream(Func<string, Task<long>> emit)
-    {
-        private readonly System.Text.StringBuilder _pending = new();
-        private bool _stopped;
-        public bool Any { get; private set; }
-
-        public async Task WriteAsync(string chunk)
-        {
-            if (_stopped) return;
-            _pending.Append(chunk);
-            var text = _pending.ToString();
-            var at = text.IndexOf(Marker, StringComparison.Ordinal);
-            if (at >= 0) { _stopped = true; await Emit(text[..at].TrimEnd()); _pending.Clear(); return; }
-            var safe = text.Length - (Marker.Length - 1);
-            if (safe >= 24) { await Emit(text[..safe]); _pending.Remove(0, safe); }
-        }
-
-        public async Task FlushAsync()
-        {
-            if (!_stopped && _pending.Length > 0) await Emit(_pending.ToString().TrimEnd());
-            _pending.Clear();
-        }
-
-        private async Task Emit(string t)
-        {
-            if (t.Length == 0) return;
-            Any = true;
-            await emit(t);
-        }
-    }
 }
