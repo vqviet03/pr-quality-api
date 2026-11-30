@@ -48,6 +48,19 @@ public sealed class AiProvider
     public DateTimeOffset UpdatedAt { get; set; }
 }
 
+/// <summary>Organization settings for how much code a review may send to the model, set in the portal.</summary>
+public sealed class AiSettings
+{
+    public Guid OrgId { get; set; }
+    /// <summary>Budget for code chosen automatically around the diff (estimated tokens).</summary>
+    public int ReviewContextTokens { get; set; } = Defaults.ReviewContextTokens;
+    /// <summary>How many times the reviewer may read more code itself (read_file, find_symbol). 0 turns the tools off.</summary>
+    public int ReviewToolCalls { get; set; } = Defaults.ReviewToolCalls;
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public static class Defaults { public const int ReviewContextTokens = 20_000, ReviewToolCalls = 6; }
+}
+
 public sealed class AgentRun
 {
     public Guid Id { get; set; }
@@ -76,19 +89,37 @@ public sealed class AiDbContext(DbContextOptions<AiDbContext> o) : ModuleDbConte
     public override string Schema => "ai";
     public DbSet<AiProvider> Providers => Set<AiProvider>();
     public DbSet<AgentRun> AgentRuns => Set<AgentRun>();
+    public DbSet<AiSettings> Settings => Set<AiSettings>();
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<AiProvider>(e => { e.ToTable("providers"); e.HasIndex(x => new { x.OrgId, x.Name }).IsUnique(); });
         b.Entity<AgentRun>(e => { e.ToTable("agent_runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.CostUsd).HasPrecision(12, 6); });
+        b.Entity<AiSettings>(e => { e.ToTable("settings"); e.HasKey(x => x.OrgId); });
         b.Entity<AiProvider>().Property(x => x.InputPricePerMTok).HasPrecision(10, 4);
         b.Entity<AiProvider>().Property(x => x.OutputPricePerMTok).HasPrecision(10, 4);
         base.OnModelCreating(b);
     }
 }
 
-public sealed record ModelRequest(AgentRole Role, string Model, string System, string User, object? Context, int MaxTokens);
+public sealed record ModelRequest(AgentRole Role, string Model, string System, string User, object? Context, int MaxTokens)
+{
+    /// <summary>Stable text sent before <see cref="System"/> and marked for prompt caching (repository summary, rules).</summary>
+    public string? CachedPrefix { get; init; }
+    public IReadOnlyList<AgentTool> Tools { get; init; } = [];
+    /// <summary>Runs one tool call; returns the text given back to the model.</summary>
+    public Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool { get; init; }
+    public int MaxToolCalls { get; init; }
+}
+
+/// <summary>A tool the backend grants an agent call. <see cref="Properties"/> is the JSON schema of each input property.</summary>
+public sealed record AgentTool(string Name, string Description, IReadOnlyDictionary<string, object> Properties, string[] Required);
+
+/// <summary>Extra options for one agent call: a cacheable prompt prefix and tools with a call limit.</summary>
+public sealed record AgentCallOptions(string? CachedPrefix = null, IReadOnlyList<AgentTool>? Tools = null,
+    Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0);
 public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
 {
+    public int ToolCalls { get; init; }
     public TokenUsage Usage => new(InputTokens, OutputTokens, CacheWriteTokens, CacheReadTokens);
 }
 
@@ -121,7 +152,7 @@ public sealed class FixtureModelProvider(IEnumerable<IFixtureResponder> responde
         var responder = responders.FirstOrDefault(x => x.Role == r.Role.Name)
             ?? throw new InvalidOperationException($"No fixture responder for {r.Role.Name}");
         var text = responder.Respond(r);
-        return Task.FromResult(new ModelResponse(text, (r.System.Length + r.User.Length) / 4, text.Length / 4));
+        return Task.FromResult(new ModelResponse(text, ((r.CachedPrefix?.Length ?? 0) + r.System.Length + r.User.Length) / 4, text.Length / 4));
     }
 
     /// <summary>Emits the fixture answer in small chunks, like a model streaming tokens.</summary>
@@ -138,51 +169,109 @@ public sealed class FixtureModelProvider(IEnumerable<IFixtureResponder> responde
 }
 
 /// <summary>Claude via the official Anthropic SDK. API key comes from the secret store, never from the DB.</summary>
-public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvider
+public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration config) : IModelProvider
 {
     public string Kind => "anthropic";
+
+    /// <summary>AI:AnthropicBaseUrl routes calls through a company gateway or proxy; default is the Anthropic API.</summary>
+    private AnthropicClient Client(string key) =>
+        config["AI:AnthropicBaseUrl"] is { Length: > 0 } url ? new AnthropicClient { ApiKey = key, BaseUrl = url, MaxRetries = 1 } : new AnthropicClient { ApiKey = key };
 
     public async Task<ModelResponse> CompleteAsync(AiProvider config, ModelRequest r, CancellationToken ct)
     {
         var key = secrets.Get(config.ApiKeySecretRef) ?? throw new TransientAiException($"Missing secret {config.ApiKeySecretRef}");
-        var client = new AnthropicClient { ApiKey = key };
+        var client = Client(key);
         try
         {
-            var response = await client.Messages.Create(new MessageCreateParams
+            var messages = new List<MessageParam> { new UserMessageParam { Content = r.User } };
+            long input = 0, output = 0, cacheWrite = 0, cacheRead = 0;
+            var calls = 0;
+            while (true)
             {
-                Model = r.Model,
-                MaxTokens = r.MaxTokens,
-                System = r.System,
-                OutputConfig = new OutputConfig { Effort = Effort.Medium },
-                Messages = [new UserMessageParam { Content = r.User }],
-            }, ct);
-            if (response.StopReason == "refusal") throw new TransientAiException("Model declined the request (refusal)");
-            var text = string.Concat(response.Content.Select(b => b.Value).OfType<TextBlock>().Select(t => t.Text));
-            return new ModelResponse(text, response.Usage.InputTokens, response.Usage.OutputTokens, response.Usage.CacheCreationInputTokens ?? 0, response.Usage.CacheReadInputTokens ?? 0);
+                // Out of tool calls: one last turn without tools makes the model answer with what it has.
+                var allowTools = r.Tools.Count > 0 && r.OnTool is not null && calls < r.MaxToolCalls;
+                var response = await client.Messages.Create(BuildParams(r, messages, allowTools), ct);
+                input += response.Usage.InputTokens; output += response.Usage.OutputTokens;
+                cacheWrite += response.Usage.CacheCreationInputTokens ?? 0; cacheRead += response.Usage.CacheReadInputTokens ?? 0;
+                if (response.StopReason == "refusal") throw new TransientAiException("Model declined the request (refusal)");
+                if (response.StopReason != "tool_use" || !allowTools)
+                {
+                    var text = string.Concat(response.Content.Select(b => b.Value).OfType<TextBlock>().Select(t => t.Text));
+                    return new ModelResponse(text, input, output, cacheWrite, cacheRead) { ToolCalls = calls };
+                }
+                // Echo the assistant turn (thinking blocks unchanged), then answer every tool call in one user turn.
+                var assistant = new List<ContentBlockParam>();
+                var results = new List<ContentBlockParam>();
+                foreach (var block in response.Content)
+                {
+                    if (block.TryPickText(out var text)) assistant.Add(new TextBlockParam { Text = text.Text });
+                    else if (block.TryPickThinking(out var thinking)) assistant.Add(new ThinkingBlockParam { Thinking = thinking.Thinking, Signature = thinking.Signature });
+                    else if (block.TryPickRedactedThinking(out var redacted)) assistant.Add(new RedactedThinkingBlockParam { Data = redacted.Data });
+                    else if (block.TryPickToolUse(out var use))
+                    {
+                        assistant.Add(new ToolUseBlockParam { ID = use.ID, Name = use.Name, Input = use.Input });
+                        calls++;
+                        string result;
+                        try { result = await r.OnTool!(use.Name, System.Text.Json.JsonSerializer.SerializeToElement(use.Input), ct); }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { result = $"Error: {ex.Message}"; }
+                        results.Add(new ToolResultBlockParam { ToolUseID = use.ID, Content = result });
+                    }
+                }
+                messages.Add(new AssistantMessageParam { Content = assistant });
+                messages.Add(new UserMessageParam { Content = results });
+            }
         }
         catch (Anthropic.Exceptions.AnthropicRateLimitException ex) { throw new TransientAiException(ex.Message); }
         catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
         catch (HttpRequestException ex) { throw new TransientAiException(ex.Message); }
     }
 
+    /// <summary>
+    /// Request for one turn. The stable prefix (repository summary, rules) is its own system block with a cache breakpoint, and
+    /// top-level automatic caching caches the rest of the conversation, so each tool-call turn re-reads the earlier turns from
+    /// the cache instead of paying full input price for them.
+    /// </summary>
+    public static MessageCreateParams BuildParams(ModelRequest r, List<MessageParam> messages, bool allowTools)
+    {
+        var system = new List<TextBlockParam>();
+        if (!string.IsNullOrEmpty(r.CachedPrefix)) system.Add(new TextBlockParam { Text = r.CachedPrefix, CacheControl = new CacheControlEphemeral() });
+        system.Add(new TextBlockParam { Text = r.System });
+        var p = new MessageCreateParams
+        {
+            Model = r.Model,
+            MaxTokens = r.MaxTokens,
+            System = system,
+            OutputConfig = new OutputConfig { Effort = Effort.Medium },
+            Messages = messages,
+            CacheControl = new CacheControlEphemeral(),
+        };
+        if (r.Tools.Count > 0)
+        {
+            // Tools stay declared on every turn (changing them would invalidate the cache); the last turn only forbids calling them.
+            p = p with
+            {
+                Tools = r.Tools.Select(t => (ToolUnion)new Tool
+                {
+                    Name = t.Name, Description = t.Description,
+                    InputSchema = new() { Properties = t.Properties.ToDictionary(kv => kv.Key, kv => System.Text.Json.JsonSerializer.SerializeToElement(kv.Value)), Required = t.Required },
+                }).ToList(),
+                ToolChoice = allowTools ? new ToolChoiceAuto() : new ToolChoiceNone(),
+            };
+        }
+        return p;
+    }
+
     /// <summary>Streams text deltas to the caller as Claude generates them (chat replies, explanations).</summary>
     public async Task<ModelResponse> StreamAsync(AiProvider config, ModelRequest r, Func<string, Task> onText, CancellationToken ct)
     {
         var key = secrets.Get(config.ApiKeySecretRef) ?? throw new TransientAiException($"Missing secret {config.ApiKeySecretRef}");
-        var client = new AnthropicClient { ApiKey = key };
+        var client = Client(key);
         var text = new System.Text.StringBuilder();
         long input = 0, output = 0, cacheWrite = 0, cacheRead = 0;
         var refused = false;
         try
         {
-            var parameters = new MessageCreateParams
-            {
-                Model = r.Model,
-                MaxTokens = r.MaxTokens,
-                System = r.System,
-                OutputConfig = new OutputConfig { Effort = Effort.Medium },
-                Messages = [new UserMessageParam { Content = r.User }],
-            };
+            var parameters = BuildParams(r with { Tools = [] }, [new UserMessageParam { Content = r.User }], false);
             await foreach (var e in client.Messages.CreateStreaming(parameters, ct))
             {
                 if (e.TryPickContentBlockDelta(out var delta) && delta.Delta.TryPickText(out var chunk))
@@ -220,7 +309,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
     /// <param name="onText">When set, the answer is streamed to it as it is generated. Once text has been streamed a failure is
     /// not retried on a fallback provider (the reader would see two answers spliced together).</param>
     public async Task<AgentResult> RunAsync(Guid orgId, Guid? repoId, AgentRole role, string system, string user, object? context,
-        IEnumerable<string> sources, CancellationToken ct, Func<string, Task>? onText = null)
+        IEnumerable<string> sources, CancellationToken ct, Func<string, Task>? onText = null, AgentCallOptions? options = null)
     {
         await usage.EnsureWithinQuotaAsync(orgId, "ai_tokens", repoId, ct);
         var configs = await db.Providers.Where(p => p.OrgId == orgId && p.Enabled).OrderBy(p => p.Priority).ToListAsync(ct);
@@ -248,7 +337,11 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
             var streamed = false;
             try
             {
-                var request = new ModelRequest(role, model, system, user, context, role.MaxTokens);
+                var request = new ModelRequest(role, model, system, user, context, role.MaxTokens)
+                {
+                    CachedPrefix = options?.CachedPrefix, Tools = options?.Tools ?? [], OnTool = options?.OnTool,
+                    MaxToolCalls = Math.Min(options?.MaxToolCalls ?? 0, role.MaxToolCalls),
+                };
                 var res = onText is null
                     ? await impl.CompleteAsync(cfg, request, timeout.Token)
                     : await impl.StreamAsync(cfg, request, async t => { streamed = true; await onText(t); }, timeout.Token);

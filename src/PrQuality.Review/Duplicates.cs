@@ -19,29 +19,31 @@ public sealed record CodeClone(string Path, int Start, int End, string TargetPat
 /// aligned shingle by shingle to measure the exact copied range. Only copies that include lines this pull request adds are
 /// reported, and only when they are at least <see cref="Fingerprints.MinCloneLines"/> significant lines long.
 /// </summary>
+public sealed record DuplicateResult(List<CodeClone> Clones, List<SimilarRegion> Similar);
+
 public sealed class DuplicateFinder(ProjectsDbContext projects)
 {
     /// <summary>Fingerprints found in more files than this are boilerplate (license headers, generated patterns).</summary>
     private const int CommonHashFiles = 8;
     private const int MaxCandidateFiles = 10;
 
-    public async Task<List<CodeClone>> FindAsync(Repository repo, GitServer server, IGitHost host, GitRepoRef gref, IReadOnlyList<PrFile> files, string headSha, CancellationToken ct)
+    public async Task<DuplicateResult> FindAsync(Repository repo, GitServer server, IGitHost host, GitRepoRef gref, IReadOnlyList<PrFile> files, string headSha, CancellationToken ct)
     {
         var prPaths = files.Select(f => f.Path).ToHashSet();
         var sources = files.Where(f => CodeFiles.Eligible(f.Path, f.Content.Length))
             .Select(f => (File: f, Lines: Fingerprints.Normalize(f.Content))).Select(x => (x.File, x.Lines, Shingles: Fingerprints.Shingles(x.Lines))).ToList();
         var relevant = sources.SelectMany(s => s.Shingles.Where(sh => Touches(s.Lines, sh, s.File.AddedLines)).Select(sh => sh.Hash)).ToHashSet();
-        if (relevant.Count == 0) return [];
+        if (relevant.Count == 0) return new([], []);
 
         // Candidate files: indexed files (not changed by this PR) that share fingerprints with the new code.
         var index = await projects.CodeIndexes.AsNoTracking().FirstOrDefaultAsync(s => s.RepoId == repo.Id, ct);
-        var hits = new List<(long Hash, string Path)>();
+        var hits = new List<(long Hash, string Path, int Start, int End)>();
         if (index is { Status: "Ready" })
             foreach (var chunk in relevant.Chunk(1000))
             {
                 var c = chunk.ToList();
-                hits.AddRange((await projects.CodeFingerprints.AsNoTracking().Where(f => f.RepoId == repo.Id && c.Contains(f.Hash)).Select(f => new { f.Hash, f.Path }).ToListAsync(ct))
-                    .Select(x => (x.Hash, x.Path)));
+                hits.AddRange((await projects.CodeFingerprints.AsNoTracking().Where(f => f.RepoId == repo.Id && c.Contains(f.Hash)).Select(f => new { f.Hash, f.Path, f.StartLine, f.EndLine }).ToListAsync(ct))
+                    .Select(x => (x.Hash, x.Path, x.StartLine, x.EndLine)));
             }
         var common = hits.GroupBy(h => h.Hash).Where(g => g.Select(x => x.Path).Distinct().Count() > CommonHashFiles).Select(g => g.Key).ToHashSet();
         var candidates = hits.Where(h => !common.Contains(h.Hash) && !prPaths.Contains(h.Path))
@@ -67,7 +69,12 @@ public sealed class DuplicateFinder(ProjectsDbContext projects)
             if (!kept.Any(k => k.Path == c.Path && k.Start <= c.End && c.Start <= k.End)
                 && !kept.Any(k => k.InPullRequest && c.InPullRequest && k.Path == c.TargetPath && k.TargetPath == c.Path && k.Start <= c.TargetEnd && c.TargetStart <= k.End))
                 kept.Add(c);
-        return kept.OrderBy(c => c.Path).ThenBy(c => c.Start).Take(10).ToList();
+        var reported = kept.OrderBy(c => c.Path).ThenBy(c => c.Start).Take(10).ToList();
+        // Shared fingerprints that are not a reported copy: similar code the reviewer should see (pattern to follow, or a near copy).
+        var similar = hits.Where(h => !common.Contains(h.Hash) && !prPaths.Contains(h.Path) && !reported.Any(c => c.TargetPath == h.Path && c.TargetStart <= h.End && h.Start <= c.TargetEnd))
+            .GroupBy(h => h.Path).OrderByDescending(g => g.Count())
+            .Select(g => new SimilarRegion(g.Key, g.Min(x => x.Start), Math.Min(g.Max(x => x.End), g.Min(x => x.Start) + 50), index!.CommitSha)).Take(5).ToList();
+        return new(reported, similar);
     }
 
     /// <summary>A shingle counts as new code when one of its significant lines was added by the pull request.</summary>

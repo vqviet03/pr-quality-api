@@ -73,6 +73,28 @@ Khi review, `DuplicateFinder` làm 3 bước:
 2. Tải tối đa 10 file nghi ngờ, so từng chuỗi dòng để biết chính xác đoạn bị chép.
 3. Báo phát hiện `duplication` (`verified`) kèm vị trí ở cả hai bên. Phát hiện này cũng bắt cả trường hợp chép giữa các file trong cùng PR.
 
+## Ngữ cảnh review (có trần token)
+
+AI không đọc cả repository. Ngoài diff, bước review gửi kèm các đoạn do `ReviewContextBuilder` chọn bằng chỉ mục code, không dùng AI. Thứ tự ưu tiên:
+1. **Test** của các hàm mà PR sửa: tìm qua tên định danh mà mỗi file nhắc tới.
+2. **Định nghĩa** của những hàm và class mà code mới gọi, khi chúng nằm ngoài PR.
+3. **Nơi gọi** các hàm mà PR sửa.
+4. **Đoạn code tương tự** code mới: có chung dấu vân tay nhưng chưa đủ để coi là chép.
+
+Các đoạn được xếp vào trong trần `ReviewContextTokens` (mặc định 20.000, ước tính 4 ký tự mỗi token). Đoạn nào vượt phần còn lại thì bị bỏ để đoạn nhỏ hơn vẫn vào được. Mỗi lượt review tải tối đa 10 file qua API Git.
+
+**Công cụ đọc thêm:** reviewer được dùng 2 công cụ chỉ đọc, giới hạn ở commit đầu của PR. `read_file` trả tối đa 150 dòng; `find_symbol` tra chỉ mục và các file của PR. Số lần gọi tối đa là `ReviewToolCalls` (mặc định 6; 0 là tắt). Khi hết lượt, lượt cuối gửi `tool_choice: none` để model trả lời bằng những gì đã có. Các đoạn tự đọc được ghi vào nguồn của lượt gọi AI.
+
+Cả hai giá trị chỉnh trong **Portal → Nhà cung cấp AI → Ngữ cảnh khi review** (bảng `ai.settings`, có ghi nhật ký).
+
+**Cache prompt** (prompt caching của Anthropic):
+- Phần đầu prompt ổn định (tóm tắt repository lấy từ bản đồ dự án, cùng nguyên tắc review) là một khối `system` riêng, có điểm cache.
+- Bật thêm cache tự động ở cấp request, nên mỗi lượt gọi công cụ đọc lại các lượt trước từ cache.
+- Danh sách công cụ giữ nguyên ở mọi lượt, vì đổi danh sách sẽ làm mất cache.
+- Token ghi và đọc cache được ghi lại và tính giá riêng.
+
+Đặt `AI:AnthropicBaseUrl` để gọi qua gateway hoặc proxy của công ty.
+
 ## Hàng đợi job
 
 Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng `FOR UPDATE SKIP LOCKED` + lease (`Worker:LeaseSeconds`), **fencing token** tăng mỗi lần claim — kết quả từ worker hết lease bị từ chối. Handler ghi checkpoint để tiếp tục sau khi khởi động lại. Retry có backoff lũy thừa (tối đa 5 phút); giới hạn đồng thời theo tổ chức (`Worker:MaxConcurrentPerOrg`). Loại job: `review.run`, `run.verify`, `map.index`, `code.index`, `agent.answer`, `fix.propose`, `runbox.chat`.
