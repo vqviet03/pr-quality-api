@@ -17,7 +17,7 @@ services:
     # e2-micro has 1 GB: keep the API well below it (Caddy and the OS need the rest; swap absorbs peaks).
     mem_limit: 640m
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "bash", "/usr/local/bin/prq-healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -28,7 +28,8 @@ jobs:
     # Enable once the Google Cloud resources and secrets exist: repository variable DEPLOY_ENABLED=true (docs/deploy-vm.md).
     if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
-    environment: production
+    # No GitHub environment: environments are not available for private repositories on GitHub Free. Secrets are
+    # repository secrets, and Google Cloud only trusts this workflow on main (Workload Identity attribute condition).
     timeout-minutes: 45
     permissions:
       contents: read
