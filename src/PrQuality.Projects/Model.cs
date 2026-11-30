@@ -154,6 +154,11 @@ public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : M
     public DbSet<WebhookDelivery> Deliveries => Set<WebhookDelivery>();
     public DbSet<TriggerRun> TriggerRuns => Set<TriggerRun>();
     public DbSet<ProjectMap> Maps => Set<ProjectMap>();
+    public DbSet<Code.CodeIndexState> CodeIndexes => Set<Code.CodeIndexState>();
+    public DbSet<Code.CodeFile> CodeFiles => Set<Code.CodeFile>();
+    public DbSet<Code.CodeFingerprint> CodeFingerprints => Set<Code.CodeFingerprint>();
+    public DbSet<Code.CodeSymbol> CodeSymbols => Set<Code.CodeSymbol>();
+    public DbSet<Code.CodeRef> CodeRefs => Set<Code.CodeRef>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -166,6 +171,11 @@ public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : M
         b.Entity<WebhookDelivery>(e => { e.ToTable("webhook_deliveries"); e.HasKey(x => new { x.GitServerId, x.DeliveryId }); });
         b.Entity<TriggerRun>(e => { e.ToTable("trigger_runs"); e.HasIndex(x => new { x.RepoId, x.CreatedAt }); });
         b.Entity<ProjectMap>(e => { e.ToTable("project_maps"); e.HasIndex(x => new { x.RepoId, x.CreatedAt }); });
+        b.Entity<Code.CodeIndexState>(e => { e.ToTable("code_indexes"); e.HasKey(x => x.RepoId); });
+        b.Entity<Code.CodeFile>(e => { e.ToTable("code_files"); e.HasKey(x => new { x.RepoId, x.Path }); });
+        b.Entity<Code.CodeFingerprint>(e => { e.ToTable("code_fingerprints"); e.HasIndex(x => new { x.RepoId, x.Hash }); e.HasIndex(x => new { x.RepoId, x.Path }); });
+        b.Entity<Code.CodeSymbol>(e => { e.ToTable("code_symbols"); e.HasIndex(x => new { x.RepoId, x.Name }); e.HasIndex(x => new { x.RepoId, x.Path }); });
+        b.Entity<Code.CodeRef>(e => { e.ToTable("code_refs"); e.HasKey(x => new { x.RepoId, x.NameHash, x.Path }); e.HasIndex(x => new { x.RepoId, x.Path }); });
         base.OnModelCreating(b);
     }
 }

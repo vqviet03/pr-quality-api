@@ -89,7 +89,7 @@ public sealed class TriggerEvaluator
 
 /// <summary>Webhook intake: HMAC verification, delivery de-duplication, PR sync and trigger evaluation.</summary>
 public sealed class WebhookProcessor(ProjectsDbContext db, AccessDbContext access, ISecretStore secrets, PrSyncService sync,
-    IEnumerable<IGitHost> hosts, IEnumerable<IReviewScheduler> schedulers, IEnumerable<IPrChangeListener> listeners, IClock clock, ILogger<WebhookProcessor> log)
+    IEnumerable<IGitHost> hosts, IEnumerable<IReviewScheduler> schedulers, IEnumerable<IPrChangeListener> listeners, Code.CodeIndexService codeIndex, IClock clock, ILogger<WebhookProcessor> log)
 {
     public static bool VerifySignature(string secret, byte[] body, string? header)
     {
@@ -144,6 +144,15 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
             var sha = root.TryGetProperty("check_run", out var cr) ? cr.GetProperty("head_sha").GetString() : root.TryGetProperty("sha", out var s) ? s.GetString() : null;
             if (sha is not null) foreach (var l in listeners) await l.OnChecksUpdatedAsync(repo, sha, ct);
             return "checks_updated";
+        }
+        // A push to the default branch keeps the code index current (only the changed files are processed).
+        if (evt == "push")
+        {
+            var pushedRef = root.TryGetProperty("ref", out var rf) ? rf.GetString() : null;
+            var after = root.TryGetProperty("after", out var af) ? af.GetString() : null;
+            if (pushedRef != $"refs/heads/{repo.DefaultBranch}" || string.IsNullOrEmpty(after) || after.All(c => c == '0')) return "ignored";
+            await codeIndex.EnsureAsync(repo, after, ct);
+            return "code_index_queued";
         }
         if (evt != "pull_request") return "ignored";
 

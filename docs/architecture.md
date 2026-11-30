@@ -55,9 +55,27 @@ Runner khởi động lại thì workspace mất. API trả `409 runbox_not_runn
 
 `Runner:Sandbox=auto` (mặc định của image runner): dùng `linux` nếu máy cho tạo network namespace, ngược lại `linux-uid`. `/healthz` của runner báo mức cô lập thực tế.
 
+## Chỉ mục code và code lặp (không dùng AI)
+
+Mỗi repository có một chỉ mục của nhánh chính, lưu trong `projects.code_*`:
+- **Dấu vân tay code:** mỗi dòng được chuẩn hóa (bỏ chú thích, khoảng trắng, đổi tên biến và giá trị về dạng chung). Mỗi chuỗi 4 dòng liên tiếp được băm, sau đó winnowing chỉ giữ giá trị nhỏ nhất trong mỗi 3 chuỗi liền nhau. Cách này bảo đảm mọi đoạn chép từ 6 dòng có nghĩa trở lên đều được bắt.
+- **Hàm và class** (vị trí bắt đầu và kết thúc), cùng **tên định danh mà mỗi file nhắc tới** (dạng băm). Phần này dùng để tìm nơi gọi một hàm.
+
+Cập nhật theo nội dung file: job `code.index` so mã nội dung (blob sha) của cây file với chỉ mục, nên chỉ tải và xử lý file mới hoặc đã đổi. Job được xếp hàng:
+- khi kết nối repository;
+- khi có push lên nhánh chính (webhook `push`);
+- khi review thấy chỉ mục cũ.
+
+Lần review đầu chờ chỉ mục tối đa `Code:WaitMinutes` (5 phút). Các lần sau dùng chỉ mục hoàn chỉnh gần nhất trong lúc chỉ mục mới đang được cập nhật.
+
+Khi review, `DuplicateFinder` làm 3 bước:
+1. Lấy dấu vân tay của phần code PR thêm vào, tra trong chỉ mục ra các file nghi ngờ. Dấu vân tay xuất hiện ở hơn 8 file bị coi là mẫu chung và bỏ qua.
+2. Tải tối đa 10 file nghi ngờ, so từng chuỗi dòng để biết chính xác đoạn bị chép.
+3. Báo phát hiện `duplication` (`verified`) kèm vị trí ở cả hai bên. Phát hiện này cũng bắt cả trường hợp chép giữa các file trong cùng PR.
+
 ## Hàng đợi job
 
-Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng `FOR UPDATE SKIP LOCKED` + lease (`Worker:LeaseSeconds`), **fencing token** tăng mỗi lần claim — kết quả từ worker hết lease bị từ chối. Handler ghi checkpoint để tiếp tục sau khi khởi động lại. Retry có backoff lũy thừa (tối đa 5 phút); giới hạn đồng thời theo tổ chức (`Worker:MaxConcurrentPerOrg`). Loại job: `review.run`, `run.verify`, `map.index`.
+Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng `FOR UPDATE SKIP LOCKED` + lease (`Worker:LeaseSeconds`), **fencing token** tăng mỗi lần claim — kết quả từ worker hết lease bị từ chối. Handler ghi checkpoint để tiếp tục sau khi khởi động lại. Retry có backoff lũy thừa (tối đa 5 phút); giới hạn đồng thời theo tổ chức (`Worker:MaxConcurrentPerOrg`). Loại job: `review.run`, `run.verify`, `map.index`, `code.index`, `agent.answer`, `fix.propose`, `runbox.chat`.
 
 ## Quyền và tài khoản Git
 
