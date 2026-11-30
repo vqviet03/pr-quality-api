@@ -1,11 +1,14 @@
-# Triển khai lên một VM + Neon
+# Triển khai lên VM Google Cloud + Neon (tự động deploy khi merge)
 
-Toàn bộ hệ thống chạy trên **một VM Linux** bằng Docker Compose: container `app` (API + Portal web + worker + runner) và container `caddy` (HTTPS tự động bằng Let's Encrypt). Cơ sở dữ liệu là **Neon PostgreSQL**. Không cần registry, load balancer hay dịch vụ quản lý secret.
+Toàn bộ hệ thống chạy trên **một VM Compute Engine** bằng Docker Compose: container `app` (API + Portal web + worker + runner) và container `caddy` (HTTPS tự động bằng Let's Encrypt). Database là **Neon PostgreSQL**. Không cần registry, load balancer hay dịch vụ quản lý secret.
 
 ```text
-Trình duyệt ──HTTPS :443──▶ caddy ──▶ app :8080 (API, Portal, worker, runner)
-                                         │  volume prq-data: workspace runner + artifact
-                                         └──TLS──▶ Neon PostgreSQL (dữ liệu, hàng đợi job, khóa Data Protection)
+merge PR vào main (pr-quality-api)  ─┐
+merge PR vào main (pr-quality-web)  ─┼─▶ GitHub Actions "deploy": test → đóng gói mã nguồn API + web
+chạy tay (Run workflow)             ─┘        │ SSH (khóa riêng, host key cố định)
+                                              ▼
+                     VM: build image → thay container → chờ healthy → rollback nếu lỗi
+Trình duyệt ──HTTPS──▶ caddy ──▶ app :8080 ──TLS──▶ Neon (dữ liệu, hàng đợi job, khóa Data Protection)
 ```
 
 ## So với Cloud Run
@@ -16,136 +19,122 @@ Trình duyệt ──HTTPS :443──▶ caddy ──▶ app :8080 (API, Portal,
 | Ổ đĩa | Đĩa thật: workspace và artifact không chiếm RAM | Nằm trong RAM; artifact phải lưu trong Neon |
 | Build | Build ngay trên VM, không cần registry | Cần Cloud Build và Artifact Registry phía sau |
 | Chạy 24/7 | Rẻ hơn với cùng cấu hình | Phải bật CPU luôn và giữ 1 instance tối thiểu |
-| Vận hành | Bạn tự cập nhật hệ điều hành và Docker | Google lo phần hạ tầng |
-| Khi cập nhật | Gián đoạn vài giây đến một phút lúc thay container | Gần như không gián đoạn |
+| Khi deploy | Gián đoạn vài giây lúc thay container | Gần như không gián đoạn |
 
-Với hệ thống này nên chọn **VM**: runner chạy code của PR, và chỉ VM mới cô lập mạng được hoàn toàn.
+## Neon Free và chế độ rảnh
 
-## 1. Chuẩn bị
+Gói Free cho mỗi project **100 CU-giờ/tháng** (compute 0,25 CU chạy được 400 giờ) và compute tự ngủ sau 5 phút không có truy vấn. Nếu app truy vấn liên tục, compute không bao giờ ngủ và sẽ hết hạn mức vào khoảng ngày 17 hằng tháng. Vì vậy khi không có việc, app không chạm vào DB:
 
-- **VM:** Ubuntu 24.04 LTS, tối thiểu **2 vCPU, 8 GB RAM, 40 GB đĩa**. Ví dụ `e2-standard-2` trên Compute Engine; nhà cung cấp nào cũng được.
-- **Domain** (ví dụ `prq.example.org`), có bản ghi **A** trỏ về IP tĩnh của VM. Caddy cần domain để xin chứng chỉ HTTPS.
-- **Neon** và **GitHub**: làm như mục 2 và 3 của [deploy-cloud-run.md](deploy-cloud-run.md). Neon chọn region gần VM (VM ở Singapore → Neon AWS ap-southeast-1). Callback của GitHub OAuth App là `https://<domain>/v1/auth/github/callback`.
+- **Worker:** ngủ tới khi có job đến hạn, tối đa `Worker__IdlePollSeconds` (3600 giây trên VM). Job do chính app tạo (webhook, nút bấm) đánh thức worker ngay lập tức.
+- **Runbox:** chỉ kiểm tra DB khi đang có phiên, ngoài ra 30 phút một lần.
+- **Dọn artifact:** 6 giờ một lần (`Storage__JanitorMinutes`).
 
-### Tạo VM trên Compute Engine (nếu dùng Google Cloud)
+Đã đo trên bản chạy thử: trong nhiều phút đứng yên, app không mở kết nối nào tới DB.
 
-```bash
-export PROJECT_ID=<project-id> REGION=asia-southeast1 ZONE=asia-southeast1-b
-gcloud config set project $PROJECT_ID
-gcloud services enable compute.googleapis.com
+## 1. Database Neon
 
-gcloud compute addresses create prq-ip --region $REGION
-gcloud compute instances create prq \
-  --zone $ZONE --machine-type e2-standard-2 \
-  --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
-  --boot-disk-size 40GB --boot-disk-type pd-balanced \
-  --address prq-ip --tags prq-web \
-  --no-service-account --no-scopes
-gcloud compute firewall-rules create prq-allow-web --allow tcp:80,tcp:443,udp:443 --target-tags prq-web
+Project **`pr-quality`** đã được tạo sẵn: region AWS Singapore, Postgres 17, database `prq`, role `prq_owner`.
 
-gcloud compute addresses describe prq-ip --region $REGION --format='value(address)'   # IP để tạo bản ghi A
+Neon Console → project `pr-quality` → **Connect** → chọn branch `main`, database `prq`, role `prq_owner`, **tắt Connection pooling** → chép các giá trị vào chuỗi theo định dạng Npgsql:
+
+```text
+Host=<endpoint>.c-5.ap-southeast-1.aws.neon.tech;Port=5432;Database=prq;Username=prq_owner;Password=<mật khẩu>;SSL Mode=Require;Keepalive=30
 ```
 
-`--no-service-account --no-scopes`: VM không mang quyền nào với Google Cloud, vì app không cần.
+Migration chạy tự động mỗi lần deploy.
 
-## 2. Cài Docker
+## 2. GitHub OAuth App và token
 
-```bash
-gcloud compute ssh prq --zone $ZONE         # hoặc ssh vào VM theo cách của nhà cung cấp
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker $USER && newgrp docker
-docker compose version
-```
+Làm như mục 3 của [deploy-cloud-run.md](deploy-cloud-run.md), với callback `https://<domain>/v1/auth/github/callback`.
 
-Nên bật cập nhật bảo mật tự động: `sudo apt-get install -y unattended-upgrades`.
+## 3. Tạo VM (một lệnh trong Cloud Shell)
 
-## 3. Lấy mã nguồn và cấu hình
+Mở [Cloud Shell](https://shell.cloud.google.com), chạy:
 
 ```bash
-sudo mkdir -p /opt/prq && sudo chown $USER /opt/prq
-git clone https://github.com/vqviet03/pr-quality-api /opt/prq/api
-# Tùy chọn: build web từ một bản cụ thể thay vì nhánh main của repo web công khai
-# git clone https://github.com/vqviet03/pr-quality-web /opt/prq/api/web
-
-cd /opt/prq/api/deploy/vm
-cp env.example .env
-nano .env     # điền domain, chuỗi kết nối Neon, thông tin GitHub, Anthropic key, Bootstrap__*
-chmod 600 .env
+gh auth login                               # đăng nhập GitHub CLI (repo private); script cũng dùng phiên này để tự đặt secret
+gh api repos/vqviet03/pr-quality-api/contents/deploy/vm/gcp-create.sh -H 'Accept: application/vnd.github.raw' > gcp-create.sh
+bash gcp-create.sh <project-id>             # mặc định zone asia-southeast1-b, máy e2-standard-2
 ```
 
-Repo API là private nên VM cần quyền đọc khi clone: dùng deploy key (SSH) hoặc fine-grained token chỉ có quyền đọc repo đó. `deploy/vm/.env` đã có trong `.gitignore`.
+Nếu không muốn dùng `gh`: mở file `deploy/vm/gcp-create.sh` trên GitHub, bấm **Download raw file**, rồi dùng menu **Upload** của Cloud Shell.
 
-Các biến khác với bản Cloud Run:
+Script tự làm:
+- Bật Compute Engine, cấp IP tĩnh, mở firewall 80/443 (người dùng) và 22 (workflow deploy, chỉ chấp nhận khóa).
+- Tạo VM Ubuntu 24.04 (2 vCPU, 8 GB RAM, 40 GB đĩa). VM **không gắn service account**.
+- Lần khởi động đầu: cài Docker, tạo user `deploy` chỉ đăng nhập bằng khóa SSH riêng (tạo trong `~/.prq-deploy` của Cloud Shell), thêm 4 GB swap cho lúc build.
+- In ra 4 secret `VM_HOST`, `VM_USER`, `VM_SSH_KEY`, `VM_KNOWN_HOSTS`. Nếu Cloud Shell đã đăng nhập GitHub CLI (`gh auth login`), script tự đặt các secret này.
 
-| Biến | Giá trị trên VM |
-|---|---|
-| `PRQ_DOMAIN` | Domain của bạn (Caddy dùng để xin chứng chỉ) |
-| `App__PublicApiUrl`, `App__FrontendUrl` | `https://<domain>` |
-| `Runner__Sandbox` | `linux`: sandbox đầy đủ. Compose đã cấp `SYS_ADMIN` cho container `app`. |
-| `Storage__Provider` | `local`: artifact lưu trong volume `prq-data` trên đĩa VM, không tốn dung lượng Neon |
-| `DataProtection__Store` | `postgres`: khóa nằm trong Neon, dựng lại VM vẫn giải mã được token GitHub đã lưu |
+Sau đó tạo bản ghi **A** cho domain trỏ về IP mà script in ra. Chưa có domain thì tạm dùng `<IP>.sslip.io`.
 
-## 4. Chạy
+## 4. Secret và biến trên GitHub
 
-```bash
-cd /opt/prq/api/deploy/vm
-docker compose up -d --build        # lần đầu mất khoảng 10 phút (cài Chromium cho Playwright)
-docker compose ps                   # app: healthy
-docker compose logs app | grep -iE "migration|bootstrap"
-curl -s https://<domain>/healthz    # Healthy
-```
+`pr-quality-api` → **Settings → Secrets and variables → Actions**:
 
-Container tự khởi động lại khi VM reboot (`restart: unless-stopped`). Migration tự chạy mỗi lần container khởi động (`--migrate`).
+| Loại | Tên | Giá trị |
+|---|---|---|
+| Secret | `VM_HOST`, `VM_USER`, `VM_SSH_KEY`, `VM_KNOWN_HOSTS` | Từ bước 3 |
+| Secret | `PRQ_ENV_FILE` | Toàn bộ nội dung file cấu hình: chép [`deploy/vm/env.example`](../deploy/vm/env.example), điền domain, chuỗi Neon, thông tin GitHub, Anthropic key, `Bootstrap__*` |
+| Variable | `DEPLOY_ENABLED` | `true`: bật bước deploy. Khi chưa có biến này, workflow chỉ chạy test. |
 
-## 5. Sau lần chạy đầu
+`pr-quality-web` → **Settings → Secrets and variables → Actions**:
+
+| Loại | Tên | Giá trị |
+|---|---|---|
+| Secret | `DEPLOY_DISPATCH_TOKEN` | Fine-grained token chỉ cấp cho repo `pr-quality-api`, quyền **Contents: Read and write** (dùng để gửi `repository_dispatch`). Không đặt thì merge web không tự deploy. |
+
+Mỗi lần deploy, workflow ghi `PRQ_ENV_FILE` thành `/opt/prq/.env` (quyền 600) trên VM. Muốn đổi cấu hình: sửa secret, rồi **Actions → deploy → Run workflow**.
+
+## 5. Deploy
+
+- **Lần đầu:** Actions → **deploy** → **Run workflow**. Lần build đầu mất khoảng 10 phút (cài Chromium cho Playwright). Các lần sau nhanh hơn nhờ cache layer của Docker trên VM.
+- **Từ đó về sau:** merge PR vào `main` của `pr-quality-api` hoặc `pr-quality-web` là tự deploy. Các lần deploy không chạy chồng lên nhau.
+
+Mỗi lần deploy:
+1. Chạy toàn bộ test tích hợp. Test đỏ thì dừng, không deploy.
+2. Đóng gói mã nguồn API (commit vừa merge) và web (`main` mới nhất), gửi lên VM.
+3. Build image trong khi bản cũ vẫn phục vụ, rồi thay container. App tự migrate DB khi khởi động.
+4. Chờ app healthy (tối đa 6 phút). Không healthy thì **tự rollback** về release trước, in log lỗi và workflow báo đỏ.
+5. Kiểm tra `https://<domain>/healthz`. Lỗi DNS hoặc chứng chỉ chỉ được cảnh báo.
+
+VM giữ 3 release gần nhất trong `/opt/prq/releases`.
+
+## 6. Sau lần deploy đầu
 
 1. Mở `https://<domain>/login/manager`, đăng nhập bằng `Bootstrap__OwnerUsername` / `Bootstrap__OwnerPassword`.
-2. **Quản trị → Máy chủ Git → GitHub.com → Kiểm tra khả năng**.
-3. **Tài khoản → Liên kết GitHub**. Sau đó **Dự án → Kết nối repository** (webhook được tạo tự động).
-4. **Quản trị → Tổ chức → Mời thành viên**.
-5. Xóa dòng `Bootstrap__OwnerPassword` trong `.env`, rồi chạy `docker compose up -d` để áp dụng.
-
-## 6. Cập nhật phiên bản
-
-```bash
-cd /opt/prq/api && git pull
-# (nếu dùng thư mục web/: cd web && git pull && cd ..)
-cd deploy/vm && docker compose up -d --build
-docker image prune -f
-```
-
-Container cũ chạy tới khi image mới build xong. Thời gian gián đoạn chỉ là lúc thay container (vài giây đến một phút). Job đang chạy dở được nhận lại sau khi container mới lên. Phiên Runbox đang mở sẽ kết thúc.
+2. **Quản trị → Máy chủ Git → GitHub.com → Kiểm tra khả năng**. **Tài khoản → Liên kết GitHub**. **Dự án → Kết nối repository**. **Quản trị → Tổ chức → Mời thành viên**.
+3. Xóa dòng `Bootstrap__OwnerPassword` khỏi secret `PRQ_ENV_FILE`. Bootstrap chỉ chạy khi DB chưa có tổ chức nào.
 
 ## 7. Vận hành
 
-| Việc | Lệnh |
-|---|---|
-| Xem log | `docker compose logs -f app` |
-| Khởi động lại | `docker compose restart app` |
-| Dung lượng đĩa | `docker system df`, `df -h` |
-| Vào container | `docker compose exec app bash` |
+```bash
+gcloud compute ssh prq --zone asia-southeast1-b
+cd /opt/prq
+docker compose -p prq -f current/deploy/vm/compose.yaml logs -f app     # log
+bash current/deploy/vm/deploy.sh --restart                              # tạo lại container với image hiện tại
+ls releases                                                             # các release đang giữ
+```
 
-Hãy theo dõi **Quản trị → Tình trạng** trong Portal: hàng đợi, lỗi AI, Runbox, máy chủ Git, dung lượng artifact.
+Quay lại một commit cũ: revert commit đó trên GitHub bằng một PR mới, merge là deploy lại.
 
 ## 8. Sao lưu
 
-- **Neon:** tự giữ lịch sử để khôi phục về một thời điểm (point-in-time restore). Có thể tạo branch Neon trước mỗi lần cập nhật lớn. Mọi dữ liệu quan trọng và khóa Data Protection nằm ở đây.
-- **VM:** chỉ cần giữ `deploy/vm/.env`. Lưu nó ở nơi an toàn ngoài VM. Volume `prq-data` chỉ chứa workspace tạm và artifact có thời hạn, mất đi chỉ mất bằng chứng cũ. Volume `caddy-data` chứa chứng chỉ; mất thì Caddy tự xin lại.
-- **Dựng lại VM:** tạo VM mới, làm lại bước 2–4 với cùng `.env`, trỏ DNS về IP mới.
+- **Neon:** Free giữ lịch sử 6 giờ để khôi phục về một thời điểm (point-in-time restore). Trước thay đổi lớn, nên tạo một branch Neon. Mọi dữ liệu và khóa Data Protection đều nằm ở đây.
+- **VM:** không có dữ liệu cần giữ. Volume `prq-data` chỉ chứa workspace tạm và artifact có thời hạn. Mất VM thì chạy lại bước 3, cập nhật 2 secret `VM_HOST` và `VM_KNOWN_HOSTS`, rồi chạy workflow.
 
 ## 9. Bảo mật
 
-- Firewall chỉ mở 80, 443 và SSH. Có thể chỉ cho SSH qua IAP (`gcloud compute ssh --tunnel-through-iap`) rồi đóng cổng 22.
-- Code của PR chạy trong network namespace riêng: không gọi được Internet, metadata server hay Neon, và không đọc được biến môi trường của API.
-- `.env` để quyền `600`. Chỉ người quản trị VM mới đọc được secret.
+- User `deploy` chỉ đăng nhập bằng khóa SSH, nhưng thuộc nhóm `docker` nên có quyền tương đương root. Giữ secret `VM_SSH_KEY` cẩn thận.
+- Host key của VM được ghim trong `VM_KNOWN_HOSTS`, nên workflow sẽ từ chối kết nối nếu có máy khác giả IP.
+- VM không có service account. Code của PR chạy trong network namespace riêng: không gọi được Internet, metadata server hay Neon, và không đọc được biến môi trường của API.
 
 ## 10. Xử lý sự cố
 
-| Triệu chứng | Nguyên nhân / cách xử lý |
+| Triệu chứng | Cách xử lý |
 |---|---|
-| Caddy không xin được chứng chỉ | Bản ghi A chưa trỏ đúng IP, hoặc firewall chưa mở cổng 80/443 |
-| Lượt kiểm chứng báo `needs network namespaces` | Container thiếu `cap_add: [SYS_ADMIN]`, hoặc AppArmor/SELinux của VM chặn `unshare`. Kiểm tra bằng `docker compose exec app unshare -n true`. Nếu không sửa được: tạm dùng `Runner__Sandbox=linux-uid`. |
-| Đăng nhập GitHub báo `redirect_uri mismatch` | Callback URL phải đúng `https://<domain>/v1/auth/github/callback` |
-| Lỗi kết nối DB | Dùng host Neon không có `-pooler`, có `SSL Mode=Require`. Kiểm tra VM ra được Internet ở cổng 5432. |
-| Build hết RAM | Dùng VM 8 GB, hoặc thêm swap: `sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile` |
-| Webhook trả 401 | `Secrets__github-webhook` khác secret của webhook trên GitHub. Kết nối lại repo. |
+| Workflow báo `Missing secrets` | Thiếu một trong các secret ở bước 4 |
+| `Host key verification failed` | VM được tạo lại: cập nhật `VM_KNOWN_HOSTS` (chạy lại `gcp-create.sh` để in ra) |
+| Release không healthy và đã rollback | Xem log trong bước Deploy của workflow. Thường do cấu hình (`PRQ_ENV_FILE`) hoặc lỗi kết nối Neon. |
+| Caddy không lấy được chứng chỉ | Bản ghi A chưa trỏ đúng IP, hoặc DNS chưa lan truyền |
+| Lượt kiểm chứng báo `needs network namespaces` | `docker compose exec app unshare -n true` trên VM để kiểm tra. Tạm thời có thể đặt `Runner__Sandbox=linux-uid`. |
+| Neon báo hết CU-giờ | Xem **Quản trị → Tình trạng**; kiểm tra `Worker__IdlePollSeconds=3600`. Hoặc nâng lên gói Launch (trả theo dùng). |

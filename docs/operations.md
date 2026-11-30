@@ -16,6 +16,7 @@
 | `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
 | `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
+| `Worker:IdlePollSeconds`, `Runbox:IdleCheckMinutes`, `Storage:JanitorMinutes` | Khoảng kiểm tra DB khi rảnh (mặc định 60 giây / 30 phút / 360 phút). Đặt `Worker:IdlePollSeconds` lớn (3600) khi API và worker chung một tiến trình để DB serverless (Neon) được ngủ. |
 | `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng — Cloud Run), `none` (chỉ dev) |
 | `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |

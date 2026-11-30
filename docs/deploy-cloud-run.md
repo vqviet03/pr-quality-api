@@ -22,7 +22,7 @@ Trình duyệt ──HTTPS──▶ Cloud Run service "prq" (1 instance, CPU lu�
 | Sandbox | Cloud Run không cho tạo network namespace (`unshare -n`). Dùng `Runner__Sandbox=linux-uid`: mỗi workspace chạy bằng uid riêng, có giới hạn CPU/RAM/tiến trình, không đọc được biến môi trường hay secret của API, nhưng **dùng chung mạng**. Vì vậy service phải chạy bằng service account **không có quyền IAM nào** (bước 4). |
 | Secret | Lưu ở biến môi trường của Cloud Run (được mã hóa khi lưu). Ai có quyền xem cấu hình service trong project sẽ thấy giá trị. Khi cần chặt hơn, chuyển sang Secret Manager mà không phải sửa code. |
 | Build image | `gcloud run deploy --source .` để Cloud Run tự build từ Dockerfile. Google dùng Cloud Build và Artifact Registry ở phía sau. Bạn không phải cấu hình gì, chỉ cần đồng ý bật API khi `gcloud` hỏi. Cloud Run bắt buộc lấy image từ một registry; đây là cách không phải quản lý registry. |
-| Chi phí | Instance chạy 24/7 (2 vCPU, 4 GiB) vì CPU luôn bật. Worker hỏi hàng đợi vài giây một lần nên compute của Neon cũng không bao giờ tự ngủ. Hãy chọn gói Neon theo mức này. |
+| Chi phí | Instance chạy 24/7 (2 vCPU, 4 GiB) vì CPU luôn bật. Khi rảnh, app không truy vấn DB (đặt `Worker__IdlePollSeconds=3600`) nên compute Neon tự ngủ sau 5 phút — quan trọng với gói Free (100 CU-giờ/project/tháng). |
 
 ## 1. Chuẩn bị
 
@@ -211,4 +211,4 @@ Cloud Run → service → **Manage custom domains** (domain mapping) → thêm `
 | Lượt kiểm chứng báo `needs network namespaces` | Đang để `Runner__Sandbox=linux`. Trên Cloud Run phải là `linux-uid`. |
 | Instance khởi động lại, log báo hết bộ nhớ | Workspace runner và Chromium nằm trong RAM. Tăng `--memory`, giảm `Worker__Parallelism` hoặc `Runbox__MaxActivePerUser`. |
 | Review không chạy | Kiểm tra `--no-cpu-throttling` và `--min-instances 1`. Xem **Quản trị → Tình trạng** (hàng đợi, lỗi AI). |
-| Neon đầy dung lượng | Giảm TTL ở **Quản trị → Lưu bằng chứng**. Job dọn dẹp chạy mỗi 10 phút. |
+| Neon đầy dung lượng | Giảm TTL ở **Quản trị → Lưu bằng chứng**. Job dọn dẹp chạy 6 giờ một lần (`Storage__JanitorMinutes`). |
