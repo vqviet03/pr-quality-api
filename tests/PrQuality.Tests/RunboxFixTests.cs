@@ -105,7 +105,11 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         var (owner, prId) = await Flows.Reviewed(f);
         var reader = await f.LoginAsync("an-pham");
         var high = (await owner.GetData($"/v1/pulls/{prId}/findings")).GetProperty("items").EnumerateArray().First(x => x.GetProperty("severity").GetString() == "high");
-        var sol = (await owner.GetData($"/v1/findings/{high.GetProperty("id").GetString()}/solutions"))[0];
+        // The first view creates option A at once; the AI fills it in the background.
+        var optionA = (await owner.GetData($"/v1/findings/{high.GetProperty("id").GetString()}/solutions"))[0];
+        Assert.Contains(optionA.GetProperty("status").GetString(), new[] { "Proposing", "Proposed" });
+        var sol = (await Http.Eventually(() => owner.GetData($"/v1/findings/{high.GetProperty("id").GetString()}/solutions"),
+            l => l[0].GetProperty("status").GetString() == "Proposed"))[0];
         var solId = sol.GetProperty("id").GetString()!;
         Assert.Equal("A", sol.GetProperty("label").GetString());
         Assert.True(sol.GetProperty("recommended").GetBoolean());

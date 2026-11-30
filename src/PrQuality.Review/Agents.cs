@@ -150,9 +150,17 @@ public sealed class ExplainerFixture : IFixtureResponder
 {
     public string Role => AgentRole.Explainer.Name;
 
+    /// <summary>Background answers ask for prose, then the marker and JSON details, so the prose can stream.</summary>
     public string Respond(ModelRequest r)
     {
-        var c = (ExplainContext)r.Context!;
+        var o = Explain((ExplainContext)r.Context!);
+        return r.System.Contains(AgentAnswerHandler.Marker)
+            ? $"{o.Answer}\n{AgentAnswerHandler.Marker}\n{Json.Serialize(new { kind = o.Kind, sources = o.Sources, requestChange = o.RequestChange })}"
+            : Json.Serialize(o);
+    }
+
+    private static ExplainOutput Explain(ExplainContext c)
+    {
         var q = c.Question.ToLowerInvariant();
         var change = Regex.IsMatch(q, "cách khác|phương án|đổi cách|thay vì|giải pháp khác|another way");
         if (c.FindingTitle is not null)
@@ -163,12 +171,12 @@ public sealed class ExplainerFixture : IFixtureResponder
                 : $"{c.FindingTitle}. Điều kiện: {c.Condition ?? "chưa xác định"}. Tác động: {c.Impact ?? "chưa xác định"}." +
                   (c.EvidenceLines.Count > 0 ? $" Bằng chứng: {c.EvidenceLines[0]}" : " Chưa có bằng chứng chạy thực tế.") +
                   (verified ? "" : " Đây là giả thuyết, cần kiểm chứng thêm.");
-            return Json.Serialize(new ExplainOutput(answer, change ? "request_change" : verified ? "conclusion" : "hypothesis", c.Sources, change));
+            return new ExplainOutput(answer, change ? "request_change" : verified ? "conclusion" : "hypothesis", c.Sources, change);
         }
         var words = Regex.Matches(q, @"[\p{L}\d/._-]{3,}").Select(m => m.Value).ToHashSet();
         var hits = c.Knowledge.Select(k => (k, score: words.Count(w => (k.Title + " " + k.Text).Contains(w, StringComparison.OrdinalIgnoreCase)))).Where(x => x.score > 0).OrderByDescending(x => x.score).Take(3).ToList();
-        if (hits.Count == 0) return Json.Serialize(new ExplainOutput("Chưa tìm thấy thông tin liên quan trong dữ liệu bạn có quyền xem. Hãy hỏi cụ thể hơn (tên file, route, PR).", "hypothesis", [], false));
+        if (hits.Count == 0) return new ExplainOutput("Chưa tìm thấy thông tin liên quan trong dữ liệu bạn có quyền xem. Hãy hỏi cụ thể hơn (tên file, route, PR).", "hypothesis", [], false);
         var text = string.Join(" ", hits.Select(h => $"{h.k.Title}: {h.k.Text}."));
-        return Json.Serialize(new ExplainOutput(text, hits.All(h => h.k.Sources.Count > 0) ? "conclusion" : "hypothesis", hits.SelectMany(h => h.k.Sources).Take(6).ToList(), false));
+        return new ExplainOutput(text, hits.All(h => h.k.Sources.Count > 0) ? "conclusion" : "hypothesis", hits.SelectMany(h => h.k.Sources).Take(6).ToList(), false);
     }
 }

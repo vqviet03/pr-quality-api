@@ -21,6 +21,19 @@ public static class ReviewEndpoints
     private static object Ok(object? data) => new { data };
     private static readonly string[] SeverityOrder = ["critical", "high", "medium", "low", "info"];
 
+    /// <summary>Saves the question and an empty reply marked "answering", then queues the agent.answer job.</summary>
+    private static async Task<AgentMessage> StartAnswer(ReviewDbContext db, JobQueue jobs, IClock clock, ICurrentUser user, Guid orgId, Guid? repoId, string scope, Guid? scopeId,
+        string question, AgentAnswerPayload payload)
+    {
+        db.Messages.Add(new AgentMessage { Id = Guid.NewGuid(), OrgId = orgId, ScopeType = scope, ScopeId = scopeId, UserId = user.UserId, Role = "user", Text = question, RepoId = repoId, CreatedAt = clock.UtcNow });
+        var reply = new AgentMessage { Id = Guid.NewGuid(), OrgId = orgId, ScopeType = scope, ScopeId = scopeId, UserId = user.UserId, Role = "agent", Status = "answering", RepoId = repoId, CreatedAt = clock.UtcNow.AddMilliseconds(1) };
+        db.Messages.Add(reply);
+        await db.SaveChangesAsync();
+        payload.MessageId = reply.Id; payload.Question = question;
+        await jobs.EnqueueAsync(orgId, AgentAnswerHandler.JobKind, payload, $"agent-answer:{reply.Id}", $"answer:{user.UserId}", maxAttempts: 1);
+        return reply;
+    }
+
     public static async Task<(PullRequest Pr, RepoAccess Access)> LoadPr(Guid prId, ProjectsDbContext projects, RepoAuthorizer auth, RepoAction action = RepoAction.Read)
     {
         var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == prId) ?? throw AppException.NotFoundOrForbidden("pull request");
@@ -255,64 +268,38 @@ public static class ReviewEndpoints
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
             await LoadPr(f.PrId, projects, auth);
             return Ok(await db.Messages.AsNoTracking().Where(m => m.ScopeType == "finding" && m.ScopeId == id).OrderBy(m => m.CreatedAt)
-                .Select(m => new { m.Id, m.Role, m.Text, m.Kind, sources = m.SourcesJson, m.CreatedAt }).ToListAsync());
+                .Select(m => new { m.Id, m.Role, m.Text, m.Kind, m.Status, m.RequestChange, sources = m.SourcesJson, m.CreatedAt }).ToListAsync());
         });
 
-        g.MapPost("/findings/{id:guid}/agent", async (Guid id, AskRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, AgentRunner agents, ICurrentUser user, IClock clock) =>
+        // Returns at once; the reply streams to the asker and is saved by the agent.answer job.
+        g.MapPost("/findings/{id:guid}/agent", async (Guid id, AskRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IClock clock) =>
         {
+            if (string.IsNullOrWhiteSpace(req.Text) || req.Text.Length > 4000) throw AppException.BadRequest("invalid_message", "Câu hỏi trống hoặc quá dài.");
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
-            var (pr, a) = await LoadPr(f.PrId, projects, auth);
-            var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
-            var runIds = ev.Where(e => e.RunId is not null).Select(e => e.RunId!.Value).ToList();
-            var lines = await execution.Logs.AsNoTracking().Where(l => runIds.Contains(l.RunId) && (l.Level == "error" || l.Level == "warn")).OrderBy(l => l.Id).Take(20).Select(l => $"[{l.Source}/{l.Level}] {l.Text}").ToListAsync();
-            var sources = Json.Deserialize(f.SourcesJson, new List<SourceRef>());
-            db.Messages.Add(new AgentMessage { Id = Guid.NewGuid(), OrgId = a.Repo.OrgId, ScopeType = "finding", ScopeId = id, UserId = user.UserId, Role = "user", Text = req.Text, RepoId = a.Repo.Id, CreatedAt = clock.UtcNow });
-            var res = await agents.RunAsync(a.Repo.OrgId, a.Repo.Id, AgentRole.Explainer,
-                "Explain the finding using only the report, code and logs provided. Cite sources. Separate conclusions from hypotheses. Return JSON {answer, kind: conclusion|hypothesis|request_change, sources:[{path,line}], requestChange}.",
-                $"Finding {f.Code}: {f.Title}\n{f.Summary}\nCondition: {f.Condition}\nImpact: {f.Impact}\nLogs:\n{string.Join("\n", lines)}\nQuestion: {req.Text}",
-                new ExplainContext(req.Text, f.Title, f.Summary, f.Condition, f.Impact, f.Verification, sources, lines, []), sources.Select(s => $"{s.Path}:{s.Line}"), default);
-            var output = AgentRunner.ParseJson<ExplainOutput?>(res.Text, null) ?? new ExplainOutput(res.Text, "hypothesis", [], false);
-            var msg = new AgentMessage { Id = Guid.NewGuid(), OrgId = a.Repo.OrgId, ScopeType = "finding", ScopeId = id, UserId = user.UserId, Role = "agent", Text = output.Answer, Kind = output.Kind, SourcesJson = Json.Serialize(output.Sources), RepoId = a.Repo.Id, CreatedAt = clock.UtcNow };
-            db.Messages.Add(msg);
-            await db.SaveChangesAsync();
-            return Ok(new { msg.Id, msg.Text, msg.Kind, sources = output.Sources, requestChange = output.RequestChange });
+            var (_, a) = await LoadPr(f.PrId, projects, auth);
+            var reply = await StartAnswer(db, jobs, clock, user, a.Repo.OrgId, a.Repo.Id, "finding", id, req.Text, new AgentAnswerPayload { FindingId = id });
+            return Results.Json(new { data = new { messageId = reply.Id, status = reply.Status } }, statusCode: StatusCodes.Status202Accepted);
         });
 
         // HUB-04 Hỏi đáp dự án: answers only from data the user can read (findings + project maps of readable repos).
-        g.MapPost("/ask", async (AskRequest req, RepoAuthorizer auth, ReviewDbContext db, ProjectsDbContext projects, AgentRunner agents, ICurrentUser user, IClock clock) =>
+        g.MapPost("/ask", async (AskRequest req, RepoAuthorizer auth, ReviewDbContext db, JobQueue jobs, ICurrentUser user, IClock clock) =>
         {
+            if (string.IsNullOrWhiteSpace(req.Text) || req.Text.Length > 4000) throw AppException.BadRequest("invalid_message", "Câu hỏi trống hoặc quá dài.");
             var readable = await auth.ReadableAsync();
             var scope = readable.Where(a => req.RepoId is null || a.Repo.Id == req.RepoId).ToList();
             if (scope.Count == 0) throw AppException.NotFoundOrForbidden("dự án");
-            var ids = scope.Select(a => a.Repo.Id).ToList();
-            var knowledge = new List<(string, string, List<SourceRef>)>();
-            foreach (var m in await projects.Maps.AsNoTracking().Where(m => ids.Contains(m.RepoId) && m.Status == "Ready").OrderByDescending(m => m.CompletedAt).ToListAsync())
-            {
-                var content = Json.Deserialize<MapContent?>(m.ContentJson, null);
-                foreach (var s in content?.Sections ?? [])
-                    foreach (var i in s.Items)
-                        knowledge.Add(($"{s.Title} · {i.Title}", i.Description + " " + string.Join(" → ", i.Steps.Select(x => x.Label)), i.Sources.Select(x => new SourceRef(x.Path, x.Line, x.EndLine, m.CommitSha)).ToList()));
-            }
-            foreach (var f in await db.Findings.AsNoTracking().Where(f => ids.Contains(f.RepoId)).OrderByDescending(f => f.CreatedAt).Take(100).ToListAsync())
-                knowledge.Add(($"Phát hiện {f.Code} · {f.Title}", f.Summary, Json.Deserialize(f.SourcesJson, new List<SourceRef>())));
-            var orgId = scope[0].Repo.OrgId;
-            db.Messages.Add(new AgentMessage { Id = Guid.NewGuid(), OrgId = orgId, ScopeType = "ask", UserId = user.UserId, Role = "user", Text = req.Text, RepoId = req.RepoId, CreatedAt = clock.UtcNow });
-            var res = await agents.RunAsync(orgId, req.RepoId, AgentRole.Explainer,
-                "Answer questions about the user's projects using only the provided knowledge. Cite sources; mark inferences as hypothesis. Return JSON {answer, kind, sources:[{path,line,sha}], requestChange:false}.",
-                $"Knowledge:\n{string.Join("\n", knowledge.Take(80).Select(k => $"- {k.Item1}: {k.Item2} [{string.Join(", ", k.Item3.Select(s => $"{s.Path}:{s.Line}"))}]"))}\nQuestion: {req.Text}",
-                new ExplainContext(req.Text, null, null, null, null, null, [], [], knowledge), ids.Select(i => $"repo:{i}"), default);
-            var output = AgentRunner.ParseJson<ExplainOutput?>(res.Text, null) ?? new ExplainOutput(res.Text, "hypothesis", [], false);
-            db.Messages.Add(new AgentMessage { Id = Guid.NewGuid(), OrgId = orgId, ScopeType = "ask", UserId = user.UserId, Role = "agent", Text = output.Answer, Kind = output.Kind, SourcesJson = Json.Serialize(output.Sources), RepoId = req.RepoId, CreatedAt = clock.UtcNow });
-            await db.SaveChangesAsync();
-            var repoLinks = scope.ToDictionary(a => a.Repo.Id, a => GitLinks.Base(a.Server, a.Ref));
-            return Ok(new { answer = output.Answer, kind = output.Kind, sources = output.Sources, repoWebUrl = req.RepoId is { } rid ? repoLinks[rid] : null });
+            var reply = await StartAnswer(db, jobs, clock, user, scope[0].Repo.OrgId, req.RepoId, "ask", null, req.Text,
+                new AgentAnswerPayload { RepoIds = scope.Select(a => a.Repo.Id).ToList() });
+            return Results.Json(new { data = new { messageId = reply.Id, status = reply.Status } }, statusCode: StatusCodes.Status202Accepted);
         });
 
-        g.MapGet("/ask/history", async (ReviewDbContext db, ICurrentUser user) =>
+        g.MapGet("/ask/history", async (ReviewDbContext db, ICurrentUser user, RepoAuthorizer auth) =>
         {
             if (!user.IsAuthenticated) throw AppException.Unauthorized();
-            return Ok(await db.Messages.AsNoTracking().Where(m => m.ScopeType == "ask" && m.UserId == user.UserId && m.OrgId == user.OrgId).OrderByDescending(m => m.CreatedAt).Take(40)
-                .Select(m => new { m.Id, m.Role, m.Text, m.Kind, sources = m.SourcesJson, m.CreatedAt, m.RepoId }).ToListAsync());
+            var items = await db.Messages.AsNoTracking().Where(m => m.ScopeType == "ask" && m.UserId == user.UserId && m.OrgId == user.OrgId).OrderByDescending(m => m.CreatedAt).Take(40).ToListAsync();
+            var links = items.Any(m => m.RepoId is not null) ? (await auth.ReadableAsync()).ToDictionary(a => a.Repo.Id, a => GitLinks.Base(a.Server, a.Ref)) : [];
+            return Ok(items.Select(m => new { m.Id, m.Role, m.Text, m.Kind, m.Status, sources = m.SourcesJson, m.CreatedAt, m.RepoId,
+                repoWebUrl = m.RepoId is { } rid && links.TryGetValue(rid, out var url) ? url : null }));
         });
 
         // HUB-02: search only within repositories the user can read now.
@@ -420,6 +407,7 @@ public static class ReviewRegistration
         s.AddScoped<IPrChangeListener, ReviewPrListener>();
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
         s.AddScoped<IJobHandler, ReviewHandler>();
+        s.AddScoped<IJobHandler, AgentAnswerHandler>();
         s.AddScoped<IFixtureResponder, PrReaderFixture>();
         s.AddScoped<IFixtureResponder, ReviewerFixture>();
         s.AddScoped<IFixtureResponder, PlannerFixture>();
