@@ -106,6 +106,47 @@ public static class Hosting
             await LogRequest(ctx, status);
         });
 
+        // One stream per open tab: "these records changed" notices (no content). Pages refetch what they show; the client
+        // closes the stream while the tab is hidden and refetches when it comes back. No database access while idle.
+        app.MapGet("/v1/stream", async (HttpContext http, PrQuality.Shared.Realtime.ChangeFeed feed, ICurrentUser user, AccessPolicy policy) =>
+        {
+            policy.RequireMember();
+            var ct = http.RequestAborted;
+            http.Response.Headers.ContentType = "text/event-stream";
+            http.Response.Headers.CacheControl = "no-cache";
+            http.Response.Headers["X-Accel-Buffering"] = "no";
+            await http.Response.WriteAsync("retry: 3000\nevent: hello\ndata: {}\n\n", ct);
+            await http.Response.Body.FlushAsync(ct);
+            var (subscription, reader) = feed.Subscribe();
+            try
+            {
+                Task<bool>? waiting = null;
+                while (!ct.IsCancellationRequested)
+                {
+                    waiting ??= reader.WaitToReadAsync(ct).AsTask();
+                    if (await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromSeconds(25), ct)) != waiting)
+                    {
+                        await http.Response.WriteAsync(": ping\n\n", ct);
+                        await http.Response.Body.FlushAsync(ct);
+                        continue;
+                    }
+                    if (!await waiting) break;
+                    waiting = null;
+                    await Task.Delay(250, ct);   // coalesce bursts (a review writes many rows) into one message
+                    var batch = new Dictionary<string, HashSet<string>>();
+                    while (reader.TryRead(out var n))
+                        if (n.OrgId is null || n.OrgId == user.OrgId)
+                            (batch.TryGetValue(n.Entity, out var ids) ? ids : batch[n.Entity] = []).UnionWith(n.Ids);
+                    if (batch.Count == 0) continue;
+                    var data = Json.Serialize(new { changes = batch.Select(kv => new { entity = kv.Key, ids = kv.Value }) });
+                    await http.Response.WriteAsync($"event: change\ndata: {data}\n\n", ct);
+                    await http.Response.Body.FlushAsync(ct);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally { feed.Unsubscribe(subscription); }
+        });
+
         app.MapOpenApi("/openapi/v1.json");
         app.MapHealthChecks("/healthz");
         app.MapAccess();

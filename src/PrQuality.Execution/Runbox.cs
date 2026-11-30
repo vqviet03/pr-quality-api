@@ -124,6 +124,8 @@ public sealed class FixProposerFixture : IFixtureResponder
             }
         }
         else reply = "Mình có thể chỉnh code nháp, thêm test/assertion, tạo mock, chỉnh fixture hoặc tạo request mẫu. Hãy mô tả thay đổi bạn muốn thử.";
+        // Runbox chat asks for prose then the marker and JSON (so the reply can stream); fix proposals ask for JSON.
+        if (r.System.Contains(RunboxChatHandler.Marker)) return $"{reply}\n{RunboxChatHandler.Marker}\n{Json.Serialize(new { proposal = p, filesRead = read })}";
         return Json.Serialize(new AgentReply(reply, p, read));
     }
 }

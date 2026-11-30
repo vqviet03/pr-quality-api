@@ -39,6 +39,14 @@ Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng
   Nhật ký ghi lại `gitUser` và `tokenOf` cho mỗi lần ghi lên Git.
 - Không có quyền và không tồn tại cùng trả `404 not_found_or_forbidden`.
 
+## Realtime và việc chạy nền
+
+- **Không hỏi lại server định kỳ.** Mỗi tab mở một kết nối `GET /v1/stream` (SSE). Sau mỗi lần lưu dữ liệu, interceptor của EF Core (`ChangeFeedInterceptor`) phát một tín hiệu gồm tên thực thể và các id, không kèm nội dung. Stream gom tín hiệu trong 250 ms rồi gửi; web làm mới đúng các truy vấn có URL chứa id đó, cộng các danh sách liên quan. Quyền vẫn được kiểm tra ở API khi tải lại.
+- **Tab ẩn thì đóng stream.** Khi tab hiện lại, web mở lại stream và tải lại trang đang xem. Không mở trang thì không có gì chạy; lần sau mở trang sẽ thấy trạng thái hiện tại.
+- **Tác vụ dài trả lời ngay.** Request trả `202` kèm trạng thái, phần việc chạy qua hàng đợi job, và kết quả tới client qua stream. Chat Runbox stream từng đoạn câu trả lời ngay khi model sinh ra (`chat.agent_delta`), rồi đến đề xuất thay đổi (`chat.agent_done`); nếu lỗi thì có `chat.agent_error`.
+- Khi rảnh, stream không truy vấn DB (chỉ gửi ping 25 giây một lần), nên Neon vẫn ngủ được.
+- Kênh tín hiệu hiện chỉ nằm trong một tiến trình. Chạy nhiều instance API cùng lúc thì cần một kênh chung (ví dụ PostgreSQL `LISTEN/NOTIFY`), tức là chấp nhận giữ một kết nối DB luôn mở.
+
 ## AI
 
 Mỗi vai trò agent khai báo loại dữ liệu được gửi, công cụ, giới hạn token/lượt gọi/thời gian. Fallback chỉ tới provider được phép nhận cùng loại dữ liệu. Provider mặc định trong dev là fixture xác định; Claude dùng Anthropic C# SDK, API key lấy từ kho bí mật (DB chỉ lưu tên secret).
