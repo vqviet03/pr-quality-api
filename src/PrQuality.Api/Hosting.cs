@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics;
 using PrQuality.Access;
 using PrQuality.AI;
@@ -10,6 +9,7 @@ using PrQuality.Projects.Git;
 using PrQuality.Review;
 using PrQuality.Shared;
 using PrQuality.Shared.Jobs;
+using PrQuality.Shared.Platform;
 using PrQuality.Usage;
 
 namespace PrQuality.Api;
@@ -27,9 +27,7 @@ public static class Hosting
         });
         s.AddOpenApi();
         s.AddProblemDetails();
-        var keys = c["DataProtection:KeysPath"];
-        var dp = s.AddDataProtection().SetApplicationName("pr-quality");
-        if (!string.IsNullOrEmpty(keys)) dp.PersistKeysToFileSystem(new DirectoryInfo(keys));
+        s.AddPrqDataProtection(c);
         s.AddShared(c).AddAi(c).AddUsage(c).AddAccess(c).AddProjects(c).AddExecution(c).AddReview(c).AddFixes(c);
         s.AddHostedService<ArtifactJanitor>();
         if (c.GetValue("Worker:Enabled", true)) s.AddHostedService<JobWorker>();

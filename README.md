@@ -41,6 +41,8 @@ docker compose up -d db                      # hoặc PostgreSQL có sẵn: role
 cd src/PrQuality.Api && dotnet run           # http://localhost:5080, môi trường Development
 ```
 
+**Triển khai production (Neon làm database):** [một VM + Docker Compose](docs/deploy-vm.md) (khuyên dùng: sandbox runner đầy đủ) hoặc [Cloud Run](docs/deploy-cloud-run.md).
+
 `appsettings.Development.json` chỉ chứa giá trị **dev-only** (máy chủ Git giả lập, secret webhook giả, mật khẩu seed). Production: xem `.env.example` (mọi bí mật qua kho bí mật / biến môi trường; DB chỉ lưu *tên* secret).
 
 Dữ liệu demo: tổ chức *Ees edu*, máy chủ Git giả lập `git.ees.local` (+ một máy chủ "Legacy" không hỗ trợ bình luận inline, và mục GitHub.com chờ cấu hình OAuth), repository `ees-edu/question-bank` với PR **#128 · Nhóm câu hỏi** (nút "+ Thêm nhóm" bị cắt ở 390 px, còn `console.log` debug, CI đã chạy API scenario), 4 kịch bản (Playwright 390 px, Playwright desktop, HTTP, unit test), hồ sơ Runbox (Web/Terminal/HTTP). Provider AI mặc định là **fixture** (xác định, không gửi dữ liệu ra ngoài); Claude được bật khi có `Secrets:anthropic-api-key`.

@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using PrQuality.Shared.Data;
 using PrQuality.Shared.Jobs;
+using PrQuality.Shared.Platform;
 using PrQuality.Shared.Storage;
 
 namespace PrQuality.Shared;
@@ -29,11 +30,14 @@ public static class SharedRegistration
         s.AddSingleton<IClock, SystemClock>();
         s.AddSingleton<Notifier>();
         s.AddSingleton<ISecretStore, ConfigSecretStore>();
-        s.AddSingleton<IArtifactStore, LocalArtifactStore>();
+        // Storage:Provider=postgres keeps artifacts in the database (no disk / object storage needed, e.g. Cloud Run).
+        if (string.Equals(config["Storage:Provider"], "postgres", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IArtifactStore, PostgresArtifactStore>();
+        else s.AddSingleton<IArtifactStore, LocalArtifactStore>();
         s.AddSingleton<LinkSigner>();
         s.AddScoped<CurrentUserAccessor>();
         s.AddScoped<ICurrentUser>(sp => sp.GetRequiredService<CurrentUserAccessor>());
         s.AddModuleDb<JobsDbContext>(config, "Jobs");
+        s.AddModuleDb<PlatformDbContext>(config, "Platform");
         s.AddScoped<JobQueue>();
         s.AddScoped<Migrator>();
         return s;

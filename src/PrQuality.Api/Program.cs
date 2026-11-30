@@ -5,7 +5,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddPrQuality();
 var app = builder.Build();
 
-if (args.Contains("--migrate") || args.Contains("--seed-demo") || args.Contains("--emit-sql"))
+if (args.Contains("--migrate") || args.Contains("--seed-demo") || args.Contains("--bootstrap") || args.Contains("--emit-sql"))
 {
     using var scope = app.Services.CreateScope();
     if (args.Contains("--emit-sql"))
@@ -16,6 +16,7 @@ if (args.Contains("--migrate") || args.Contains("--seed-demo") || args.Contains(
     }
     if (args.Contains("--migrate")) await scope.ServiceProvider.GetRequiredService<Migrator>().MigrateAsync();
     if (args.Contains("--seed-demo")) await DemoSeed.RunAsync(scope.ServiceProvider);
+    if (args.Contains("--bootstrap")) await ProductionBootstrap.RunAsync(scope.ServiceProvider);
     if (!args.Contains("--serve")) return;
 }
 

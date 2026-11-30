@@ -1,0 +1,7 @@
+{$PRQ_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:8080 {
+		# Server-sent events (Runbox, notifications) must not be buffered.
+		flush_interval -1
+	}
+}

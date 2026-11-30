@@ -6,3 +6,8 @@ obj/
 .idea/
 TestResults/
 appsettings.Local.json
+
+# Cloud Run secrets
+deploy/cloudrun/env.yaml
+env.yaml
+deploy/vm/.env

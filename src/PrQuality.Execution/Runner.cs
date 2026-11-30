@@ -48,9 +48,33 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
 {
     public string Id => config["Runner:Id"] ?? $"server:{Environment.MachineName}";
     private string Root => Path.GetFullPath(config["Runner:Root"] ?? Path.Combine(Path.GetTempPath(), "prq-runner"));
-    private bool Sandboxed => config.GetValue("Runner:Sandbox", "linux") == "linux" && OperatingSystem.IsLinux() && Environment.UserName == "root";
+    /// <summary>
+    /// Runner:Sandbox — <c>linux</c>: own network namespace + per-workspace uid + resource limits (needs CAP_SYS_ADMIN);
+    /// <c>linux-uid</c>: per-workspace uid + resource limits, shared network (hosts without namespaces, e.g. Cloud Run);
+    /// <c>none</c>: no isolation, dev only. The uid modes need root.
+    /// </summary>
+    private string Mode => config.GetValue("Runner:Sandbox", "linux")!.ToLowerInvariant();
+    private bool Sandboxed => Mode is "linux" or "linux-uid" && OperatingSystem.IsLinux() && Environment.UserName == "root";
+    private static readonly Lazy<bool> NetNsAvailable = new(() =>
+    {
+        try { using var p = Process.Start(new ProcessStartInfo("unshare", ["-n", "true"]) { RedirectStandardError = true })!; p.WaitForExit(5000); return p.ExitCode == 0; }
+        catch { return false; }
+    });
     /// <summary>Each workspace gets its own unprivileged uid so sessions cannot read each other's files.</summary>
     private static int UidFor(string ws) => 200_000 + (int)(BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFileName(ws))), 0) % 50_000);
+
+    /// <summary>
+    /// PATH for sandboxed commands: system directories plus wherever the host's node/npm live
+    /// (nvm, setup-node tool cache, /opt/...), since the sandbox starts from an empty environment.
+    /// </summary>
+    private static readonly string SandboxPath = string.Join(':', new[] { "/usr/local/bin", "/usr/bin", "/bin" }
+        .Concat(new[] { "node", "npm" }.Select(FindOnHostPath).Where(d => d is not null).Select(d => d!))
+        .Append(Path.GetDirectoryName(Environment.ProcessPath ?? "/usr/bin")!)
+        .Distinct());
+
+    private static string? FindOnHostPath(string exe) =>
+        (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(dir => File.Exists(Path.Combine(dir, exe)));
 
     public string SocketPath(string ws) => Path.Combine(ws, ".prq", "app.sock");
 
@@ -100,16 +124,20 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
     {
         var psi = new ProcessStartInfo { WorkingDirectory = ws, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false };
         psi.Environment.Clear();
-        psi.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + Path.GetDirectoryName(Environment.ProcessPath ?? "/usr/bin") + ":/opt/node22/bin";
+        psi.Environment["PATH"] = SandboxPath;
         psi.Environment["HOME"] = ws;
         psi.Environment["PORT"] = SocketPath(ws);
         psi.Environment["NODE_ENV"] = "test";
         psi.Environment["PRQ_RUNBOX"] = "1";
         if (Sandboxed)
         {
-            psi.FileName = "unshare";
-            foreach (var a in new[] { "-n", "setpriv", $"--reuid={UidFor(ws)}", $"--regid={UidFor(ws)}", "--clear-groups", "prlimit",
-                $"--cpu={rc.CpuSeconds}", $"--as={(long)rc.MemoryMb * 1024 * 1024 * 4}", "--nproc=256", "--fsize=67108864", "--", "bash", "-c", command })
+            var isolateNet = Mode == "linux";
+            if (isolateNet && !NetNsAvailable.Value)
+                throw new InvalidOperationException("Runner:Sandbox=linux needs network namespaces (unshare -n), which this host does not allow. Use Runner:Sandbox=linux-uid.");
+            psi.FileName = isolateNet ? "unshare" : "setpriv";
+            if (isolateNet) psi.ArgumentList.Add("-n");
+            foreach (var a in new[] { "setpriv", $"--reuid={UidFor(ws)}", $"--regid={UidFor(ws)}", "--clear-groups", "prlimit",
+                $"--cpu={rc.CpuSeconds}", $"--as={(long)rc.MemoryMb * 1024 * 1024 * 4}", "--nproc=256", "--fsize=67108864", "--", "bash", "-c", command }.Skip(isolateNet ? 0 : 1))
                 psi.ArgumentList.Add(a);
         }
         else

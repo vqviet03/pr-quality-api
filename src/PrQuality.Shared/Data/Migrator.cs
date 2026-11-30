@@ -7,11 +7,24 @@ namespace PrQuality.Shared.Data;
 
 /// <summary>
 /// Applies versioned SQL files per module (<c>{schema}.schema_version</c>). Run explicitly
-/// with <c>--migrate</c>; never on web startup in production.
+/// with <c>--migrate</c> (also as a container start argument). A PostgreSQL advisory lock makes concurrent
+/// starts (several instances or revisions) apply each file exactly once.
 /// </summary>
 public sealed class Migrator(IServiceProvider sp, IEnumerable<ModuleRegistration> modules, ILogger<Migrator> log)
 {
+    private const long LockKey = 0x5052_515F_4D49_47; // "PRQ_MIG"
+
     public async Task MigrateAsync(CancellationToken ct = default)
+    {
+        using var lockScope = sp.CreateScope();
+        var lockDb = (ModuleDbContext)lockScope.ServiceProvider.GetRequiredService(modules.First().ContextType);
+        await lockDb.Database.OpenConnectionAsync(ct);
+        await lockDb.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_lock({LockKey})", ct);
+        try { await ApplyAllAsync(ct); }
+        finally { await lockDb.Database.ExecuteSqlRawAsync($"SELECT pg_advisory_unlock({LockKey})", CancellationToken.None); }
+    }
+
+    private async Task ApplyAllAsync(CancellationToken ct)
     {
         foreach (var m in modules)
         {
