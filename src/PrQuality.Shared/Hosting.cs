@@ -8,11 +8,6 @@ using PrQuality.Shared.Storage;
 
 namespace PrQuality.Shared;
 
-public sealed class ConfigSecretStore(IConfiguration config) : ISecretStore
-{
-    public string? Get(string? secretRef) => string.IsNullOrWhiteSpace(secretRef) ? null : config[$"Secrets:{secretRef}"];
-}
-
 public static class SharedRegistration
 {
     /// <summary>Registers a module DbContext. Connection "ConnectionStrings:{module}" falls back to "ConnectionStrings:Postgres".</summary>
@@ -29,7 +24,8 @@ public static class SharedRegistration
     {
         s.AddSingleton<IClock, SystemClock>();
         s.AddSingleton<Notifier>();
-        s.AddSingleton<ISecretStore, ConfigSecretStore>();
+        s.AddSingleton<DbSecretStore>();
+        s.AddSingleton<ISecretStore>(sp => sp.GetRequiredService<DbSecretStore>());
         // Storage:Provider=postgres keeps artifacts in the database (no disk / object storage needed, e.g. Cloud Run).
         if (string.Equals(config["Storage:Provider"], "postgres", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IArtifactStore, PostgresArtifactStore>();
         else s.AddSingleton<IArtifactStore, LocalArtifactStore>();

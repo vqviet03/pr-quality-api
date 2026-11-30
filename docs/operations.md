@@ -25,7 +25,9 @@
 | `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd`, `AiModel`, `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |
 | `FakeGit:Enabled`, `Seed:ManagerPassword` | **Chỉ dev** |
 
-Bí mật (OAuth client secret, webhook secret, token ứng dụng, API key AI) đặt trong biến môi trường/kho bí mật `Secrets:<tên>`; cấu hình trong DB chỉ tham chiếu tên. Xem `.env.example`.
+Bí mật (OAuth client secret, webhook secret, token bot, API key AI) đặt trong **portal staff → Khóa bí mật**: được mã hóa bằng khóa Data Protection, lưu trong DB, không bao giờ hiển thị lại và được ghi nhật ký (`secret.updated`, `secret.deleted`). Biến môi trường `Secrets__<tên>` vẫn dùng được và làm giá trị dự phòng; giá trị đặt trên portal được ưu tiên.
+
+Mọi request thay đổi dữ liệu dưới `/v1/` đều được ghi nhật ký (`request.completed`, `request.failed`, `request.denied` cho 401/403), trừ heartbeat, đánh dấu đã đọc thông báo và webhook (webhook có bảng riêng). Thao tác có bản ghi chi tiết riêng không bị ghi trùng.
 
 ## Theo dõi
 

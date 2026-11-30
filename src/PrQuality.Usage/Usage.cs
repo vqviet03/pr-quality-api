@@ -84,7 +84,11 @@ public sealed class AuditSink(UsageDbContext db, ICurrentUser user, IClock clock
             Ip = http.HttpContext?.Connection.RemoteIpAddress?.ToString(),
         });
         await db.SaveChangesAsync(ct);
+        if (http.HttpContext is { } ctx) ctx.Items[AuditedKey] = true;
     }
+
+    /// <summary>Set when a request wrote its own detailed audit entry, so the generic request log does not repeat it.</summary>
+    public const string AuditedKey = "prq.audited";
 }
 
 public sealed class UsageMeter(UsageDbContext db, IClock clock) : IUsageMeter

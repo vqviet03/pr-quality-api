@@ -34,6 +34,22 @@ public static class Hosting
         s.AddHealthChecks();
     }
 
+    private static async Task LogRequest(HttpContext ctx, int status)
+    {
+        if (ctx.Items.ContainsKey(PrQuality.Usage.AuditSink.AuditedKey) && status < 400) return;
+        var route = (ctx.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText ?? ctx.Request.Path.Value;
+        var action = status is 401 or 403 ? "request.denied" : status >= 400 ? "request.failed" : "request.completed";
+        try
+        {
+            await ctx.RequestServices.GetRequiredService<IAuditSink>().WriteAsync(action, "http", ctx.Request.Path.Value,
+                new { method = ctx.Request.Method, route, status });
+        }
+        catch (Exception ex) { LogAuditFailure(ctx, ex); }
+    }
+
+    private static void LogAuditFailure(HttpContext ctx, Exception ex) =>
+        ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Audit").LogWarning(ex, "Request audit failed");
+
     public static void UsePrQuality(this WebApplication app)
     {
         var config = app.Configuration;
@@ -72,6 +88,22 @@ public static class Hosting
                 return;
             }
             await next();
+        });
+
+        // Every state-changing API call is audited, including refused ones (401/403). Handlers that write a detailed
+        // entry mark the request so it is not logged twice; noisy or separately logged routes are skipped.
+        app.Use(async (ctx, next) =>
+        {
+            var path = ctx.Request.Path.Value ?? "";
+            var mutating = !HttpMethods.IsGet(ctx.Request.Method) && !HttpMethods.IsHead(ctx.Request.Method) && !HttpMethods.IsOptions(ctx.Request.Method);
+            var skip = !mutating || !path.StartsWith("/v1/") || path.StartsWith("/v1/webhooks/") || path.StartsWith("/v1/dev/")
+                || path.EndsWith("/heartbeat") || path.EndsWith("/notifications/read");
+            if (skip) { await next(); return; }
+            int status;
+            try { await next(); status = ctx.Response.StatusCode; }
+            catch (AppException ex) { status = ex.Status; await LogRequest(ctx, status); throw; }
+            catch { await LogRequest(ctx, 500); throw; }
+            await LogRequest(ctx, status);
         });
 
         app.MapOpenApi("/openapi/v1.json");

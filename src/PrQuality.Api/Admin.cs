@@ -6,6 +6,7 @@ using PrQuality.Projects;
 using PrQuality.Review;
 using PrQuality.Shared;
 using PrQuality.Shared.Jobs;
+using PrQuality.Shared.Platform;
 using PrQuality.Shared.Storage;
 using PrQuality.Usage;
 
@@ -18,6 +19,45 @@ public static class AdminEndpoints
     public static void MapAdmin(this IEndpointRouteBuilder app)
     {
         var a = app.MapGroup("/v1/admin");
+
+        // Secrets (API keys, OAuth client secrets, webhook secrets): set in the portal, encrypted at rest, never returned.
+        a.MapGet("/secrets", async (DbSecretStore store, AccessDbContext access, AiDbContext ai, AccessPolicy policy, ICurrentUser user, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Permissions.SecretsManage);
+            var usedBy = new Dictionary<string, List<string>>();
+            void Use(string? name, string what) { if (!string.IsNullOrWhiteSpace(name)) (usedBy.TryGetValue(name, out var l) ? l : usedBy[name] = []).Add(what); }
+            foreach (var g in await access.GitServers.AsNoTracking().ToListAsync(ct))
+            {
+                Use(g.OAuthClientSecretRef, $"git:{g.Name}:oauth");
+                Use(g.WebhookSecretRef, $"git:{g.Name}:webhook");
+                Use(g.AppTokenSecretRef, $"git:{g.Name}:app_token");
+            }
+            foreach (var p in await ai.Providers.AsNoTracking().Where(p => p.OrgId == user.OrgId).ToListAsync(ct)) Use(p.ApiKeySecretRef, $"ai:{p.Name}:api_key");
+            foreach (var n in await store.StoredNamesAsync(ct)) usedBy.TryAdd(n, []);
+            var list = new List<object>();
+            foreach (var (name, uses) in usedBy.OrderBy(x => x.Key))
+            {
+                var info = await store.DescribeAsync(name, ct);
+                list.Add(new { info.Name, info.Source, info.Hint, info.UpdatedAt, usedBy = uses });
+            }
+            return Ok(list);
+        });
+
+        a.MapPut("/secrets/{name}", async (string name, SecretValueRequest req, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IAuditSink audit, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Permissions.SecretsManage);
+            await store.SetAsync(name, req.Value ?? "", user.UserId, ct);
+            await audit.WriteAsync("secret.updated", "secret", name);
+            return Ok(await store.DescribeAsync(name, ct));
+        });
+
+        a.MapDelete("/secrets/{name}", async (string name, DbSecretStore store, AccessPolicy policy, IAuditSink audit, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Permissions.SecretsManage);
+            if (!await store.DeleteAsync(name, ct)) throw AppException.NotFoundOrForbidden("khóa");
+            await audit.WriteAsync("secret.deleted", "secret", name);
+            return Ok(await store.DescribeAsync(name, ct));
+        });
 
         a.MapGet("/providers", async (AiDbContext db, AccessPolicy policy, ICurrentUser user) =>
         {
@@ -200,3 +240,5 @@ public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, I
 public sealed record ProviderRequest(string Name, string Kind, string DefaultModel, Dictionary<string, string>? TaskModels, string[] DataClasses, int Priority, bool Enabled, string? ApiKeySecretRef, decimal InputPricePerMTok, decimal OutputPricePerMTok);
 public sealed record QuotaRequest(string Kind, decimal Limit, Guid? RepoId);
 public sealed record RetentionRequest(string ArtifactKind, int TtlDays, bool StoreForPassedRuns);
+
+public sealed record SecretValueRequest(string? Value);
