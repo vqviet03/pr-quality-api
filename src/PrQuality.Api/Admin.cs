@@ -71,9 +71,37 @@ public static class AdminEndpoints
                 {
                     p.Id, p.Name, p.Kind, p.DefaultModel, taskModels = Json.Deserialize(p.TaskModelsJson, new Dictionary<string, string>()), dataClasses = Json.Deserialize(p.DataClassesJson, Array.Empty<string>()),
                     p.Priority, p.Enabled, p.ApiKeySecretRef, p.InputPricePerMTok, p.OutputPricePerMTok, p.UpdatedAt,
+                    modelPrices = Json.Deserialize(p.ModelPricesJson, new Dictionary<string, ModelPrice>()),
                     lastError = recent.FirstOrDefault(r => r.ProviderName == p.Name && r.Status == "Failed")?.Error,
                     lastSuccess = recent.FirstOrDefault(r => r.ProviderName == p.Name && r.Status == "Succeeded")?.CreatedAt,
                 }),
+            });
+        });
+
+        // Models with list prices, one-click presets and this organization's monthly token use per role (for the cost estimate).
+        a.MapGet("/ai/catalog", async (AiDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock) =>
+        {
+            await policy.RequireAsync(Permissions.ProvidersManage);
+            var since = clock.UtcNow.AddDays(-30);
+            var runs = await db.AgentRuns.AsNoTracking().Where(r => r.OrgId == user.OrgId && r.CreatedAt >= since && r.Status == "Succeeded")
+                .GroupBy(r => r.Role)
+                .Select(g => new { role = g.Key, calls = g.Count(), input = g.Sum(x => x.InputTokens), output = g.Sum(x => x.OutputTokens), cacheWrite = g.Sum(x => x.CacheWriteTokens), cacheRead = g.Sum(x => x.CacheReadTokens) })
+                .ToListAsync();
+            // A month of real use is a better estimate than the demo profile; with too few calls the demo profile is shown.
+            var own = runs.Sum(r => r.calls) >= 20;
+            return Ok(new
+            {
+                models = ModelCatalog.Models,
+                presets = ModelCatalog.Presets,
+                cacheWriteFactor = ModelCatalog.CacheWriteFactor,
+                roles = AgentRole.All.Select(r => r.Name),
+                usage = new
+                {
+                    source = own ? "last_30_days" : "demo",
+                    perRole = own
+                        ? runs.ToDictionary(r => r.role, r => new TokenUsage(r.input, r.output, r.cacheWrite, r.cacheRead))
+                        : ModelCatalog.DemoMonth.ToDictionary(kv => kv.Key, kv => kv.Value),
+                },
             });
         });
 
@@ -85,11 +113,23 @@ public static class AdminEndpoints
             if (req.Kind is not ("anthropic" or "fixture")) throw AppException.BadRequest("invalid_kind", "Loại nhà cung cấp không hỗ trợ.");
             var invalid = req.DataClasses.Except([DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Screenshots, DataClass.Chat]).ToList();
             if (invalid.Count > 0) throw AppException.BadRequest("invalid_data_class", "Loại dữ liệu không hợp lệ.", invalid);
-            p.Name = req.Name; p.Kind = req.Kind; p.DefaultModel = req.DefaultModel; p.TaskModelsJson = Json.Serialize(req.TaskModels ?? new());
+            if (string.IsNullOrWhiteSpace(req.DefaultModel) || (req.TaskModels ?? new()).Values.Any(string.IsNullOrWhiteSpace))
+                throw AppException.BadRequest("invalid_model", "Chọn model cho nhà cung cấp và cho từng loại việc.");
+            if ((req.ModelPrices ?? new()).Values.Any(x => x.Input < 0 || x.Output < 0 || x.CacheRead < 0) || req.InputPricePerMTok < 0 || req.OutputPricePerMTok < 0)
+                throw AppException.BadRequest("invalid_price", "Giá không được âm.");
+            var before = new { p.Name, p.Kind, p.DefaultModel, taskModels = p.TaskModelsJson, modelPrices = p.ModelPricesJson, p.Enabled, p.Priority, p.InputPricePerMTok, p.OutputPricePerMTok };
+            var taskModels = (req.TaskModels ?? new()).Where(kv => AgentRole.All.Any(r => r.Name == kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value.Trim());
+            p.Name = req.Name; p.Kind = req.Kind; p.DefaultModel = req.DefaultModel.Trim(); p.TaskModelsJson = Json.Serialize(taskModels);
+            p.ModelPricesJson = Json.Serialize(req.ModelPrices ?? new());
             p.DataClassesJson = Json.Serialize(req.DataClasses); p.Priority = req.Priority; p.Enabled = req.Enabled; p.ApiKeySecretRef = req.ApiKeySecretRef;
             p.InputPricePerMTok = req.InputPricePerMTok; p.OutputPricePerMTok = req.OutputPricePerMTok; p.UpdatedAt = clock.UtcNow;
             await db.SaveChangesAsync();
-            await audit.WriteAsync("ai_provider.updated", "ai_provider", p.Id.ToString(), new { p.Name, p.Kind, p.DefaultModel, req.DataClasses, p.Enabled, p.Priority });
+            await audit.WriteAsync("ai_provider.updated", "ai_provider", p.Id.ToString(), new
+            {
+                before,
+                after = new { p.Name, p.Kind, p.DefaultModel, taskModels = p.TaskModelsJson, modelPrices = p.ModelPricesJson, p.Enabled, p.Priority, p.InputPricePerMTok, p.OutputPricePerMTok },
+                req.DataClasses,
+            });
             return Ok(new { p.Id });
         });
 
@@ -237,7 +277,7 @@ public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, I
     }
 }
 
-public sealed record ProviderRequest(string Name, string Kind, string DefaultModel, Dictionary<string, string>? TaskModels, string[] DataClasses, int Priority, bool Enabled, string? ApiKeySecretRef, decimal InputPricePerMTok, decimal OutputPricePerMTok);
+public sealed record ProviderRequest(string Name, string Kind, string DefaultModel, Dictionary<string, string>? TaskModels, string[] DataClasses, int Priority, bool Enabled, string? ApiKeySecretRef, decimal InputPricePerMTok, decimal OutputPricePerMTok, Dictionary<string, ModelPrice>? ModelPrices = null);
 public sealed record QuotaRequest(string Kind, decimal Limit, Guid? RepoId);
 public sealed record RetentionRequest(string ArtifactKind, int TtlDays, bool StoreForPassedRuns);
 

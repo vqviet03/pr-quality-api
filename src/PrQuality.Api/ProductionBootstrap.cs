@@ -56,14 +56,15 @@ public static class ProductionBootstrap
         var ai = sp.GetRequiredService<AiDbContext>();
         ai.Providers.Add(new AiProvider
         {
-            Id = Guid.NewGuid(), OrgId = org.Id, Name = "Claude (Anthropic)", Kind = "anthropic", DefaultModel = c["Bootstrap:AiModel"] ?? "claude-opus-5-5", Priority = 1,
-            ApiKeySecretRef = "anthropic-api-key", Enabled = !string.IsNullOrEmpty(c["Secrets:anthropic-api-key"]), InputPricePerMTok = 4m, OutputPricePerMTok = 20m, UpdatedAt = now,
+            Id = Guid.NewGuid(), OrgId = org.Id, Name = "Claude (Anthropic)", Kind = "anthropic", DefaultModel = c["Bootstrap:AiModel"] ?? ModelCatalog.DefaultModel, Priority = 1,
+            ApiKeySecretRef = "anthropic-api-key", Enabled = !string.IsNullOrEmpty(c["Secrets:anthropic-api-key"]), InputPricePerMTok = 0.10m, OutputPricePerMTok = 0.50m, UpdatedAt = now,
+            TaskModelsJson = Json.Serialize(c["Bootstrap:AiModel"] is null ? ModelCatalog.Presets[0].TaskModels : new Dictionary<string, string>()),
             DataClassesJson = Json.Serialize(new[] { DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Chat }),
         });
         await ai.SaveChangesAsync();
 
         var usage = sp.GetRequiredService<UsageDbContext>();
-        usage.Quotas.Add(new Quota { Id = Guid.NewGuid(), OrgId = org.Id, Kind = "ai_cost_usd", Limit = c.GetValue("Bootstrap:AiMonthlyBudgetUsd", 50m) });
+        usage.Quotas.Add(new Quota { Id = Guid.NewGuid(), OrgId = org.Id, Kind = "ai_cost_usd", Limit = c.GetValue("Bootstrap:AiMonthlyBudgetUsd", 5m) });
         usage.Retention.AddRange(
             new RetentionPolicy { Id = Guid.NewGuid(), OrgId = org.Id, ArtifactKind = "screenshot", TtlDays = 14 },
             new RetentionPolicy { Id = Guid.NewGuid(), OrgId = org.Id, ArtifactKind = "trace", TtlDays = 7 },

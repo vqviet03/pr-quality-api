@@ -83,4 +83,11 @@ Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng
 
 ## AI
 
+**Chọn model trên Portal** (Quản trị → Nhà cung cấp AI):
+- Danh sách model có sẵn kèm giá niêm yết (`ModelCatalog`): Haiku 5.5, Sonnet 5.5, Opus 5.5, Fable 5.2. Staff có thể nhập model ngoài danh sách.
+- Mỗi loại việc (vai trò agent) chọn model riêng. Có 3 mức chọn nhanh: Tiết kiệm (mặc định), Cân bằng, Chất lượng.
+- Ước tính chi phí tháng tính theo 30 ngày dùng thật, hoặc theo mức demo khi chưa đủ dữ liệu.
+- Mỗi lượt gọi được tính giá theo đúng model nó dùng, cộng token ghi/đọc cache. Giá ghi đè theo model áp dụng nếu có, rồi đến giá niêm yết, cuối cùng là giá dự phòng của provider.
+- Thay đổi có hiệu lực ngay, không cần biến môi trường. Nhật ký `ai_provider.updated` ghi lại giá trị trước và sau khi đổi.
+
 Mỗi vai trò agent khai báo loại dữ liệu được gửi, công cụ, giới hạn token/lượt gọi/thời gian. Fallback chỉ tới provider được phép nhận cùng loại dữ liệu. Provider mặc định trong dev là fixture xác định; Claude dùng Anthropic C# SDK, API key lấy từ kho bí mật (DB chỉ lưu tên secret).
