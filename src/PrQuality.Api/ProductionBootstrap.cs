@@ -72,7 +72,7 @@ public static class ProductionBootstrap
         await usage.SaveChangesAsync();
 
         var execution = sp.GetRequiredService<ExecutionDbContext>();
-        execution.Pools.Add(new RunnerPool { Id = Guid.NewGuid(), Name = "server-default", Kind = "server", Region = c["Bootstrap:Region"] ?? "cloud-run", Capacity = c.GetValue("Bootstrap:RunnerCapacity", 2), Status = "online", LastHeartbeat = now });
+        execution.Pools.Add(new RunnerPool { Id = Guid.NewGuid(), Name = c["Runner:Mode"] == "remote" ? "remote-runner" : "server-default", Kind = c["Runner:Mode"] == "remote" ? "remote" : "server", Region = c["Bootstrap:Region"] ?? "us-west1", Capacity = c.GetValue("Bootstrap:RunnerCapacity", 2), Status = "online", LastHeartbeat = now });
         await execution.SaveChangesAsync();
 
         log.LogInformation("Bootstrapped organization {Org} with owner account {User}. Sign in at /login/manager, then link GitHub and invite members.", org.Name, username);

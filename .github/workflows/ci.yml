@@ -11,11 +11,15 @@ jobs:
       fail-fast: false
       matrix:
         # single: one database, schema per module (local/dev). split: one database per module group, as on Neon.
-        db_layout: [single, split]
-    name: test (${{ matrix.db_layout }} database)
+        # local: workspaces run in the API process's machine. remote: through the runner service, as on Cloud Run.
+        include:
+          - { db_layout: single, runner: local }
+          - { db_layout: split, runner: remote }
+    name: test (${{ matrix.db_layout }} database, ${{ matrix.runner }} runner)
     env:
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
       PRQ_TEST_DB_LAYOUT: ${{ matrix.db_layout }}
+      PRQ_TEST_RUNNER: ${{ matrix.runner }}
     services:
       postgres:
         image: postgres:17
@@ -33,4 +37,28 @@ jobs:
       - run: dotnet build
       # Tests run as root so the Linux runner sandbox (unshare + setpriv + prlimit) is exercised.
       # sudo resets the environment: pass PATH (setup-node / setup-dotnet), node modules and the browser location explicitly.
-      - run: sudo env "PATH=$PATH" "DOTNET_ROOT=$DOTNET_ROOT" "NODE_PATH=$(npm root -g)" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" "PRQ_TEST_DB_LAYOUT=$PRQ_TEST_DB_LAYOUT" dotnet test --no-build --logger "console;verbosity=normal"
+      - run: sudo env "PATH=$PATH" "DOTNET_ROOT=$DOTNET_ROOT" "NODE_PATH=$(npm root -g)" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" "PRQ_TEST_DB_LAYOUT=$PRQ_TEST_DB_LAYOUT" "PRQ_TEST_RUNNER=$PRQ_TEST_RUNNER" dotnet test --no-build --logger "console;verbosity=normal"
+
+  images:
+    # The three Docker targets must build: api (VM), runner (Cloud Run), allinone (single machine).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build api and runner images
+        run: |
+          docker buildx build --target api --tag prq-api:ci --load --cache-from type=gha,scope=api .
+          docker buildx build --target runner --tag prq-runner:ci --load --cache-from type=gha,scope=runner .
+          docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep -E 'prq-(api|runner):ci'
+      - name: API image has no browser or Node; runner refuses unauthenticated calls
+        run: |
+          if docker run --rm --entrypoint sh prq-api:ci -c 'command -v node || ls /root/.cache/ms-playwright'; then
+            echo "API image should not contain Node or a browser"; exit 1
+          fi
+          id=$(docker run -d -p 18080:8080 prq-runner:ci)
+          for _ in $(seq 1 30); do curl -fs localhost:18080/healthz && break; sleep 1; done
+          echo
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE localhost:18080/runner/v1/workspaces)
+          docker rm -f "$id" >/dev/null
+          [ "$code" = 503 ] || { echo "expected 503 runner_auth_not_configured, got $code"; exit 1; }

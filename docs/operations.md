@@ -17,7 +17,10 @@
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
 | `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
 | `Worker:IdlePollSeconds`, `Runbox:IdleCheckMinutes`, `Storage:JanitorMinutes` | Khoảng kiểm tra DB khi rảnh (mặc định 60 giây / 30 phút / 360 phút). Đặt `Worker:IdlePollSeconds` lớn (3600) khi API và worker chung một tiến trình để DB serverless (Neon) được ngủ. |
-| `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng — Cloud Run), `none` (chỉ dev) |
+| `Runner:Mode` | `local` (workspace chạy trên máy của API) hoặc `remote` (runner service) |
+| `Runner:Remote:Url`, `Runner:Remote:Token` | Địa chỉ runner service; token dùng chung nếu không dùng ID token Google (bỏ trống trên VM Google Cloud) |
+| `Runner:Service:Token`, `Runner:Service:AllowedCallers`, `Runner:Service:IdleMinutes` | Phía runner service: token dùng chung, hoặc email service account được gọi (Cloud Run IAM); xóa workspace không ai dùng sau N phút (30) |
+| `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng), `auto` (chọn `linux` nếu được), `none` (chỉ dev) |
 | `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
@@ -41,7 +44,8 @@ Mọi request thay đổi dữ liệu dưới `/v1/` đều được ghi nhật 
 |---|---|
 | Webhook bị từ chối 401 | Kiểm tra secret webhook của máy chủ Git trùng `Secrets:<webhookSecretRef>` |
 | Job treo `Running` | Lease hết hạn sẽ tự trả về hàng đợi; xem worker còn sống không |
-| Runner báo lỗi sandbox | Worker cần quyền root cho `unshare`/`setpriv`; kiểm tra `Runner:Sandbox` |
+| Runner báo lỗi sandbox | Runner cần quyền root cho `unshare`/`setpriv`; kiểm tra `Runner:Sandbox` và `/healthz` của runner (`isolation`) |
+| `409 runbox_not_running` | Runner đã khởi động lại (Cloud Run thay instance) nên workspace mất; mở lại phiên Runbox |
 | Đăng nhập máy chủ Git nội bộ lỗi | ADM-08 → "Kiểm tra khả năng"; cần OAuth app và API tương thích GitHub |
 | Artifact hết hạn | Theo TTL ở ADM-05; chạy lại kiểm chứng để tạo lại |
 

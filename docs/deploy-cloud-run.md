@@ -1,4 +1,6 @@
-# Triển khai lên Cloud Run + Neon
+# Triển khai lên Cloud Run + Neon (mọi thứ trong một service)
+
+> Cách khuyên dùng là [VM e2-micro + runner trên Cloud Run](deploy-vm.md): nằm trong gói miễn phí và tự deploy khi merge. Trang này mô tả cách thay thế: một Cloud Run service chạy cả API lẫn runner (target `allinone`), CPU luôn bật nên tốn phí chạy 24/7.
 
 Toàn bộ hệ thống chạy trong **một Cloud Run service** (API + Portal web + worker + runner), cơ sở dữ liệu là **Neon PostgreSQL**. Không cần Cloud SQL, Cloud Storage, Secret Manager, Load Balancer, Memorystore hay VM.
 

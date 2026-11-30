@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- The runner service on its own (Cloud Run, or a separate machine). See docs/architecture.md, "Runner". -->
+  <ItemGroup>
+    <ProjectReference Include="../PrQuality.Runner/PrQuality.Runner.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Runner contract, the local sandbox runner, the HTTP client for a remote runner and the runner service endpoints.
+       No database, Git or AI dependencies: the runner service is built from this alone and holds no application secrets. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="runner-scripts/**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

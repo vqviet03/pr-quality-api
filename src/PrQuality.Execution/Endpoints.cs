@@ -383,10 +383,9 @@ public static class ExecutionEndpoints
         {
             var s = await Owned(db, user, id);
             var st = live.Sessions.GetValueOrDefault(id);
-            if (st is null || s.Status is "Starting" || st.App is null) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
-            using var client = runner.AppClient(st.Workspace);
+            if (st is null || s.Status is "Starting" || !st.AppStarted) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
             var target = (path ?? "") + http.Request.QueryString;
-            using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), target);
+            using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), new Uri(target, UriKind.Relative));
             if (http.Request.ContentLength > 0 || http.Request.Headers.TransferEncoding.Count > 0)
             {
                 var ms = new MemoryStream(); await http.Request.Body.CopyToAsync(ms); ms.Position = 0;
@@ -394,8 +393,8 @@ public static class ExecutionEndpoints
                 if (http.Request.ContentType is { } ctype) req.Content.Headers.TryAddWithoutValidation("Content-Type", ctype);
             }
             HttpResponseMessage res;
-            try { res = await client.SendAsync(req, http.RequestAborted); }
-            catch (Exception) { return Results.Content(PreviewNotReady("Restarting"), "text/html; charset=utf-8", statusCode: 503); }
+            try { res = await runner.SendToAppAsync(st.Workspace, req, http.RequestAborted); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { return Results.Content(PreviewNotReady("Restarting"), "text/html; charset=utf-8", statusCode: 503); }
             using (res)
             {
                 var type = res.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
@@ -432,9 +431,8 @@ public static class RunboxHttp
         if (!Methods.Contains(req.Method)) throw AppException.BadRequest("invalid_method", "Method không hợp lệ.");
         if (!req.Path.StartsWith('/') || req.Path.StartsWith("//") || req.Path.Contains("://") || req.Path.Contains('\\'))
             throw AppException.BadRequest("target_not_allowed", "Chỉ được gửi tới ứng dụng của phiên (đường dẫn bắt đầu bằng /).");
-        using var client = runner.AppClient(st.Workspace);
         var query = req.Query is { Count: > 0 } ? "?" + string.Join("&", req.Query.Select(q => $"{Uri.EscapeDataString(q.Key)}={Uri.EscapeDataString(q.Value)}")) : "";
-        using var msg = new HttpRequestMessage(new HttpMethod(req.Method), req.Path.TrimStart('/') + query);
+        using var msg = new HttpRequestMessage(new HttpMethod(req.Method), new Uri(req.Path.TrimStart('/') + query, UriKind.Relative));
         if (!string.IsNullOrEmpty(req.Body) && req.Method is not ("GET" or "HEAD")) msg.Content = new StringContent(req.Body, Encoding.UTF8, "application/json");
         foreach (var (k, v) in req.Headers ?? [])
         {
@@ -443,7 +441,7 @@ public static class RunboxHttp
             msg.Headers.TryAddWithoutValidation(k, v);
         }
         var sw = Stopwatch.StartNew();
-        using var res = await client.SendAsync(msg);
+        using var res = await runner.SendToAppAsync(st.Workspace, msg, CancellationToken.None);
         var body = await res.Content.ReadAsStringAsync();
         return new
         {
@@ -469,13 +467,14 @@ public static class RunboxTests
         var s = await db.Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId);
         if (!live.Sessions.TryGetValue(sessionId, out var st)) return;
         var scenarios = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == s.RepoId && x.Enabled && (x.Kind == "playwright" || x.Kind == "http")).ToListAsync();
-        var dir = Path.Combine(st.Workspace, "tests", "runbox");
-        if (Directory.Exists(dir))
-            foreach (var f in Directory.EnumerateFiles(dir, "*.scenario.json"))
-            {
-                var doc = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(f)).RootElement;
-                scenarios.Add(new CheckScenario { Id = Guid.NewGuid(), RepoId = s.RepoId, Name = doc.TryGetProperty("name", out var n) ? n.GetString()! : Path.GetFileName(f), Kind = "playwright", ConfigJson = doc.GetRawText() });
-            }
+        var runner = sp.GetRequiredService<IRunner>();
+        foreach (var (f, content) in (await runner.ListFilesAsync(st.Workspace, "tests/runbox", ".scenario.json", 50, CancellationToken.None)).OrderBy(x => x.Key))
+        {
+            System.Text.Json.JsonElement doc;
+            try { doc = System.Text.Json.JsonDocument.Parse(content).RootElement.Clone(); }
+            catch (System.Text.Json.JsonException ex) { await events.AppendAsync(sessionId, Channels.Env, "log", new { source = "system", level = "warn", text = $"{f}: {ex.Message}" }); continue; }
+            scenarios.Add(new CheckScenario { Id = Guid.NewGuid(), RepoId = s.RepoId, Name = doc.TryGetProperty("name", out var n) ? n.GetString()! : Path.GetFileName(f), Kind = "playwright", ConfigJson = doc.GetRawText() });
+        }
         if (target is not null) scenarios = scenarios.Where(x => x.Id.ToString() == target || x.Name == target).ToList();
         var version = s.WorkspaceVersion;
         await events.AppendAsync(sessionId, Channels.Activity, "scenario.rerun_started", new { reason, count = scenarios.Count }, version);
@@ -495,7 +494,7 @@ public static class RunboxTests
             if (isWrite && !(settings.AutoResendWrites && st.Config.AllowWriteResend)) continue;
             try
             {
-                var res = await RunboxHttp.SendAsync(sp.GetRequiredService<IRunner>(), st, new HttpToolRequest(req.Method, req.Path, null, req.Headers, req.Body));
+                var res = await RunboxHttp.SendAsync(runner, st, new HttpToolRequest(req.Method, req.Path, null, req.Headers, req.Body));
                 await events.AppendAsync(sessionId, Channels.Env, "http.exchange", new { request = req, response = res, resent = true }, version);
             }
             catch (Exception ex) { await events.AppendAsync(sessionId, Channels.Env, "log", new { source = "http", level = "warn", text = ex.Message }, version); }
@@ -539,7 +538,9 @@ public static class ExecutionRegistration
     public static IServiceCollection AddExecution(this IServiceCollection s, IConfiguration config)
     {
         s.AddModuleDb<ExecutionDbContext>(config, "Execution");
-        s.AddSingleton<IRunner, LocalSandboxRunner>();
+        // Runner:Mode=local runs workspaces in this process's machine; remote sends them to a runner service (Runner:Remote:Url).
+        if (string.Equals(config["Runner:Mode"], "remote", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IRunner, RemoteRunner>();
+        else s.AddSingleton<IRunner, LocalSandboxRunner>();
         s.AddSingleton<RunboxLive>();
         s.AddSingleton<RunboxEvents>();
         s.AddSingleton<RunLogSink>();

@@ -70,8 +70,6 @@ public sealed class WorkspaceBuilder(AccessDbContext access, IEnumerable<IGitHos
 
 public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, ILogger<ScenarioExecutor> log)
 {
-    private static string ScriptPath => Path.Combine(AppContext.BaseDirectory, "runner-scripts", "scenario.cjs");
-
     public static bool NeedsApp(CheckScenario s) => s.Kind is "playwright" or "http";
 
     public async Task<ScenarioResult> ExecuteAsync(string ws, CheckScenario s, RuntimeConfig rc, Guid orgId, Guid repoId, Guid? runId, Guid? sessionId,
@@ -89,15 +87,10 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
             {
                 case "playwright":
                 {
-                    var outDir = Path.Combine(ws, ".prq", "out", Guid.NewGuid().ToString("N"));
                     var viewport = viewportOverride ?? (cfg.TryGetValue("viewport", out var vp) ? System.Text.Json.JsonSerializer.Deserialize<int[]>(vp.GetRawText()) : null) ?? [1280, 800];
                     var route = routeOverride ?? (cfg.TryGetValue("route", out var r) ? r.GetString() : null) ?? rc.DefaultRoute;
-                    var conf = new { socket = runner.SocketPath(ws), route, viewport, steps = cfg.TryGetValue("steps", out var st) ? (object)st : Array.Empty<object>(), outDir, trace = true };
-                    var confPath = Path.Combine(ws, ".prq", $"scenario-{Guid.NewGuid():N}.json");
-                    await File.WriteAllTextAsync(confPath, Json.Serialize(conf), ct);
-                    var res = await RunNodeAsync(confPath, ct);
-                    var line = res.Split('\n').LastOrDefault(l => l.StartsWith("PRQ_RESULT ")) ?? "PRQ_RESULT {\"status\":\"error\",\"steps\":[{\"name\":\"runner\",\"status\":\"error\",\"error\":\"no result\"}],\"console\":[]}";
-                    var result = System.Text.Json.JsonDocument.Parse(line["PRQ_RESULT ".Length..]).RootElement;
+                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, true), ct);
+                    var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
                     foreach (var step in result.GetProperty("steps").EnumerateArray())
                         steps.Add(new StepResult(step.GetProperty("name").GetString()!, step.GetProperty("status").GetString()!, step.TryGetProperty("error", out var e) ? e.GetString() : null));
@@ -109,28 +102,21 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         await onLog("browser", level, text);
                     }
                     var label = $"{route} · {viewport[0]}×{viewport[1]}";
-                    if (result.TryGetProperty("screenshot", out var shot) && shot.GetString() is { } sp && File.Exists(sp))
-                    {
-                        await using var f = File.OpenRead(sp);
-                        evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "screenshot", $"{s.Name} · {label}.png", "image/png", f, sha, version, 30, ct)).Id);
-                    }
-                    if (result.TryGetProperty("trace", out var tr) && tr.GetString() is { } tp && File.Exists(tp))
-                    {
-                        await using var f = File.OpenRead(tp);
-                        evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "trace", $"{s.Name} · trace.zip", "application/zip", f, sha, version, 14, ct)).Id);
-                    }
+                    if (browse.Screenshot is { } shot)
+                        evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "screenshot", $"{s.Name} · {label}.png", "image/png", new MemoryStream(shot), sha, version, 30, ct)).Id);
+                    if (browse.Trace is { } trace)
+                        evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "trace", $"{s.Name} · trace.zip", "application/zip", new MemoryStream(trace), sha, version, 14, ct)).Id);
                     break;
                 }
                 case "http":
                 {
-                    using var client = runner.AppClient(ws);
                     var method = cfg.TryGetValue("method", out var m) ? m.GetString()! : "GET";
                     var path = cfg.TryGetValue("path", out var p) ? p.GetString()! : "/";
                     var expect = cfg.TryGetValue("expectStatus", out var es) ? es.GetInt32() : 200;
-                    using var req = new HttpRequestMessage(new HttpMethod(method), path.TrimStart('/'));
+                    using var req = new HttpRequestMessage(new HttpMethod(method), new Uri(path.TrimStart('/'), UriKind.Relative));
                     if (cfg.TryGetValue("body", out var body)) req.Content = new StringContent(body.GetRawText(), Encoding.UTF8, "application/json");
                     var t = Stopwatch.StartNew();
-                    using var res = await client.SendAsync(req, ct);
+                    using var res = await runner.SendToAppAsync(ws, req, ct);
                     var text = await res.Content.ReadAsStringAsync(ct);
                     await onLog("http", (int)res.StatusCode >= 400 ? "warn" : "info", $"{method} {path} → {(int)res.StatusCode} ({t.ElapsedMilliseconds} ms) {Trim(text, 300)}");
                     status = (int)res.StatusCode == expect ? "passed" : "failed";
@@ -161,18 +147,6 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
     }
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
-
-    private static async Task<string> RunNodeAsync(string confPath, CancellationToken ct)
-    {
-        var psi = new ProcessStartInfo("node") { RedirectStandardOutput = true, RedirectStandardError = true };
-        psi.ArgumentList.Add(ScriptPath); psi.ArgumentList.Add(confPath);
-        using var p = Process.Start(psi)!;
-        var outTask = p.StandardOutput.ReadToEndAsync(ct);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(90));
-        try { await p.WaitForExitAsync(timeout.Token); } catch (OperationCanceledException) { p.Kill(true); throw; }
-        return await outTask;
-    }
 }
 
 public sealed class RunService(ExecutionDbContext db, ProjectsDbContext projects, JobQueue jobs, IClock clock)
@@ -227,7 +201,6 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         run.Status = "Preparing"; run.StartedAt ??= clock.UtcNow; run.RunnerId = runner.Id;
         await db.SaveChangesAsync(ct);
         var ws = "";
-        System.Diagnostics.Process? app = null;
         var started = Stopwatch.StartNew();
         try
         {
@@ -237,14 +210,16 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 var seed = await drafts.First().GetAsync(sid, run.DraftVersion, ct);
                 changes = seed?.Changes;
             }
-            ws = await runner.PrepareAsync($"run-{run.Id:N}", await builder.FilesAsync(repo, run.HeadSha, changes, ct), ct);
+            var files = await builder.FilesAsync(repo, run.HeadSha, changes, ct);
+            ws = $"run-{run.Id:N}";
+            await runner.PrepareAsync(ws, files, ct);
             await Log(run.Id, "system", "info", "", $"Workspace sẵn sàng tại commit {run.HeadSha[..Math.Min(7, run.HeadSha.Length)]} · phiên bản {run.VersionLabel}", ct);
             run.Status = "Running";
             await db.SaveChangesAsync(ct);
             if (scenarios.Any(ScenarioExecutor.NeedsApp))
             {
                 if (rc.BuildCommand is { } build) { var b = await runner.ExecAsync(ws, build, rc, (s, l) => Log(run.Id, s, s == "stderr" ? "warn" : "info", "build", l, CancellationToken.None).GetAwaiter().GetResult(), ct); if (b.ExitCode != 0) throw new InvalidOperationException("Build thất bại"); }
-                app = await runner.StartAppAsync(ws, rc, (s, l) => _ = Log(run.Id, s, s == "stderr" ? "warn" : "info", "app", l, CancellationToken.None), ct);
+                await runner.StartAppAsync(ws, rc, (s, l) => _ = Log(run.Id, s, s == "stderr" ? "warn" : "info", "app", l, CancellationToken.None), ct);
                 if (!await runner.WaitReadyAsync(ws, rc.ReadinessPath, TimeSpan.FromSeconds(30), ct)) throw new InvalidOperationException("Ứng dụng không đạt readiness trong 30 giây");
             }
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
@@ -278,8 +253,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         }
         finally
         {
-            if (app is not null) { try { app.Kill(true); } catch { } app.Dispose(); }
-            if (ws != "") runner.Destroy(ws);
+            if (ws != "") { try { await runner.DestroyAsync(ws, CancellationToken.None); } catch (Exception ex) { log.LogWarning(ex, "Could not remove workspace {Ws}", ws); } }
         }
     }
 
