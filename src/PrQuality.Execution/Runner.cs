@@ -63,6 +63,19 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
     /// <summary>Each workspace gets its own unprivileged uid so sessions cannot read each other's files.</summary>
     private static int UidFor(string ws) => 200_000 + (int)(BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFileName(ws))), 0) % 50_000);
 
+    /// <summary>
+    /// PATH for sandboxed commands: system directories plus wherever the host's node/npm live
+    /// (nvm, setup-node tool cache, /opt/...), since the sandbox starts from an empty environment.
+    /// </summary>
+    private static readonly string SandboxPath = string.Join(':', new[] { "/usr/local/bin", "/usr/bin", "/bin" }
+        .Concat(new[] { "node", "npm" }.Select(FindOnHostPath).Where(d => d is not null).Select(d => d!))
+        .Append(Path.GetDirectoryName(Environment.ProcessPath ?? "/usr/bin")!)
+        .Distinct());
+
+    private static string? FindOnHostPath(string exe) =>
+        (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(dir => File.Exists(Path.Combine(dir, exe)));
+
     public string SocketPath(string ws) => Path.Combine(ws, ".prq", "app.sock");
 
     private string Safe(string ws, string rel)
@@ -111,7 +124,7 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
     {
         var psi = new ProcessStartInfo { WorkingDirectory = ws, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false };
         psi.Environment.Clear();
-        psi.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + Path.GetDirectoryName(Environment.ProcessPath ?? "/usr/bin") + ":/opt/node22/bin";
+        psi.Environment["PATH"] = SandboxPath;
         psi.Environment["HOME"] = ws;
         psi.Environment["PORT"] = SocketPath(ws);
         psi.Environment["NODE_ENV"] = "test";
