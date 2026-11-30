@@ -1,8 +1,8 @@
 name: api
+# Pull requests; on main the deploy workflow calls this before deploying.
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call:
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -21,7 +21,7 @@ jobs:
         with: { global-json-file: global.json }
       - uses: actions/setup-node@v5
         with: { node-version: 22 }
-      - run: npm i -g playwright@1.63.0 && sudo env "PATH=$PATH" PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH npx playwright install --with-deps chromium
+      - run: npm i -g playwright@1.63.0 && sudo env "PATH=$PATH" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" npx playwright install --with-deps chromium
       - run: psql -h localhost -p 5433 -U postgres -c "create role prq login password 'prq-dev-only' createdb;"
       - run: dotnet build
       # Tests run as root so the Linux runner sandbox (unshare + setpriv + prlimit) is exercised.

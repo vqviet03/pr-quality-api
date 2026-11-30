@@ -1,0 +1,77 @@
+name: deploy
+# Production deploy to the VM: every push to main (merged PR), every web release (repository_dispatch from
+# pr-quality-web) and manual runs. Tests must pass first; deploys never overlap.
+on:
+  push:
+    branches: [main]
+  repository_dispatch:
+    types: [web-updated]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: test
+    # Enable once the VM and secrets exist: repository variable DEPLOY_ENABLED=true (see docs/deploy-vm.md).
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    env:
+      VM_HOST: ${{ secrets.VM_HOST }}
+      VM_USER: ${{ secrets.VM_USER }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: vqviet03/pr-quality-web
+          ref: main
+          path: web
+
+      - name: Check configuration
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+          PRQ_ENV_FILE: ${{ secrets.PRQ_ENV_FILE }}
+        run: |
+          missing=""
+          for v in VM_HOST VM_USER VM_SSH_KEY VM_KNOWN_HOSTS PRQ_ENV_FILE; do [ -n "${!v}" ] || missing="$missing $v"; done
+          [ -z "$missing" ] || { echo "::error::Missing secrets:$missing"; exit 1; }
+
+      - name: Bundle sources
+        id: bundle
+        run: |
+          echo "release=$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}-$(git -C web rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+          tar --exclude-vcs --exclude=node_modules --exclude=bin --exclude=obj --exclude=./web/apps/shell/dist \
+            -czf "$RUNNER_TEMP/bundle.tgz" .
+          ls -lh "$RUNNER_TEMP/bundle.tgz"
+
+      - name: SSH
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host prq\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy_key\n  StrictHostKeyChecking yes\n  ServerAliveInterval 30\n' \
+            "$VM_HOST" "$VM_USER" > ~/.ssh/config
+
+      - name: Upload release and configuration
+        env:
+          PRQ_ENV_FILE: ${{ secrets.PRQ_ENV_FILE }}
+        run: |
+          scp "$RUNNER_TEMP/bundle.tgz" deploy/vm/deploy.sh prq:/opt/prq/incoming/
+          printf '%s\n' "$PRQ_ENV_FILE" | ssh prq 'umask 077 && cat > /opt/prq/.env'
+
+      - name: Deploy
+        run: ssh prq "bash /opt/prq/incoming/deploy.sh /opt/prq/incoming/bundle.tgz ${{ steps.bundle.outputs.release }}"
