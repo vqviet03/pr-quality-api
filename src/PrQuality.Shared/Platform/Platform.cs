@@ -20,12 +20,14 @@ public sealed class PlatformDbContext(DbContextOptions<PlatformDbContext> o) : M
     public override string Schema => "platform";
     public DbSet<DataProtectionKeyRow> DataProtectionKeys => Set<DataProtectionKeyRow>();
     public DbSet<ArtifactBlob> Artifacts => Set<ArtifactBlob>();
+    public DbSet<SecretRow> Secrets => Set<SecretRow>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.HasDefaultSchema(Schema);
         b.Entity<DataProtectionKeyRow>(e => { e.ToTable("data_protection_keys"); e.HasKey(x => x.Id); });
         b.Entity<ArtifactBlob>(e => { e.ToTable("artifacts"); e.HasKey(x => x.Key); });
+        b.Entity<SecretRow>(e => { e.ToTable("secrets"); e.HasKey(x => x.Name); });
     }
 }
 
