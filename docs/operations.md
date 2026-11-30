@@ -11,7 +11,7 @@
 
 | Khóa | Ý nghĩa |
 |---|---|
-| `ConnectionStrings:Postgres` / `ConnectionStrings:<Module>` | Kết nối DB chung / theo module |
+| `ConnectionStrings:Postgres` / `:Identity`, `:Projects`, `:Review`, `:Execution` / `:<Module>` | Một DB chung; hoặc một DB cho mỗi nhóm module (4 project Neon); hoặc riêng từng module. Thứ tự tra: module → nhóm → `Postgres`. |
 | `App:FrontendUrl`, `App:PublicApiUrl`, `App:StaticRoot` | URL công khai, thư mục web build |
 | `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
