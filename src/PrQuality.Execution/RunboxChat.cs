@@ -13,7 +13,7 @@ public sealed class RunboxChatPayload { public Guid SessionId { get; set; } publ
 /// then a proposed change (code, test, mock, fixture or request) is stored and announced on the activity channel.
 /// The HTTP request that sent the message has already returned.
 /// </summary>
-public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, RunboxEvents events, AgentRunner agents, IClock clock, ILogger<RunboxChatHandler> log) : IJobHandler
+public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, RunboxEvents events, IRunner runner, AgentRunner agents, IClock clock, ILogger<RunboxChatHandler> log) : IJobHandler
 {
     public const string JobKind = "runbox.chat";
     public const string Marker = "<<<PROPOSAL>>>";
@@ -32,8 +32,7 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
 
         var files = new Dictionary<string, string>();
         if (live.Sessions.GetValueOrDefault(p.SessionId) is { } st)
-            foreach (var f in Directory.EnumerateFiles(st.Workspace, "*", SearchOption.AllDirectories).Where(f => !f.Contains("/.prq/") && new FileInfo(f).Length < 200_000).Take(200))
-                files[Path.GetRelativePath(st.Workspace, f)] = await File.ReadAllTextAsync(f, ctx.CancellationToken);
+            files = await runner.ListFilesAsync(st.Workspace, "", "", 200, ctx.CancellationToken);
 
         var stream = new MarkerStream(Marker, t => events.AppendAsync(p.SessionId, Channels.Chat, "chat.agent_delta", new { replyTo = p.MessageId, text = t }));
         AgentResult result;

@@ -6,6 +6,7 @@ using PrQuality.Execution;
 using PrQuality.Projects;
 using PrQuality.Projects.Git;
 using PrQuality.Shared;
+using PrQuality.Runner;
 using PrQuality.Usage;
 
 namespace PrQuality.Api;

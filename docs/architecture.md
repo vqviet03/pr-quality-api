@@ -9,7 +9,8 @@
 | Usage | `usage` | Audit, usage/chi phí, hạn mức, chính sách lưu | Shared |
 | Access | `access` | Tổ chức, máy chủ Git, người dùng, định danh Git, tài khoản quản lý, phiên, vai trò, lời mời | Shared, Usage |
 | Projects | `projects` (+ `fakegit` chỉ dev) | Repository, trigger, kịch bản, hồ sơ runner, PR + phiên bản, webhook, Bản đồ dự án, adapter Git | Shared, Access, Usage |
-| Execution | `execution` | Lượt kiểm chứng, runner sandbox, Playwright, Runbox | Shared, Projects |
+| Execution | `execution` | Lượt kiểm chứng, Runbox (điều phối; workspace chạy qua runner) | Shared, Projects, Runner |
+| Runner | — (không có DB) | Hợp đồng runner, sandbox cục bộ, client gọi runner từ xa, các endpoint của runner service | — |
 | Review | `review` | Lượt review, yêu cầu, phát hiện, đăng Git, thông báo, hỏi đáp | Shared, AI, Projects, Execution |
 | Fixes | `fixes` | Phương án sửa, bản nháp (patch hash), phê duyệt, thao tác Git chống trùng | Shared, Projects, Execution, Review |
 
@@ -19,9 +20,40 @@ Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của m�
 
 1. **Nhận PR** — webhook (HMAC theo secret của máy chủ Git, khóa chính = delivery id → chống trùng) hoặc kích hoạt thủ công tạo `PullRequestVersion` theo `headSha`. Đổi commit/mô tả tạo phiên bản mới, review cũ được đánh dấu lỗi thời.
 2. **Review** — job `review.run`: PR Reader trích yêu cầu → Reviewer tạo phát hiện có bằng chứng (file/dòng/diff) → kế hoạch kiểm chứng. Nếu CI đã chạy cùng kịch bản trên cùng commit (so `ScenarioHash` chuẩn hóa JSON) thì dùng lại, ngược lại xếp job `run.verify`.
-3. **Kiểm chứng** — runner checkout đúng commit vào workspace riêng, chạy trong sandbox (`unshare -n`, `setpriv` với uid riêng mỗi workspace, `prlimit`); app web lắng nghe unix socket; Playwright (`runner-scripts/scenario.cjs`) chụp ảnh/trace; artifact có TTL.
+3. **Kiểm chứng** — API lấy đúng commit từ Git rồi gửi file sang runner. Runner tạo workspace riêng và chạy trong sandbox (`unshare -n`, `setpriv` với uid riêng mỗi workspace, `prlimit`); app web lắng nghe unix socket; Playwright (`runner-scripts/scenario.cjs`) chụp ảnh/trace và trả về dưới dạng byte. API lưu thành artifact có TTL.
 4. **Sửa** — phương án → bản nháp có `patchHash` → (1) duyệt phạm vi → (2) kiểm thử bắt buộc trước/sau (đạt khi không hồi quy + cải thiện, hoặc phát hiện tĩnh) → (3) xác nhận ghi Git. Phê duyệt gắn với repo/baseSha/nhánh/patchHash/người duyệt; bất kỳ thay đổi nào làm phê duyệt mất hiệu lực. Ghi Git idempotent và kiểm tra lại quyền Git hiện hành ngay trước khi ghi.
 5. **Runbox** — phiên 20 phút chỉ chủ sở hữu, heartbeat; Web preview cùng origin, Terminal, HTTP; sự kiện SSE có `seq` để phát lại sau khi mất kết nối.
+
+## Runner
+
+`IRunner` (project `PrQuality.Runner`) là hợp đồng giữa phần điều phối (Execution) và nơi chạy code của PR. Workspace được gọi bằng id (`run-…`, `rb-…`), không bằng đường dẫn, và mọi thao tác đi qua hợp đồng này:
+- chuẩn bị, ghi, đọc và liệt kê file;
+- chạy lệnh (stream từng dòng output);
+- chạy app và stream log của app;
+- gửi request HTTP tới app;
+- chạy Playwright (trả kết quả kèm ảnh chụp và trace dạng byte);
+- xóa workspace.
+
+| `Runner:Mode` | Nơi chạy | Dùng khi |
+|---|---|---|
+| `local` (mặc định) | `LocalSandboxRunner` ngay trong tiến trình API/worker | Dev, một máy (`allinone`), test |
+| `remote` | `RemoteRunner` gọi runner service (`PrQuality.RunnerHost`, `Runner:Remote:Url`) | Production: VM e2-micro + Cloud Run |
+
+**Runner service** không có DB, khóa AI, token Git hay dữ liệu người dùng; nó chỉ có những file và lệnh API gửi sang. Xác thực người gọi (`/runner/v1/*`):
+- `Runner:Service:Token`: chuỗi bí mật dùng chung, gửi trong header `X-Runner-Token`.
+- `Runner:Service:AllowedCallers`: chỉ dùng trên Cloud Run. Cloud Run kiểm tra ID token Google trong `X-Serverless-Authorization` và quyền `run.invoker`; runner kiểm tra thêm email service account của người gọi.
+- Không cấu hình gì thì mọi lời gọi bị từ chối (`503 runner_auth_not_configured`).
+
+Header `Authorization` được để nguyên cho app đang thử.
+
+**Không chạy vô ích:**
+- App thử sống trong một request stream từ API tới runner. API dừng app hoặc API mất thì kết nối đóng và runner tắt app.
+- Workspace không ai dùng trong 30 phút bị xóa.
+- Trên Cloud Run, instance chỉ có CPU khi có request, và tắt về 0 khi không còn gì.
+
+Runner khởi động lại thì workspace mất. API trả `409 runbox_not_running`, và lượt kiểm chứng đang chạy được retry qua hàng đợi job.
+
+`Runner:Sandbox=auto` (mặc định của image runner): dùng `linux` nếu máy cho tạo network namespace, ngược lại `linux-uid`. `/healthz` của runner báo mức cô lập thực tế.
 
 ## Hàng đợi job
 

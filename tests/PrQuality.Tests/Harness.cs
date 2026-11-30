@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using PrQuality.Api;
+using PrQuality.Runner;
 using PrQuality.Shared.Data;
 
 [assembly: CollectionBehavior(DisableTestParallelization = true)]
@@ -36,6 +37,13 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 
     protected virtual Dictionary<string, string?> Overrides => new();
 
+    /// <summary>
+    /// PRQ_TEST_RUNNER=remote runs workspaces through a runner service (started here on a local port, shared-token auth),
+    /// as in production where the runner is a separate Cloud Run service. Default: the in-process local runner.
+    /// </summary>
+    public static readonly bool RemoteRunner = Environment.GetEnvironmentVariable("PRQ_TEST_RUNNER") == "remote";
+    private RunnerHost? _runnerHost;
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Development");
@@ -53,6 +61,13 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["Runbox:ReaperSeconds"] = "1",
             ["Review:CiWaitMinutes"] = "1",
         };
+        if (RemoteRunner)
+        {
+            _runnerHost = RunnerHost.Start(Path.Combine(Root, "runner"));
+            settings["Runner:Mode"] = "remote";
+            settings["Runner:Remote:Url"] = _runnerHost.Url;
+            settings["Runner:Remote:Token"] = _runnerHost.Token;
+        }
         if (Split)   // the documented production keys: one connection string per group
             foreach (var g in Groups) settings[$"ConnectionStrings:{char.ToUpperInvariant(g[0])}{g[1..]}"] = ConnectionFor($"{Database}_{g}");
         foreach (var (k, v) in settings.Concat(Overrides)) builder.UseSetting(k, v);
@@ -73,6 +88,7 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     public new async Task DisposeAsync()
     {
         await base.DisposeAsync();
+        if (_runnerHost is not null) await _runnerHost.DisposeAsync();
         NpgsqlConnection.ClearAllPools();
         await using var conn = new NpgsqlConnection(Admin);
         await conn.OpenAsync();
@@ -96,6 +112,38 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
         c.DefaultRequestHeaders.Add("X-PRQ-CSRF", "1");
         return c;
+    }
+}
+
+/// <summary>A runner service (the same endpoints as the Cloud Run runner) on a free local port.</summary>
+public sealed class RunnerHost : IAsyncDisposable
+{
+    private readonly Microsoft.AspNetCore.Builder.WebApplication _app;
+    public string Url { get; }
+    public string Token { get; }
+
+    private RunnerHost(Microsoft.AspNetCore.Builder.WebApplication app, string url, string token) { _app = app; Url = url; Token = token; }
+
+    public static RunnerHost Start(string root, Dictionary<string, string?>? extra = null)
+    {
+        var token = Guid.NewGuid().ToString("N");
+        var b = Microsoft.AspNetCore.Builder.WebApplication.CreateSlimBuilder();
+        b.WebHost.UseUrls("http://127.0.0.1:0");
+        b.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Runner:Root"] = root, ["Runner:Service:Token"] = token });
+        if (extra is not null) b.Configuration.AddInMemoryCollection(extra);
+        b.Services.AddRunnerService();
+        var app = b.Build();
+        app.MapRunnerService();
+        app.StartAsync().GetAwaiter().GetResult();
+        var url = app.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>().Features
+            .Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!.Addresses.First();
+        return new RunnerHost(app, url, token);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _app.StopAsync();
+        await _app.DisposeAsync();
     }
 }
 

@@ -1,37 +1,35 @@
-# PR Quality on a single VM: app (API + Portal + worker + runner) behind Caddy (automatic HTTPS).
-# Database: Neon (ConnectionStrings__Postgres in .env). Usage: see docs/deploy-vm.md.
+# PR Quality on an e2-micro VM: the API (+ Portal + worker) behind Caddy (automatic HTTPS).
+# Workspaces (builds, tests, Playwright, Runbox) run on the runner service on Cloud Run (Runner__Mode=remote).
+# Database: Neon. The image is built by GitHub Actions and loaded by deploy.sh; nothing is built on the VM.
 name: prq
 
 services:
   app:
-    build:
-      context: ../..
-    image: prq:latest
+    image: prq-api:${PRQ_IMAGE_TAG:-current}
     command: ["--migrate", "--bootstrap", "--serve"]
     env_file: .env
     environment:
-      Runner__Root: /var/prq/runner
       Storage__LocalRoot: /var/prq/artifacts
     volumes:
       - prq-data:/var/prq
-    # Runner sandbox (Runner__Sandbox=linux): network namespace per workspace needs CAP_SYS_ADMIN.
-    cap_add: [SYS_ADMIN]
     restart: unless-stopped
     expose: ["8080"]
+    # e2-micro has 1 GB: keep the API well below it (Caddy and the OS need the rest; swap absorbs peaks).
+    mem_limit: 640m
     healthcheck:
-      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 60s
+      start_period: 90s
     logging:
       driver: json-file
-      options: { max-size: "20m", max-file: "5" }
+      options: { max-size: "10m", max-file: "3" }
 
   caddy:
     image: mirror.gcr.io/library/caddy:2
     environment:
-      PRQ_DOMAIN: ${PRQ_DOMAIN:?set PRQ_DOMAIN in deploy/vm/.env}
+      PRQ_DOMAIN: ${PRQ_DOMAIN:?set PRQ_DOMAIN in .env}
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
@@ -39,6 +37,10 @@ services:
       - caddy-config:/config
     depends_on: [app]
     restart: unless-stopped
+    mem_limit: 96m
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
 
 volumes:
   prq-data:

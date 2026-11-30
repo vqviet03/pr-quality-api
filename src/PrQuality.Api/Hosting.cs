@@ -61,6 +61,7 @@ public static class Hosting
             {
                 AppException a => (a.Status, a.Code, a.Message, a.Details),
                 BadHttpRequestException b => (400, "bad_request", "Yêu cầu không hợp lệ.", (object?)null),
+                PrQuality.Runner.WorkspaceGoneException => (409, "runbox_not_running", "Môi trường không còn trên runner (runner đã khởi động lại). Mở lại phiên.", (object?)null),
                 TransientAiException t => (503, "ai_unavailable", "Dịch vụ AI tạm gián đoạn. Dữ liệu đã lưu vẫn xem được; thao tác sẽ thử lại sau.", (object?)null),
                 _ => (500, "internal_error", "Đã có lỗi phía máy chủ.", (object?)null),
             };

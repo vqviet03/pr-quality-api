@@ -41,7 +41,8 @@ public sealed class RunboxLive
     public sealed class State
     {
         public string Workspace = "";
-        public Process? App;
+        /// <summary>The app was started at least once (preview has something to show).</summary>
+        public bool AppStarted;
         public RuntimeConfig Config = new();
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly ConcurrentQueue<HttpExchangeRequest> RecentRequests = new();
@@ -147,7 +148,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         try
         {
             await events.AppendAsync(sessionId, Channels.Env, "env.preparing", new { message = "Chuẩn bị workspace cô lập", files = files.Count });
-            st.Workspace = await runner.PrepareAsync($"rb-{sessionId:N}", files, CancellationToken.None);
+            st.Workspace = $"rb-{sessionId:N}";
+            await runner.PrepareAsync(st.Workspace, files, CancellationToken.None);
             await BootAsync(sessionId, st, "Khởi động ứng dụng");
         }
         catch (Exception ex)
@@ -161,7 +163,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
 
     private async Task BootAsync(Guid sessionId, RunboxLive.State st, string message)
     {
-        if (st.App is { HasExited: false }) { try { st.App.Kill(true); } catch { } await st.App.WaitForExitAsync(); }
+        await runner.StopAppAsync(st.Workspace, CancellationToken.None);
         await SetStatus(sessionId, "Restarting");
         await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message });
         if (st.Config.BuildCommand is { } build)
@@ -169,7 +171,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             var b = await runner.ExecAsync(st.Workspace, build, st.Config, (s, l) => _ = events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream = s, text = l, source = "build" }), CancellationToken.None);
             if (b.ExitCode != 0) throw new InvalidOperationException($"Build thất bại (mã {b.ExitCode})");
         }
-        st.App = await runner.StartAppAsync(st.Workspace, st.Config, (s, l) => _ = events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream = s, text = l, source = "app" }), CancellationToken.None);
+        await runner.StartAppAsync(st.Workspace, st.Config, (s, l) => _ = events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream = s, text = l, source = "app" }), CancellationToken.None);
+        st.AppStarted = true;
         var ok = await runner.WaitReadyAsync(st.Workspace, st.Config.ReadinessPath, TimeSpan.FromSeconds(30), CancellationToken.None);
         if (!ok) throw new InvalidOperationException("Ứng dụng không đạt readiness trong 30 giây");
         await SetStatus(sessionId, "Ready");
@@ -193,10 +196,10 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         await st.Gate.WaitAsync();
         try
         {
+            var currentFiles = await runner.ReadFilesAsync(st.Workspace, changes.Select(c => c.Path), CancellationToken.None);
             foreach (var c in changes)
             {
-                var path = Path.Combine(st.Workspace, c.Path);
-                var current = File.Exists(path) ? await File.ReadAllTextAsync(path) : null;
+                var current = currentFiles.GetValueOrDefault(c.Path);
                 var expected = revert ? c.After : c.Before;
                 if (Normalize(current) != Normalize(expected))
                     throw AppException.Conflict("workspace_conflict", $"{c.Path} đã thay đổi so với bản nháp. Hoàn tác thay đổi sau trước.");
@@ -233,8 +236,11 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         }
         if (live.Sessions.TryRemove(sessionId, out var st))
         {
-            if (st.App is { HasExited: false }) { try { st.App.Kill(true); } catch { } }
-            if (st.Workspace != "") runner.Destroy(st.Workspace);
+            if (st.Workspace != "")
+            {
+                try { await runner.DestroyAsync(st.Workspace, CancellationToken.None); }
+                catch (Exception ex) { log.LogWarning(ex, "Could not remove workspace of Runbox {Id}", sessionId); }
+            }
         }
         log.LogInformation("Runbox {Id} ended: {Reason}", sessionId, reason);
     }
@@ -254,10 +260,7 @@ public sealed class RunboxReaper(IServiceScopeFactory scopes, RunboxLive live, I
             var engine = scope.ServiceProvider.GetRequiredService<RunboxEngine>();
             foreach (var s in await db.Sessions.AsNoTracking().Where(s => s.Status != "Ended" && s.RunnerId == runner.Id).ToListAsync(stop))
                 await engine.StopAsync(s.Id, "runner_restarted");
-            var root = Path.GetFullPath(config["Runner:Root"] ?? Path.Combine(Path.GetTempPath(), "prq-runner"));
-            if (Directory.Exists(root))
-                foreach (var dir in Directory.EnumerateDirectories(root, "rb-*").Concat(Directory.EnumerateDirectories(root, "run-*")))
-                    runner.Destroy(dir);
+            await runner.ResetAsync(stop);
         }
         catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Startup cleanup failed"); }
 

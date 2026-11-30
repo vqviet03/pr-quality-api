@@ -1,6 +1,10 @@
 name: deploy
-# Production deploy to the VM: every push to main (merged PR), every web release (repository_dispatch from
-# pr-quality-web) and manual runs. Tests must pass first; deploys never overlap.
+# Production deploy: every push to main (merged PR), every web release (repository_dispatch from pr-quality-web)
+# and manual runs. Tests must pass first; deploys never overlap.
+#
+#   1. Build both images here (the e2-micro VM builds nothing).
+#   2. Runner image → Artifact Registry → Cloud Run "prq-runner" (Workload Identity Federation, no Google key in GitHub).
+#   3. API image → VM over SSH; deploy.sh swaps containers, checks health and rolls back on failure.
 on:
   push:
     branches: [main]
@@ -21,15 +25,39 @@ jobs:
 
   deploy:
     needs: test
-    # Enable once the VM and secrets exist: repository variable DEPLOY_ENABLED=true (see docs/deploy-vm.md).
+    # Enable once the Google Cloud resources and secrets exist: repository variable DEPLOY_ENABLED=true (docs/deploy-vm.md).
     if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write   # Workload Identity Federation
     env:
-      VM_HOST: ${{ secrets.VM_HOST }}
-      VM_USER: ${{ secrets.VM_USER }}
+      REGION: ${{ vars.GCP_REGION }}
+      PROJECT: ${{ vars.GCP_PROJECT }}
+      SERVICE: prq-runner
     steps:
+      - name: Check configuration
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+          PRQ_ENV_FILE: ${{ secrets.PRQ_ENV_FILE }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+          GCP_REGION: ${{ vars.GCP_REGION }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_DEPLOY_SA: ${{ vars.GCP_DEPLOY_SA }}
+          GCP_RUNNER_SA: ${{ vars.GCP_RUNNER_SA }}
+          GCP_VM_SA: ${{ vars.GCP_VM_SA }}
+        run: |
+          missing=""
+          for v in VM_HOST VM_USER VM_SSH_KEY VM_KNOWN_HOSTS PRQ_ENV_FILE GCP_PROJECT GCP_REGION GCP_WIF_PROVIDER GCP_DEPLOY_SA GCP_RUNNER_SA GCP_VM_SA; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          [ -z "$missing" ] || { echo "::error::Missing secrets/variables:$missing (run deploy/vm/gcp-create.sh, see docs/deploy-vm.md)"; exit 1; }
+
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
         with:
@@ -37,28 +65,62 @@ jobs:
           ref: main
           path: web
 
-      - name: Check configuration
-        env:
-          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
-          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
-          PRQ_ENV_FILE: ${{ secrets.PRQ_ENV_FILE }}
-        run: |
-          missing=""
-          for v in VM_HOST VM_USER VM_SSH_KEY VM_KNOWN_HOSTS PRQ_ENV_FILE; do [ -n "${!v}" ] || missing="$missing $v"; done
-          [ -z "$missing" ] || { echo "::error::Missing secrets:$missing"; exit 1; }
+      - name: Release id
+        id: rel
+        run: echo "id=$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}-$(git -C web rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Bundle sources
-        id: bundle
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: api
+          tags: prq-api:build
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push runner image
+        id: runner_image
         run: |
-          echo "release=$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}-$(git -C web rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
-          tar --exclude-vcs --exclude=node_modules --exclude=bin --exclude=obj --exclude=./web/apps/shell/dist \
-            -czf "$RUNNER_TEMP/bundle.tgz" .
-          ls -lh "$RUNNER_TEMP/bundle.tgz"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          image="$REGION-docker.pkg.dev/$PROJECT/prq/runner:${{ steps.rel.outputs.id }}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          docker buildx build --target runner --tag "$image" --push \
+            --cache-from type=gha,scope=runner --cache-to type=gha,scope=runner,mode=max .
+
+      - name: Deploy runner to Cloud Run
+        id: runner
+        run: |
+          # Scales to zero; one instance holds every workspace of this deployment. Requests (and app output streams)
+          # keep it busy; when nothing runs it stops and costs nothing.
+          gcloud run deploy "$SERVICE" --region "$REGION" --image "${{ steps.runner_image.outputs.image }}" \
+            --service-account "${{ vars.GCP_RUNNER_SA }}" --no-allow-unauthenticated \
+            --execution-environment gen2 --cpu 1 --memory 2Gi --concurrency 40 \
+            --min-instances 0 --max-instances 1 --timeout 3600 --cpu-boost \
+            --set-env-vars "Runner__Service__AllowedCallers=${{ vars.GCP_VM_SA }},Runner__Id=cloud-run:$SERVICE" --quiet
+          gcloud run services add-iam-policy-binding "$SERVICE" --region "$REGION" \
+            --member "serviceAccount:${{ vars.GCP_VM_SA }}" --role roles/run.invoker --quiet >/dev/null
+          url=$(gcloud run services describe "$SERVICE" --region "$REGION" --format 'value(status.url)')
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          # Must refuse anonymous callers: the runner executes repository code.
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$url/runner/v1/workspaces" -X DELETE)
+          [ "$code" = 403 ] || [ "$code" = 401 ] || { echo "::error::Runner answered $code to an anonymous request"; exit 1; }
+          echo "Runner at $url (anonymous request refused with $code)"
 
       - name: SSH
         env:
           VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
           VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
         run: |
           install -d -m 700 ~/.ssh
           printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
@@ -70,8 +132,15 @@ jobs:
         env:
           PRQ_ENV_FILE: ${{ secrets.PRQ_ENV_FILE }}
         run: |
-          scp "$RUNNER_TEMP/bundle.tgz" deploy/vm/deploy.sh prq:/opt/prq/incoming/
-          printf '%s\n' "$PRQ_ENV_FILE" | ssh prq 'umask 077 && cat > /opt/prq/.env'
+          gzip -1 -c "$RUNNER_TEMP/image.tar" > "$RUNNER_TEMP/image.tar.gz"
+          tar -czf "$RUNNER_TEMP/release.tgz" -C "$RUNNER_TEMP" image.tar.gz -C "$GITHUB_WORKSPACE" deploy/vm/compose.yaml deploy/vm/Caddyfile deploy/vm/deploy.sh
+          ls -lh "$RUNNER_TEMP/release.tgz"
+          scp "$RUNNER_TEMP/release.tgz" deploy/vm/deploy.sh prq:/opt/prq/incoming/
+          # The runner settings come from this deploy; everything else from the PRQ_ENV_FILE secret.
+          { printf '%s\n' "$PRQ_ENV_FILE" | grep -vE '^Runner__(Mode|Remote__Url|Remote__Token)='
+            echo "Runner__Mode=remote"
+            echo "Runner__Remote__Url=${{ steps.runner.outputs.url }}"
+          } | ssh prq 'umask 077 && cat > /opt/prq/.env'
 
-      - name: Deploy
-        run: ssh prq "bash /opt/prq/incoming/deploy.sh /opt/prq/incoming/bundle.tgz ${{ steps.bundle.outputs.release }}"
+      - name: Deploy API to the VM
+        run: ssh prq "bash /opt/prq/incoming/deploy.sh /opt/prq/incoming/release.tgz ${{ steps.rel.outputs.id }}"

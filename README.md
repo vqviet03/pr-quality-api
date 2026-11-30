@@ -16,8 +16,10 @@ src/PrQuality.Access      Tổ chức, máy chủ Git, người dùng, định d
                                                                                                      (Organization/Access)
 src/PrQuality.Projects    Repository, trigger, kịch bản, hồ sơ runner, PR + phiên bản, webhook, Bản đồ dự án,
                           adapter Git (GitHub REST + máy chủ giả lập dev), kiểm tra quyền repo   (Projects/Git)
-src/PrQuality.Execution   Lượt kiểm chứng, runner sandbox, Playwright, Runbox (sự kiện, preview, Terminal, HTTP)
+src/PrQuality.Execution   Lượt kiểm chứng, Runbox (sự kiện, preview, Terminal, HTTP) — điều phối, workspace chạy qua runner
                                                                                                      (Execution/Runbox)
+src/PrQuality.Runner      Hợp đồng runner, sandbox Linux cục bộ, Playwright, client runner từ xa, endpoint runner service
+src/PrQuality.RunnerHost  Runner service chạy riêng (Cloud Run hoặc máy khác): không DB, không bí mật của ứng dụng
 src/PrQuality.Review      Lượt review, yêu cầu, phát hiện, agent PR Reader/Reviewer/Planner/Explainer, đăng Git,
                           thông báo, tìm kiếm, hỏi đáp                                              (Review/AI)
 src/PrQuality.Fixes       Phương án sửa, bản nháp (patch hash), duyệt phạm vi, kiểm thử trước/sau, phê duyệt ghi Git,
@@ -41,7 +43,9 @@ docker compose up -d db                      # hoặc PostgreSQL có sẵn: role
 cd src/PrQuality.Api && dotnet run           # http://localhost:5080, môi trường Development
 ```
 
-**Triển khai production (Neon làm database):** [một VM + Docker Compose](docs/deploy-vm.md) (khuyên dùng: sandbox runner đầy đủ) hoặc [Cloud Run](docs/deploy-cloud-run.md).
+**Triển khai production (Neon làm database):** [VM e2-micro + runner trên Cloud Run](docs/deploy-vm.md) (khuyên dùng, nằm trong gói miễn phí, tự deploy khi merge) hoặc [mọi thứ trong một Cloud Run service](docs/deploy-cloud-run.md).
+
+Dockerfile có 3 target: `api` (API + Portal + worker, không trình duyệt), `runner` (runner service có Node, Chromium và công cụ sandbox), `allinone` (mặc định: cả hai trong một container).
 
 `appsettings.Development.json` chỉ chứa giá trị **dev-only** (máy chủ Git giả lập, secret webhook giả, mật khẩu seed). Production: xem `.env.example` (mọi bí mật qua kho bí mật / biến môi trường; DB chỉ lưu *tên* secret).
 
@@ -53,6 +57,7 @@ Mô phỏng sự kiện Git (chỉ khi `FakeGit:Enabled`): `POST /v1/dev/fake-gi
 
 ```bash
 dotnet test        # tạo DB tạm trên localhost:5433 (PRQ_TEST_PG_ADMIN), chạy API thật + worker + runner
+PRQ_TEST_DB_LAYOUT=split PRQ_TEST_RUNNER=remote dotnet test   # giống production: 4 DB + runner service riêng
 ```
 
-14 ca tích hợp theo nghiệm thu (đăng nhập hai loại, quyền + thu hồi, webhook chống trùng, review/CI reuse/liên kết hai chiều, đổi commit/mô tả, sự cố AI, Bản đồ dự án, fencing job, Runbox, phê duyệt + ghi Git). Lần chạy gần nhất: **14/14 đạt**. Trạng thái từng đợt và phần chưa xác minh: [docs/delivery-status.md](docs/delivery-status.md). Vận hành: [docs/operations.md](docs/operations.md).
+14 ca tích hợp theo nghiệm thu (đăng nhập hai loại, quyền + thu hồi, webhook chống trùng, review/CI reuse/liên kết hai chiều, đổi commit/mô tả, sự cố AI, Bản đồ dự án, fencing job, Runbox, phê duyệt + ghi Git). CI chạy hai cấu hình: (1 DB, runner trong máy) và (4 DB, runner từ xa); lần chạy gần nhất **29/29 đạt** ở cả hai. Trạng thái từng đợt và phần chưa xác minh: [docs/delivery-status.md](docs/delivery-status.md). Vận hành: [docs/operations.md](docs/operations.md).

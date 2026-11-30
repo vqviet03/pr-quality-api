@@ -17,6 +17,6 @@ Kết quả gần nhất: API **14/14** test tích hợp đạt; web e2e **17 đ
 
 - Đăng nhập và ghi Git với **GitHub.com / GitHub Enterprise thật**: adapter REST đã viết theo API công khai nhưng chỉ kiểm thử với máy chủ Git giả lập (cần OAuth app + GitHub App/token).
 - **Claude thật**: tích hợp qua Anthropic C# SDK; test dùng provider fixture. Cần `Secrets:anthropic-api-key` để bật.
-- Runner trên nhiều máy / pool runner phân tán: hiện một worker một máy; lease + fencing đã sẵn cho nhiều worker.
+- Runner tách thành service riêng (`Runner:Mode=remote`, Cloud Run) đã xong. Chưa có: nhiều runner cùng lúc. Hiện mỗi API dùng một runner service với tối đa 1 instance; lease + fencing đã sẵn cho nhiều worker.
 - Lưu artifact trên object storage (S3…): hiện chỉ có lưu cục bộ.
 - Module Federation cho frontend: hiện một bundle code-split theo module.

@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# Runs on the VM (user "deploy"). Builds a release, swaps the containers, waits until the app is healthy
-# and rolls back to the previous release when it is not.
+# Runs on the VM (user "deploy"). Loads a release built by GitHub Actions (image + compose files), swaps the
+# containers, waits until the app is healthy and rolls back to the previous release when it is not.
+# Nothing is compiled here: an e2-micro has 1 GB of memory.
 #
-#   deploy.sh <bundle.tgz> <release-id>   deploy a new release (called by the GitHub deploy workflow)
-#   deploy.sh --restart                   re-create the containers with the current image (after editing .env)
+#   deploy.sh <release.tgz> <release-id>   deploy a new release (called by the GitHub deploy workflow)
+#   deploy.sh --restart                    re-create the containers of the current release (after editing .env)
 set -euo pipefail
 
 ROOT=${PRQ_ROOT:-/opt/prq}
 KEEP=3
-HEALTH_TRIES=${PRQ_HEALTH_TRIES:-72}   # x 5 s
+HEALTH_TRIES=${PRQ_HEALTH_TRIES:-60}   # x 5 s
 exec 9>"$ROOT/.deploy.lock"
 flock 9
 cd "$ROOT"
 [ -s .env ] || { echo "$ROOT/.env is missing" >&2; exit 1; }
 
-compose() { docker compose -p prq -f "$1/deploy/vm/compose.yaml" "${@:2}"; }
+compose() { local dir=$1; shift; PRQ_IMAGE_TAG=$(cat "$dir/RELEASE") docker compose -p prq -f "$dir/deploy/vm/compose.yaml" "$@"; }
 
 wait_healthy() {
   local dir=$1 id status
@@ -36,13 +37,13 @@ check_public() {
 }
 
 if [ "${1:-}" = "--restart" ]; then
-  compose "$ROOT/current" up -d --no-build --remove-orphans
+  compose "$ROOT/current" up -d --remove-orphans
   wait_healthy "$ROOT/current" || { compose "$ROOT/current" logs --tail 100 app; exit 1; }
   check_public
   exit 0
 fi
 
-BUNDLE=${1:?usage: deploy.sh <bundle.tgz> <release-id> | --restart}
+BUNDLE=${1:?usage: deploy.sh <release.tgz> <release-id> | --restart}
 ID=${2:?release id required}
 REL="$ROOT/releases/$ID"
 PREV=$(readlink "$ROOT/current" 2>/dev/null || true)
@@ -50,30 +51,35 @@ PREV=$(readlink "$ROOT/current" 2>/dev/null || true)
 rm -rf "$REL" && mkdir -p "$REL"
 tar -xzf "$BUNDLE" -C "$REL"
 rm -f "$BUNDLE"
+echo "$ID" > "$REL/RELEASE"
 ln -sf "$ROOT/.env" "$REL/deploy/vm/.env"
 
-# Build while the current release keeps serving.
-docker image inspect prq:latest >/dev/null 2>&1 && docker tag prq:latest prq:previous
-DOCKER_BUILDKIT=1 compose "$REL" build app
+echo "Loading image prq-api:$ID"
+gunzip -c "$REL/image.tar.gz" | docker load
+docker tag prq-api:build "prq-api:$ID"
+docker rmi prq-api:build >/dev/null
+rm -f "$REL/image.tar.gz"
 
 ln -sfn "$REL" "$ROOT/current"
 compose "$REL" up -d --remove-orphans
 if wait_healthy "$REL"; then
   echo "Release $ID is healthy"
   check_public
-  # Release ids start with a UTC timestamp, so name order is age order.
-  find "$ROOT/releases" -mindepth 1 -maxdepth 1 -type d | sort -r | tail -n +$((KEEP + 1)) | xargs -r rm -rf
+  # Release ids start with a UTC timestamp, so name order is age order. Keep the newest releases and their images.
+  for old in $(find "$ROOT/releases" -mindepth 1 -maxdepth 1 -type d | sort -r | tail -n +$((KEEP + 1))); do
+    docker rmi "prq-api:$(basename "$old")" >/dev/null 2>&1 || true
+    rm -rf "$old"
+  done
   docker image prune -f >/dev/null
   exit 0
 fi
 
 echo "::error::Release $ID did not become healthy"
 compose "$REL" logs --tail 150 app || true
-if [ -n "$PREV" ] && [ -d "$PREV" ] && docker image inspect prq:previous >/dev/null 2>&1; then
+if [ -n "$PREV" ] && [ -d "$PREV" ] && docker image inspect "prq-api:$(cat "$PREV/RELEASE" 2>/dev/null)" >/dev/null 2>&1; then
   echo "Rolling back to $(basename "$PREV")"
-  docker tag prq:previous prq:latest
   ln -sfn "$PREV" "$ROOT/current"
-  compose "$PREV" up -d --no-build --remove-orphans
+  compose "$PREV" up -d --remove-orphans
   wait_healthy "$PREV" && echo "Rolled back to $(basename "$PREV")"
 fi
 exit 1
