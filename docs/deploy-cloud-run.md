@@ -75,17 +75,12 @@ Không cần chạy migration bằng tay. Container chạy với `--migrate`, c�
 
 Lưu lại **Client ID** và tạo **Client secret**. App xin scope `repo read:user` khi người dùng đăng nhập.
 
-**Token để tạo webhook, đăng review và ghi Git** (`Secrets__github-app-token`): tạo **fine-grained personal access token** của tài khoản sẽ đứng tên các thay đổi trên Git (ví dụ tài khoản của bạn), chọn các repository sẽ kết nối, cấp quyền:
+**Không cần token dùng chung.** Mỗi thao tác trên Git chạy bằng quyền mà chính người dùng cấp cho app khi đăng nhập (scope `repo read:user`):
+- Người kết nối repository: tạo webhook bằng quyền admin repo của họ.
+- Người phê duyệt: commit hoặc PR sửa lỗi đứng tên người đó.
+- Review chạy nền (khi có webhook): dùng quyền của người đã kết nối repository.
 
-| Quyền repository | Mức |
-|---|---|
-| Contents | Read and write |
-| Pull requests | Read and write |
-| Webhooks | Read and write |
-| Checks, Commit statuses | Read |
-| Metadata | Read (bắt buộc) |
-
-Commit và review do hệ thống ghi lên Git sẽ đứng tên chủ của token này.
+Mỗi lần dùng token đều được ghi vào nhật ký, kèm token của ai. Nếu muốn một tài khoản máy (bot) làm việc nền, đặt `Secrets__github-app-token`. Token này chỉ được dùng khi không còn token người dùng nào phù hợp.
 
 **Webhook secret:** tạo một chuỗi ngẫu nhiên (`openssl rand -hex 32`). Bạn không phải tự tạo webhook: khi kết nối repository, hệ thống tự tạo webhook trỏ về `$URL/v1/webhooks/<server-id>` bằng secret này.
 
@@ -206,7 +201,7 @@ Cloud Run → service → **Manage custom domains** (domain mapping) → thêm `
 | Container không khởi động, log báo `ConnectionStrings:Postgres is required` hoặc lỗi SSL | Kiểm tra chuỗi kết nối: dùng host không có `-pooler`, có `SSL Mode=Require` |
 | `Bootstrap:OwnerPassword must be at least 12 characters` | Mật khẩu khởi tạo quá ngắn |
 | Đăng nhập GitHub báo `redirect_uri mismatch` | Callback URL trong OAuth App phải đúng `$URL/v1/auth/github/callback` và trùng `App__PublicApiUrl` |
-| Kiểm tra khả năng báo thiếu token | Thiếu `Secrets__github-app-token` hoặc token không có quyền với repo |
+| Review chạy nền báo `git_token_missing` | Người kết nối repository chưa đăng nhập lại hoặc đã mất quyền trên Git: một admin khác của repo kết nối lại |
 | Webhook trả 401 | `Secrets__github-webhook` khác secret của webhook trên GitHub. Kết nối lại repo để tạo lại webhook. |
 | Lượt kiểm chứng báo `needs network namespaces` | Đang để `Runner__Sandbox=linux`. Trên Cloud Run phải là `linux-uid`. |
 | Instance khởi động lại, log báo hết bộ nhớ | Workspace runner và Chromium nằm trong RAM. Tăng `--memory`, giảm `Worker__Parallelism` hoặc `Runbox__MaxActivePerUser`. |

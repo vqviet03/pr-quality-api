@@ -120,7 +120,8 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
 public sealed record EvidenceRef(string Type, Guid? RunId, Guid? ScenarioId, string Name, string Status, List<Guid> ArtifactIds, string? VersionLabel, string? Url = null);
 
 public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects, AccessDbContext access, IEnumerable<IGitHost> hosts, AgentRunner agents,
-    RunService runs, ExecutionDbContext execution, IClock clock, IConfiguration config, ILogger<ReviewHandler> log) : IJobHandler
+    RunService runs, ExecutionDbContext execution, IClock clock, IConfiguration config, ILogger<ReviewHandler> log,
+    Projects.Git.GitTokenResolver gitTokens, IAuditSink audit) : IJobHandler
 {
     public string Kind => "review.run";
 
@@ -360,6 +361,8 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
                 var result = await host.PostReviewAsync(server, gref, run.PrNumber, run.HeadSha, body, inline, run.PublishMarker, ct);
                 run.PublishedUrl = result.ReviewUrl; run.PublishFellBack = result.InlineFellBackToSummary;
                 existing = result.Comments;
+                await audit.WriteAsync("git.review_posted", "review_run", run.Id.ToString(),
+                    new { pr = run.PrNumber, run.HeadSha, url = result.ReviewUrl, gitUser = gitTokens.Last?.Login, tokenOf = gitTokens.Last?.Source }, run.RepoId);
             }
             else run.PublishedUrl ??= existing.First().Url;
             foreach (var f in findings)

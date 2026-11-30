@@ -262,7 +262,7 @@ public static class FixesEndpoints
         });
 
         // Executes the Git write. Re-checks permission, approval binding and branch head; idempotent per approval with reconciliation.
-        g.MapPost("/solutions/{id:guid}/publish", async (Guid id, PublishRequest req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock, IAuditSink audit, IConfiguration config) =>
+        g.MapPost("/solutions/{id:guid}/publish", async (Guid id, PublishRequest req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock, IAuditSink audit, IConfiguration config, PrQuality.Projects.Git.GitTokenResolver gitTokens) =>
         {
             var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Publish);
             var ap = await db.PublishApprovals.FirstOrDefaultAsync(x => x.Id == req.ApprovalId && x.SolutionId == id) ?? throw AppException.NotFoundOrForbidden("phê duyệt");
@@ -317,7 +317,7 @@ public static class FixesEndpoints
                 finding.Status = "fixing";
                 await review.SaveChangesAsync();
                 await db.SaveChangesAsync();
-                await audit.WriteAsync("git.write", "solution", id.ToString(), new { ap.Action, op.ResultSha, op.ResultUrl, approval = ap.Id, ap.PatchHash, ap.BaseSha }, a.Repo.Id);
+                await audit.WriteAsync("git.write", "solution", id.ToString(), new { ap.Action, op.ResultSha, op.ResultUrl, approval = ap.Id, ap.PatchHash, ap.BaseSha, gitUser = gitTokens.Last?.Login, tokenOf = gitTokens.Last?.Source }, a.Repo.Id);
                 return Ok(new { op.Status, op.ResultUrl, op.ResultSha, op.PullNumber });
             }
             catch (AppException ex) when (ex.Code == "branch_moved")

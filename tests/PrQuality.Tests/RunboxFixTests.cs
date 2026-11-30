@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Text.Json;
 
@@ -126,6 +128,13 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         var ap2 = (await (await owner.Post($"/v1/solutions/{solId}/publish-approval", new { action = "commit", patchHash = hash2 })).Data()).GetProperty("approvalId").GetString();
         var first = await (await owner.Post($"/v1/solutions/{solId}/publish", new { approvalId = ap2 })).Data();
         var second = await (await owner.Post($"/v1/solutions/{solId}/publish", new { approvalId = ap2 })).Data();
+        // The commit on Git carries the approver's own account (their token), not a shared bot.
+        using (var scope = f.Services.CreateScope())
+        {
+            var git = scope.ServiceProvider.GetRequiredService<PrQuality.Projects.Git.FakeGitDbContext>();
+            var sha = first.GetProperty("resultSha").GetString();
+            Assert.Equal("minh-tran", (await git.Commits.AsNoTracking().FirstAsync(c => c.Sha == sha)).Author);
+        }
         Assert.Equal(first.GetProperty("resultSha").GetString(), second.GetProperty("resultSha").GetString());
         Assert.True(second.GetProperty("reused").GetBoolean());
         var audit = await owner.GetData("/v1/admin/audit?action=git.write");

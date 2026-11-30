@@ -70,9 +70,23 @@ public sealed class FakeGitOAuthClient(FakeGitDbContext db, IClock clock) : IGit
     }
 }
 
-public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, IClock clock, Microsoft.Extensions.DependencyInjection.IServiceScopeFactory scopes) : IGitHost
+public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, IClock clock, Microsoft.Extensions.DependencyInjection.IServiceScopeFactory scopes, GitTokenResolver tokens) : IGitHost
 {
     public string Kind => "fake";
+
+    /// <summary>Like GitHub: a write runs as the token's user, needs that user's permission and carries their login.</summary>
+    private async Task<string> Actor(GitServer s, GitRepoRef r, FakeRepo repo, string needed, CancellationToken ct)
+    {
+        var actor = await tokens.ResolveAsync(s, r, ct);
+        if (actor.Source == GitActor.AppToken) return "pr-quality[bot]";
+        var userId = actor.Token.Split(':') is { Length: > 2 } parts ? parts[2] : "";
+        var login = (await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.ServerId == s.Id && u.Id == userId, ct))?.Login
+            ?? throw new AppException(502, "git_error", "Máy chủ Git trả lỗi 401.");
+        var perm = (await db.Grants.AsNoTracking().FirstOrDefaultAsync(g => g.RepoId == repo.Id && g.UserId == userId, ct))?.Permission;
+        var ok = needed == "write" ? perm is "write" or "admin" : perm is "read" or "write" or "admin";
+        if (!ok) throw new AppException(502, "git_error", "Máy chủ Git trả lỗi 403.", $"{login} lacks {needed} on {repo.FullName}");
+        return login;
+    }
 
     private async Task<FakeRepo> Repo(GitServer s, GitRepoRef r, CancellationToken ct) =>
         await db.Repos.FirstOrDefaultAsync(x => x.ServerId == s.Id && x.FullName == r.FullName, ct) ?? throw new AppException(502, "git_error", "Repository không tồn tại trên máy chủ Git.");
@@ -165,6 +179,7 @@ public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, I
     public async Task<GitReviewResult> PostReviewAsync(GitServer s, GitRepoRef r, int n, string sha, string summary, IReadOnlyList<GitInlineComment> inline, string marker, CancellationToken ct)
     {
         var repo = await Repo(s, r, ct);
+        var author = await Actor(s, r, repo, "read", ct);
         var caps = await ProbeAsync(s, ct);
         var head = await GetPullAsync(s, r, n, ct);
         var files = await Snapshot(sha, ct);
@@ -173,13 +188,13 @@ public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, I
         var result = new List<FakeComment>();
         if (valid)
         {
-            result.Add(new FakeComment { RepoId = repo.Id, Number = n, Body = $"{summary}\n\n<!-- {marker} -->", CommitSha = sha, Author = "pr-quality[bot]", Kind = "review", CreatedAt = now });
-            result.AddRange(inline.Select(c => new FakeComment { RepoId = repo.Id, Number = n, Body = $"{c.Body}\n\n<!-- {marker} -->", Path = c.Path, Line = c.Line, CommitSha = sha, Author = "pr-quality[bot]", Kind = "inline", CreatedAt = now }));
+            result.Add(new FakeComment { RepoId = repo.Id, Number = n, Body = $"{summary}\n\n<!-- {marker} -->", CommitSha = sha, Author = author, Kind = "review", CreatedAt = now });
+            result.AddRange(inline.Select(c => new FakeComment { RepoId = repo.Id, Number = n, Body = $"{c.Body}\n\n<!-- {marker} -->", Path = c.Path, Line = c.Line, CommitSha = sha, Author = author, Kind = "inline", CreatedAt = now }));
         }
         else
         {
             var body = $"{summary}\n\n" + string.Join("\n", inline.Select(c => $"- `{c.Path}:{c.Line}` — {c.Body}")) + $"\n\n<!-- {marker} -->";
-            result.Add(new FakeComment { RepoId = repo.Id, Number = n, Body = body, CommitSha = sha, Author = "pr-quality[bot]", Kind = "issue", CreatedAt = now });
+            result.Add(new FakeComment { RepoId = repo.Id, Number = n, Body = body, CommitSha = sha, Author = author, Kind = "issue", CreatedAt = now });
         }
         db.Comments.AddRange(result);
         await db.SaveChangesAsync(ct);
@@ -213,16 +228,17 @@ public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, I
     public async Task<GitWriteResult> CommitAsync(GitServer s, GitRepoRef r, string branch, string expectedHeadSha, IReadOnlyList<FileChange> changes, string message, bool amend, CancellationToken ct)
     {
         var repo = await Repo(s, r, ct);
+        var author = await Actor(s, r, repo, "write", ct);
         var rf = await db.Refs.FirstAsync(x => x.RepoId == repo.Id && x.Branch == branch, ct);
         if (rf.Sha != expectedHeadSha) throw new AppException(409, "branch_moved", "Nhánh đã có commit mới trên máy chủ Git.");
         var head = await db.Commits.AsNoTracking().FirstAsync(c => c.Sha == rf.Sha, ct);
         var files = Apply(Json.Deserialize(head.FilesJson, new Dictionary<string, string>()), changes);
-        var sha = await NewCommit(repo, amend ? head.ParentSha : head.Sha, files, message, "pr-quality[bot]", ct);
+        var sha = await NewCommit(repo, amend ? head.ParentSha : head.Sha, files, message, author, ct);
         rf.Sha = sha;
         var pull = await db.Pulls.FirstOrDefaultAsync(p => p.RepoId == repo.Id && p.HeadBranch == branch && p.State == "open", ct);
         if (pull is not null) pull.UpdatedAt = clock.UtcNow;
         await db.SaveChangesAsync(ct);
-        if (pull is not null) EmitWebhook(s.Id, "pull_request", new { action = "synchronize", number = pull.Number, repository = new { full_name = repo.FullName }, sender = new { login = "pr-quality[bot]" } });
+        if (pull is not null) EmitWebhook(s.Id, "pull_request", new { action = "synchronize", number = pull.Number, repository = new { full_name = repo.FullName }, sender = new { login = author } });
         return new GitWriteResult(sha, GitLinks.Commit(s, r, sha), pull?.Number);
     }
 
@@ -238,13 +254,14 @@ public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, I
     public async Task<GitWriteResult> CreateDraftPullAsync(GitServer s, GitRepoRef r, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct)
     {
         var repo = await Repo(s, r, ct);
+        var author = await Actor(s, r, repo, "write", ct);
         var files = Apply(await Snapshot(baseSha, ct), changes);
-        var sha = await NewCommit(repo, baseSha, files, title, "pr-quality[bot]", ct);
+        var sha = await NewCommit(repo, baseSha, files, title, author, ct);
         db.Refs.Add(new FakeRef { RepoId = repo.Id, Branch = newBranch, Sha = sha });
         var number = (await db.Pulls.Where(p => p.RepoId == repo.Id).MaxAsync(p => (int?)p.Number, ct) ?? 0) + 1;
-        db.Pulls.Add(new FakePull { RepoId = repo.Id, Number = number, Title = title, Body = body, AuthorLogin = "pr-quality[bot]", HeadBranch = newBranch, BaseBranch = baseBranch, Draft = true, CreatedAt = clock.UtcNow, UpdatedAt = clock.UtcNow });
+        db.Pulls.Add(new FakePull { RepoId = repo.Id, Number = number, Title = title, Body = body, AuthorLogin = author, HeadBranch = newBranch, BaseBranch = baseBranch, Draft = true, CreatedAt = clock.UtcNow, UpdatedAt = clock.UtcNow });
         await db.SaveChangesAsync(ct);
-        EmitWebhook(s.Id, "pull_request", new { action = "opened", number, repository = new { full_name = repo.FullName }, sender = new { login = "pr-quality[bot]" } });
+        EmitWebhook(s.Id, "pull_request", new { action = "opened", number, repository = new { full_name = repo.FullName }, sender = new { login = author } });
         return new GitWriteResult(sha, $"{s.WebUrl.TrimEnd('/')}/{repo.FullName}/pull/{number}", number);
     }
 

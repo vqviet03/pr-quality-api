@@ -9,6 +9,8 @@ public sealed class Organization
     public string Slug { get; set; } = "";
     public string Name { get; set; } = "";
     public int MaxConcurrentJobs { get; set; } = 4;
+    /// <summary>Role given to an employee on their first Git sign-in.</summary>
+    public string DefaultRole { get; set; } = Roles.Member;
     public DateTimeOffset CreatedAt { get; set; }
 }
 
@@ -29,6 +31,8 @@ public sealed class GitServer
     public string? LastProbeError { get; set; }
     public bool Enabled { get; set; } = true;
     public bool IsDefault { get; set; }
+    /// <summary>Anyone who signs in with this server joins the organization (internal company Git).</summary>
+    public bool AutoJoin { get; set; } = true;
 }
 
 public sealed class User
@@ -138,7 +142,8 @@ public static class Permissions
         [Roles.Admin] = All,
         [Roles.ProjectAdmin] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, UsageView],
         [Roles.Approver] = [ReviewTrigger, FixScope, FixPublish, RunboxOpen],
-        [Roles.Member] = [ReviewTrigger, RunboxOpen],
+        // Repository actions are decided by the user's live Git permission (read/write/admin); the app role only narrows them.
+        [Roles.Member] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen],
         [Roles.Operator] = [OpsHealth, AuditView, UsageView],
         [Roles.Viewer] = [],
     };
