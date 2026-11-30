@@ -64,7 +64,7 @@ GitHub → **Settings → Developer settings → OAuth Apps → New OAuth App**:
 - Homepage URL: `https://<domain>`
 - Authorization callback URL: `https://<domain>/v1/auth/github/callback`
 
-Chép **Client ID** và tạo một **Client secret**. Không cần token cá nhân: mỗi người dùng đăng nhập bằng GitHub của chính họ, và app làm việc theo quyền của họ.
+Chép **Client ID** và tạo một **Client secret**. Mục **Expire user access tokens** bật hay tắt đều được: app tự làm mới token có hạn bằng refresh token. Không cần token cá nhân: mỗi người dùng đăng nhập bằng GitHub của chính họ, và app làm việc theo quyền của họ.
 
 ## 3. Tạo hạ tầng Google Cloud (một lệnh trong Cloud Shell)
 

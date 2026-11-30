@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
@@ -13,35 +14,50 @@ namespace PrQuality.Access;
 public sealed record GitUserInfo(string Id, string Login, string? Name, string? AvatarUrl, string? Email);
 
 /// <summary>OAuth login against a Git server kind. GitHub.com and GitHub Enterprise share one implementation.</summary>
+/// <summary>Tokens from a Git server. Expiry fields are null when the server issues tokens that do not expire.</summary>
+public sealed record GitTokenGrant(string AccessToken, string? RefreshToken, DateTimeOffset? ExpiresAt, DateTimeOffset? RefreshExpiresAt);
+
 public interface IGitOAuthClient
 {
     string Kind { get; }
     string AuthorizeUrl(GitServer server, string state, string redirectUri);
-    Task<string> ExchangeCodeAsync(GitServer server, string code, string redirectUri, CancellationToken ct);
+    Task<GitTokenGrant> ExchangeCodeAsync(GitServer server, string code, string redirectUri, CancellationToken ct);
+    /// <summary>Renews an expiring user token. Null when the server refuses (refresh token expired, revoked or already used).</summary>
+    Task<GitTokenGrant?> RefreshAsync(GitServer server, string refreshToken, CancellationToken ct);
     Task<GitUserInfo> GetUserAsync(GitServer server, string accessToken, CancellationToken ct);
 }
 
-public sealed class GitHubOAuthClient(IHttpClientFactory http, ISecretStore secrets) : IGitOAuthClient
+public sealed class GitHubOAuthClient(IHttpClientFactory http, ISecretStore secrets, IClock clock) : IGitOAuthClient
 {
     public string Kind => "github";
 
     public string AuthorizeUrl(GitServer s, string state, string redirectUri) =>
         $"{s.WebUrl.TrimEnd('/')}/login/oauth/authorize?client_id={Uri.EscapeDataString(s.OAuthClientId ?? "")}&redirect_uri={Uri.EscapeDataString(redirectUri)}&state={Uri.EscapeDataString(state)}&scope={Uri.EscapeDataString("repo read:user")}";
 
-    public async Task<string> ExchangeCodeAsync(GitServer s, string code, string redirectUri, CancellationToken ct)
+    public async Task<GitTokenGrant> ExchangeCodeAsync(GitServer s, string code, string redirectUri, CancellationToken ct) =>
+        await TokenAsync(s, new() { ["code"] = code, ["redirect_uri"] = redirectUri }, ct)
+        ?? throw AppException.BadRequest("oauth_failed", "Máy chủ Git từ chối mã đăng nhập.");
+
+    public Task<GitTokenGrant?> RefreshAsync(GitServer s, string refreshToken, CancellationToken ct) =>
+        TokenAsync(s, new() { ["grant_type"] = "refresh_token", ["refresh_token"] = refreshToken }, ct);
+
+    /// <summary>
+    /// POST /login/oauth/access_token. With "Expire user access tokens" on, GitHub also returns expires_in, refresh_token and
+    /// refresh_token_expires_in (seconds); a refresh token works once and the response carries the next one.
+    /// </summary>
+    private async Task<GitTokenGrant?> TokenAsync(GitServer s, Dictionary<string, string> form, CancellationToken ct)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{s.WebUrl.TrimEnd('/')}/login/oauth/access_token")
-        {
-            Content = new FormUrlEncodedContent(new Dictionary<string, string>
-            {
-                ["client_id"] = s.OAuthClientId ?? "", ["client_secret"] = secrets.Get(s.OAuthClientSecretRef) ?? "",
-                ["code"] = code, ["redirect_uri"] = redirectUri,
-            }),
-        };
+        form["client_id"] = s.OAuthClientId ?? "";
+        form["client_secret"] = secrets.Get(s.OAuthClientSecretRef) ?? "";
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{s.WebUrl.TrimEnd('/')}/login/oauth/access_token") { Content = new FormUrlEncodedContent(form) };
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var res = await http.CreateClient("git").SendAsync(req, ct);
-        var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
-        return doc.RootElement.TryGetProperty("access_token", out var t) ? t.GetString()! : throw AppException.BadRequest("oauth_failed", "Máy chủ Git từ chối mã đăng nhập.");
+        var root = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct)).RootElement;
+        if (!root.TryGetProperty("access_token", out var t) || t.GetString() is not { Length: > 0 } access) return null;
+        var now = clock.UtcNow;
+        DateTimeOffset? In(string name) => root.TryGetProperty(name, out var v) && v.TryGetInt64(out var secs) && secs > 0 ? now.AddSeconds(secs) : null;
+        var refresh = root.TryGetProperty("refresh_token", out var r) ? r.GetString() : null;
+        return new GitTokenGrant(access, string.IsNullOrEmpty(refresh) ? null : refresh, In("expires_in"), In("refresh_token_expires_in"));
     }
 
     public async Task<GitUserInfo> GetUserAsync(GitServer s, string token, CancellationToken ct)
@@ -54,6 +70,67 @@ public sealed class GitHubOAuthClient(IHttpClientFactory http, ISecretStore secr
         var u = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct)).RootElement;
         string? Str(string n) => u.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         return new GitUserInfo(u.GetProperty("id").GetRawText(), Str("login")!, Str("name"), Str("avatar_url"), Str("email"));
+    }
+}
+
+/// <summary>
+/// The current Git token of a user. Expiring tokens are renewed shortly before they expire with the refresh token. Refresh
+/// tokens work once, so a renewal only replaces the row that still holds the refresh token it used: when two requests renew
+/// at the same time, the second one takes the token the first one stored instead of spending the refresh token again.
+/// </summary>
+public sealed class GitIdentityTokens(AccessDbContext db, TokenProtector protector, IEnumerable<IGitOAuthClient> clients, IClock clock,
+    Microsoft.Extensions.Logging.ILogger<GitIdentityTokens> log)
+{
+    /// <summary>Renew this long before expiry, so a token never runs out in the middle of a job.</summary>
+    public static readonly TimeSpan Margin = TimeSpan.FromMinutes(5);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> Gates = new();
+
+    /// <summary>A usable token, or null when the user has to sign in with Git again.</summary>
+    public async Task<string?> GetAsync(GitServer server, GitIdentity identity, CancellationToken ct)
+    {
+        var token = protector.Unprotect(identity.AccessTokenProtected);
+        if (token is null) return null;
+        if (identity.TokenExpiresAt is null || identity.TokenExpiresAt > clock.UtcNow + Margin) return token;
+
+        var gate = Gates.GetOrAdd(identity.Id, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var current = await db.Identities.AsNoTracking().FirstOrDefaultAsync(i => i.Id == identity.Id, ct);
+            if (current is null) return null;
+            if (current.TokenExpiresAt is null || current.TokenExpiresAt > clock.UtcNow + Margin) return protector.Unprotect(current.AccessTokenProtected);
+            var refresh = protector.Unprotect(current.RefreshTokenProtected);
+            if (refresh is null || current.RefreshTokenExpiresAt <= clock.UtcNow)
+                return current.TokenExpiresAt > clock.UtcNow ? protector.Unprotect(current.AccessTokenProtected) : null;
+
+            var client = clients.FirstOrDefault(c => c.Kind == server.Kind);
+            var grant = client is null ? null : await client.RefreshAsync(server, refresh, ct);
+            if (grant is null)
+            {
+                log.LogWarning("Git token renewal refused for {Login} on {Server}; the user has to sign in again", current.Login, server.Name);
+                return current.TokenExpiresAt > clock.UtcNow ? protector.Unprotect(current.AccessTokenProtected) : null;
+            }
+            var used = current.RefreshTokenProtected;
+            var updated = await db.Identities.Where(i => i.Id == current.Id && i.RefreshTokenProtected == used).ExecuteUpdateAsync(u => u
+                .SetProperty(i => i.AccessTokenProtected, protector.Protect(grant.AccessToken))
+                .SetProperty(i => i.TokenExpiresAt, grant.ExpiresAt)
+                .SetProperty(i => i.RefreshTokenProtected, grant.RefreshToken == null ? null : protector.Protect(grant.RefreshToken))
+                .SetProperty(i => i.RefreshTokenExpiresAt, grant.RefreshExpiresAt), ct);
+            if (updated == 0)   // another process renewed first: use what it stored
+                return protector.Unprotect((await db.Identities.AsNoTracking().FirstAsync(i => i.Id == current.Id, ct)).AccessTokenProtected);
+            log.LogInformation("Renewed Git token for {Login} on {Server}", current.Login, server.Name);
+            return grant.AccessToken;
+        }
+        finally { gate.Release(); }
+    }
+
+    /// <summary>Stores a new grant on the identity (sign-in, linking).</summary>
+    public void Store(GitIdentity identity, GitTokenGrant grant)
+    {
+        identity.AccessTokenProtected = protector.Protect(grant.AccessToken);
+        identity.TokenExpiresAt = grant.ExpiresAt;
+        identity.RefreshTokenProtected = grant.RefreshToken is null ? null : protector.Protect(grant.RefreshToken);
+        identity.RefreshTokenExpiresAt = grant.RefreshExpiresAt;
     }
 }
 
@@ -163,6 +240,7 @@ public static class AccessRegistration
         s.AddModuleDb<AccessDbContext>(config, "Access");
         s.AddHttpClient("git", c => { c.Timeout = TimeSpan.FromSeconds(20); c.DefaultRequestHeaders.UserAgent.ParseAdd("pr-quality/1.0"); });
         s.AddScoped<IGitOAuthClient, GitHubOAuthClient>();
+        s.AddScoped<GitIdentityTokens>();
         s.AddSingleton<TokenProtector>();
         s.AddSingleton<ManagerPasswords>();
         s.AddScoped<SessionService>();

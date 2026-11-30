@@ -11,7 +11,7 @@ using PrQuality.Shared.Text;
 namespace PrQuality.Projects.Git;
 
 /// <summary>GitHub.com / GitHub Enterprise Server REST adapter. Calls run with the acting user's own token (see <see cref="GitTokenResolver"/>).</summary>
-public sealed class GitHubHost(IHttpClientFactory http, TokenProtector protector, GitTokenResolver tokens) : IGitHost
+public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identityTokens, GitTokenResolver tokens) : IGitHost
 {
     public string Kind => "github";
 
@@ -51,7 +51,7 @@ public sealed class GitHubHost(IHttpClientFactory http, TokenProtector protector
 
     public async Task<string?> GetPermissionAsync(GitServer s, GitIdentity identity, GitRepoRef r, CancellationToken ct)
     {
-        var token = protector.Unprotect(identity.AccessTokenProtected);
+        var token = await identityTokens.GetAsync(s, identity, ct);
         if (token is null) return null;
         var repo = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}", token), ct, allow404: true);
         var p = repo?["permissions"];
@@ -62,7 +62,7 @@ public sealed class GitHubHost(IHttpClientFactory http, TokenProtector protector
 
     public async Task<List<GitRepoSummary>> ListUserReposAsync(GitServer s, GitIdentity identity, CancellationToken ct)
     {
-        var token = protector.Unprotect(identity.AccessTokenProtected) ?? throw AppException.Forbidden("git_identity_required", "Cần liên kết lại tài khoản GitHub.");
+        var token = await identityTokens.GetAsync(s, identity, ct) ?? throw AppException.Forbidden("git_identity_required", "Cần liên kết lại tài khoản GitHub.");
         var arr = (await Send(Req(HttpMethod.Get, s, "user/repos?per_page=100&sort=updated", token), ct))!.AsArray();
         return arr.Select(x => new GitRepoSummary(x!["owner"]!["login"]!.GetValue<string>(), x["name"]!.GetValue<string>(), x["default_branch"]!.GetValue<string>(),
             x["permissions"]?["admin"]?.GetValue<bool>() == true ? "admin" : x["permissions"]?["push"]?.GetValue<bool>() == true ? "write" : "read")).ToList();

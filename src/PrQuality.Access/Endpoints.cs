@@ -42,7 +42,7 @@ public static class AccessEndpoints
         });
 
         g.MapGet("/auth/github/callback", async (string? code, string? state, string? error, AccessDbContext db, IEnumerable<IGitOAuthClient> clients,
-            IClock clock, SessionService sessions, TokenProtector protector, IConfiguration config, HttpContext http, IAuditSink audit) =>
+            IClock clock, SessionService sessions, GitIdentityTokens tokens, IConfiguration config, HttpContext http, IAuditSink audit) =>
         {
             var frontend = config["App:FrontendUrl"]?.TrimEnd('/') ?? "";
             var st = await db.OAuthStates.FirstOrDefaultAsync(s => s.State == state);
@@ -51,8 +51,8 @@ public static class AccessEndpoints
             db.OAuthStates.Remove(st);
             var server = await db.GitServers.FirstAsync(s => s.Id == st.GitServerId);
             var client = clients.First(c => c.Kind == server.Kind);
-            var token = await client.ExchangeCodeAsync(server, code, CallbackUrl(http, config), http.RequestAborted);
-            var info = await client.GetUserAsync(server, token, http.RequestAborted);
+            var grant = await client.ExchangeCodeAsync(server, code, CallbackUrl(http, config), http.RequestAborted);
+            var info = await client.GetUserAsync(server, grant.AccessToken, http.RequestAborted);
 
             var identity = await db.Identities.FirstOrDefaultAsync(i => i.GitServerId == server.Id && i.GitUserId == info.Id);
             Guid userId;
@@ -72,7 +72,7 @@ public static class AccessEndpoints
             identity ??= new GitIdentity { Id = Guid.NewGuid(), GitServerId = server.Id, GitUserId = info.Id, LinkedAt = clock.UtcNow };
             if (db.Entry(identity).State == EntityState.Detached) db.Identities.Add(identity);
             identity.UserId = userId; identity.Login = info.Login; identity.Name = info.Name; identity.AvatarUrl = info.AvatarUrl;
-            identity.AccessTokenProtected = protector.Protect(token);
+            tokens.Store(identity, grant);
             await db.SaveChangesAsync();
 
             if (st.Mode == "login")

@@ -15,7 +15,7 @@ public sealed record GitActor(Guid? UserId, string Login, string Token, string S
 /// name and permissions); for background work, the user who connected the repository; an optional server app token
 /// only as the last resort. Tokens are the ones each user granted to the app when signing in with Git.
 /// </summary>
-public sealed class GitTokenResolver(AccessDbContext access, ProjectsDbContext projects, ICurrentUser user, TokenProtector protector, ISecretStore secrets)
+public sealed class GitTokenResolver(AccessDbContext access, ProjectsDbContext projects, ICurrentUser user, GitIdentityTokens tokens, ISecretStore secrets)
 {
     public GitActor? Last { get; private set; }
 
@@ -42,6 +42,6 @@ public sealed class GitTokenResolver(AccessDbContext access, ProjectsDbContext p
     private async Task<GitActor?> FromUserAsync(GitServer server, Guid userId, string source, CancellationToken ct)
     {
         var identity = await access.Identities.AsNoTracking().FirstOrDefaultAsync(i => i.UserId == userId && i.GitServerId == server.Id, ct);
-        return protector.Unprotect(identity?.AccessTokenProtected) is { } token ? new GitActor(userId, identity!.Login, token, source) : null;
+        return identity is not null && await tokens.GetAsync(server, identity, ct) is { } token ? new GitActor(userId, identity.Login, token, source) : null;
     }
 }
