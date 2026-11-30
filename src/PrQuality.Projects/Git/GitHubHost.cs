@@ -100,6 +100,11 @@ public sealed class GitHubHost(IHttpClientFactory http, TokenProtector protector
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", await Token(s, r, ct)), ct))!["tree"]!.AsArray()
         .Where(t => t!["type"]!.GetValue<string>() == "blob").Select(t => t!["path"]!.GetValue<string>()).ToList();
 
+    public async Task<List<GitTreeEntry>> GetTreeEntriesAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>
+        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", await Token(s, r, ct)), ct))!["tree"]!.AsArray()
+        .Where(t => t!["type"]!.GetValue<string>() == "blob")
+        .Select(t => new GitTreeEntry(t!["path"]!.GetValue<string>(), t["sha"]!.GetValue<string>(), t["size"]?.GetValue<long>() ?? 0)).ToList();
+
     public async Task<string?> GetBranchHeadAsync(GitServer s, GitRepoRef r, string branch, CancellationToken ct) =>
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/ref/heads/{branch}", await Token(s, r, ct)), ct, allow404: true))?["object"]?["sha"]?.GetValue<string>();
 

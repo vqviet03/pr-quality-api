@@ -22,6 +22,8 @@ public sealed record GitPullInfo(int Number, string Title, string Body, string A
     DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string HtmlUrl, string[] Labels);
 
 public sealed record GitChangedFile(string Path, string Status, int Additions, int Deletions, string? Patch);
+/// <summary>A file in a commit's tree. <see cref="Sha"/> identifies the content: same sha, same bytes.</summary>
+public sealed record GitTreeEntry(string Path, string Sha, long Size);
 public sealed record GitCheckRun(string Name, string Status, string? Conclusion, string? DetailsUrl, string? ConfigHash, DateTimeOffset? CompletedAt, string? Summary);
 public sealed record GitInlineComment(string Path, int Line, string Body);
 public sealed record GitPostedComment(string Id, string Url, string? Path, int? Line);
@@ -46,6 +48,8 @@ public interface IGitHost
     Task<List<GitChangedFile>> GetPullFilesAsync(GitServer server, GitRepoRef repo, int number, CancellationToken ct);
     Task<string?> GetFileAsync(GitServer server, GitRepoRef repo, string sha, string path, CancellationToken ct);
     Task<List<string>> GetTreeAsync(GitServer server, GitRepoRef repo, string sha, CancellationToken ct);
+    /// <summary>Files of a commit with their content ids, so unchanged files can be skipped without downloading them.</summary>
+    Task<List<GitTreeEntry>> GetTreeEntriesAsync(GitServer server, GitRepoRef repo, string sha, CancellationToken ct);
     Task<string?> GetBranchHeadAsync(GitServer server, GitRepoRef repo, string branch, CancellationToken ct);
     Task<List<GitCheckRun>> GetCheckRunsAsync(GitServer server, GitRepoRef repo, string sha, CancellationToken ct);
     Task<List<GitPostedComment>> FindCommentsByMarkerAsync(GitServer server, GitRepoRef repo, int number, string marker, CancellationToken ct);

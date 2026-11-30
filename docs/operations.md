@@ -17,6 +17,7 @@
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
 | `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
 | `Worker:IdlePollSeconds`, `Runbox:IdleCheckMinutes`, `Storage:JanitorMinutes` | Khoảng kiểm tra DB khi rảnh (mặc định 60 giây / 30 phút / 360 phút). Đặt `Worker:IdlePollSeconds` lớn (3600) khi API và worker chung một tiến trình để DB serverless (Neon) được ngủ. |
+| `Code:MaxFiles`, `Code:WaitMinutes` | Chỉ mục code: số file tối đa mỗi repository (5000; chỉ file code, bỏ `node_modules`, `dist`, file sinh tự động, file > 200 KB); thời gian review đầu tiên chờ chỉ mục (5 phút). Lần lập chỉ mục đầu tải từng file qua API Git (một lần gọi mỗi file); sau đó mỗi push chỉ tải file đổi. |
 | `Runner:Mode` | `local` (workspace chạy trên máy của API) hoặc `remote` (runner service) |
 | `Runner:Remote:Url`, `Runner:Remote:Token` | Địa chỉ runner service; token dùng chung nếu không dùng ID token Google (bỏ trống trên VM Google Cloud) |
 | `Runner:Service:Token`, `Runner:Service:AllowedCallers`, `Runner:Service:IdleMinutes` | Phía runner service: token dùng chung, hoặc email service account được gọi (Cloud Run IAM); xóa workspace không ai dùng sau N phút (30) |

@@ -43,7 +43,7 @@ public sealed class ChangeFeedInterceptor(ChangeFeed feed) : SaveChangesIntercep
     private static readonly HashSet<string> Ignored =
     [
         "Session", "OAuthState", "GitIdentity", "AuditEntry", "UsageRecord", "AgentRun", "DataProtectionKeyRow", "ArtifactBlob", "SecretRow",
-        "RunboxEvent", "WebhookDelivery", "Job",
+        "RunboxEvent", "WebhookDelivery", "Job", "CodeFile", "CodeFingerprint", "CodeSymbol", "CodeRef",
     ];
     private static readonly string[] KeyProperties = ["Id", "PrId", "RepoId", "RunId", "SolutionId", "FindingId", "SessionId", "ReviewRunId", "RequirementId"];
     private readonly ConditionalWeakTable<DbContext, List<ChangeNotice>> _pending = new();

@@ -74,6 +74,8 @@ public static class FakeGitEndpoints
             var pulls = await db.Pulls.Where(p => p.RepoId == repo.Id && p.HeadBranch == req.Branch && p.State == "open").Select(p => p.Number).ToListAsync();
             var deliveries = new List<object>();
             foreach (var n in pulls) deliveries.Add(await Deliver(wh, access, req.ServerId, "pull_request", new { action = "synchronize", number = n, repository = new { full_name = req.Repo }, sender = new { login = req.Author ?? "linh-nguyen" } }));
+            if (req.Branch == repo.DefaultBranch)
+                deliveries.Add(await Deliver(wh, access, req.ServerId, "push", new { @ref = $"refs/heads/{req.Branch}", after = sha, repository = new { full_name = req.Repo }, sender = new { login = req.Author ?? "linh-nguyen" } }));
             return new { data = new { sha, deliveries } };
         });
 

@@ -153,6 +153,10 @@ public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, I
 
     public async Task<List<string>> GetTreeAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) => (await Snapshot(sha, ct)).Keys.OrderBy(k => k).ToList();
 
+    public async Task<List<GitTreeEntry>> GetTreeEntriesAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>
+        (await Snapshot(sha, ct)).OrderBy(k => k.Key)
+            .Select(kv => new GitTreeEntry(kv.Key, PrQuality.Shared.Hashing.Sha256Hex(kv.Value)[..40], System.Text.Encoding.UTF8.GetByteCount(kv.Value))).ToList();
+
     public async Task<string?> GetBranchHeadAsync(GitServer s, GitRepoRef r, string branch, CancellationToken ct)
     {
         var repo = await Repo(s, r, ct);

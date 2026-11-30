@@ -121,7 +121,7 @@ public sealed record EvidenceRef(string Type, Guid? RunId, Guid? ScenarioId, str
 
 public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects, AccessDbContext access, IEnumerable<IGitHost> hosts, AgentRunner agents,
     RunService runs, ExecutionDbContext execution, IClock clock, IConfiguration config, ILogger<ReviewHandler> log,
-    Projects.Git.GitTokenResolver gitTokens, IAuditSink audit) : IJobHandler
+    Projects.Git.GitTokenResolver gitTokens, IAuditSink audit, DuplicateFinder duplicates, Projects.Code.CodeIndexService codeIndex) : IJobHandler
 {
     public string Kind => "review.run";
 
@@ -142,7 +142,22 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         run.StartedAt ??= clock.UtcNow;
         try
         {
-            if (cp.Step == "read") { await ReadAsync(run, pr, repo, ct); cp.Step = "review"; if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled(); }
+            if (cp.Step == "read") { await ReadAsync(run, pr, repo, ct); cp.Step = "index"; if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled(); }
+            if (cp.Step == "index")
+            {
+                // The code index of the default branch (for duplicate code) is kept current by pushes; the first review of a
+                // repository waits a few minutes for it, later reviews use the last complete index while it updates.
+                var head = await host.GetBranchHeadAsync(server, gref, repo.DefaultBranch, ct);
+                if (head is not null) await codeIndex.EnsureAsync(repo, head, ct);
+                var state = await projects.CodeIndexes.AsNoTracking().FirstOrDefaultAsync(s => s.RepoId == repo.Id, ct);
+                if (head is not null && state?.Status != "Ready" && state?.Status != "Failed" && clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(config.GetValue("Code:WaitMinutes", 5)))
+                {
+                    run.Status = "Reviewing"; run.StatusDetail = "Đang lập chỉ mục code của repository (lần đầu)";
+                    await db.SaveChangesAsync(ct);
+                    return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(2), "waiting_code_index");
+                }
+                cp.Step = "review"; if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
+            }
             if (cp.Step == "review") { await ReviewAsync(run, pr, repo, server, host, gref, ct); cp.Step = "plan"; if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled(); }
             if (cp.Step == "plan")
             {
@@ -248,6 +263,21 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
                 EvidenceJson = Json.Serialize(f.Path is null ? Array.Empty<EvidenceRef>() : [new EvidenceRef("source", null, null, $"{f.Path}:{f.Line}", "observed", [], run.HeadSha[..7])]),
                 Fingerprint = Hashing.Sha256Hex($"{f.Title}|{f.Path}"), CreatedAt = clock.UtcNow,
             });
+        }
+        // Copied code, found without AI (repository index + this pull request's own files).
+        var prFiles = files.Where(f => f.After is not null).Select(f =>
+        {
+            var patch = changed.FirstOrDefault(c => c.Path == f.Path)?.Patch;
+            var added = patch is not null ? DuplicateFinder.AddedFromPatch(patch)
+                : f.Before is null ? Enumerable.Range(1, LineDiff.Lines(f.After).Length).ToHashSet()
+                : LineDiff.Lines(f.Before).Length * LineDiff.Lines(f.After).Length <= 4_000_000 ? LineDiff.Diff(f.Before, f.After).Where(d => d.Kind == "add").Select(d => d.NewLine!.Value).ToHashSet()
+                : Enumerable.Range(1, LineDiff.Lines(f.After).Length).ToHashSet();
+            return new PrFile(f.Path, f.After!, added);
+        }).ToList();
+        foreach (var clone in await duplicates.FindAsync(repo, server, host, gref, prFiles, run.HeadSha, ct))
+        {
+            n++;
+            db.Findings.Add(DuplicateFinder.ToFinding(clone, run, pr, repo, n, clock.UtcNow));
         }
         // Carry over runtime findings of criteria whose evidence was reused (same commit, unchanged text).
         if (run.ReusedFromRunId is { } prevId)

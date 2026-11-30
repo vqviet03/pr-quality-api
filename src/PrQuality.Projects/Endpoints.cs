@@ -53,7 +53,7 @@ public static class ProjectsEndpoints
         });
 
         g.MapPost("", async (ConnectRepoRequest req, ICurrentUser user, AccessDbContext access, AccessPolicy policy, ProjectsDbContext db, IEnumerable<IGitHost> hosts,
-            IClock clock, IAuditSink audit, ISecretStore secrets, IConfiguration config) =>
+            IClock clock, IAuditSink audit, ISecretStore secrets, IConfiguration config, Code.CodeIndexService codeIndex) =>
         {
             await policy.RequireAsync(Permissions.ProjectConnect);
             var server = await access.GitServers.FirstOrDefaultAsync(s => s.Id == req.ServerId) ?? throw AppException.BadRequest("unknown_server", "Máy chủ không tồn tại.");
@@ -79,6 +79,8 @@ public static class ProjectsEndpoints
             db.Runtimes.Add(new RuntimeProfile { Id = Guid.NewGuid(), RepoId = repo.Id });
             await db.SaveChangesAsync();
             await audit.WriteAsync("repository.connected", "repository", repo.Id.ToString(), new { repo.FullName, server = server.Name }, repo.Id);
+            // Index the default branch now, so the first review does not wait for it.
+            if (await host.GetBranchHeadAsync(server, gref, repo.DefaultBranch, default) is { } head) await codeIndex.EnsureAsync(repo, head, default);
             return Ok(new { repo.Id });
         });
 
@@ -93,6 +95,7 @@ public static class ProjectsEndpoints
             {
                 repo = RepoDto(a),
                 openPulls = await db.Pulls.CountAsync(p => p.RepoId == id && p.State == "open"),
+                codeIndex = await db.CodeIndexes.AsNoTracking().Where(c => c.RepoId == id).Select(c => new { c.Status, c.Files, c.CommitSha, c.UpdatedAt }).FirstOrDefaultAsync(),
                 // Members see the shape of configuration; command lines and runtime details only for repo admins.
                 triggers = triggers.Select(t => new { t.Id, t.Name, t.Enabled, events = Json.Deserialize(t.EventsJson, Array.Empty<string>()), branches = Json.Deserialize(t.BranchesJson, Array.Empty<string>()), paths = Json.Deserialize(t.PathsJson, Array.Empty<string>()), labels = Json.Deserialize(t.LabelsJson, Array.Empty<string>()), t.CancelOnNewCommit }),
                 scenarios = scenarios.Select(s => new { s.Id, s.Name, s.Kind, s.Required, s.Enabled, criteriaTags = Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()), command = canSeeConfig ? s.Command : null }),
@@ -299,6 +302,8 @@ public static class ProjectsRegistration
         s.AddScoped<WebhookProcessor>();
         s.AddScoped<MapService>();
         s.AddScoped<IJobHandler, MapIndexHandler>();
+        s.AddScoped<Code.CodeIndexService>();
+        s.AddScoped<IJobHandler, Code.CodeIndexHandler>();
         s.AddScoped<IFixtureResponder, ProjectMapperFixture>();
         if (config.GetValue("FakeGit:Enabled", false))
         {
