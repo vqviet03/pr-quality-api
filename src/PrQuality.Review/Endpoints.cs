@@ -408,6 +408,7 @@ public static class ReviewRegistration
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
         s.AddScoped<IJobHandler, ReviewHandler>();
         s.AddScoped<DuplicateFinder>();
+        s.AddScoped<ReviewContextBuilder>();
         s.AddScoped<IJobHandler, AgentAnswerHandler>();
         s.AddScoped<IFixtureResponder, PrReaderFixture>();
         s.AddScoped<IFixtureResponder, ReviewerFixture>();

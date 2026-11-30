@@ -105,6 +105,27 @@ public static class AdminEndpoints
             });
         });
 
+        a.MapGet("/ai/settings", async (AiDbContext db, AccessPolicy policy, ICurrentUser user) =>
+        {
+            await policy.RequireAsync(Permissions.ProvidersManage);
+            var s = await db.Settings.AsNoTracking().FirstOrDefaultAsync(x => x.OrgId == user.OrgId) ?? new AiSettings { OrgId = user.OrgId };
+            return Ok(new { s.ReviewContextTokens, s.ReviewToolCalls, defaults = new { AiSettings.Defaults.ReviewContextTokens, AiSettings.Defaults.ReviewToolCalls } });
+        });
+
+        a.MapPut("/ai/settings", async (AiSettingsRequest req, AiDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit) =>
+        {
+            await policy.RequireAsync(Permissions.ProvidersManage);
+            if (req.ReviewContextTokens is < 0 or > 200_000 || req.ReviewToolCalls is < 0 or > 12)
+                throw AppException.BadRequest("invalid_settings", "Ngữ cảnh review từ 0 đến 200.000 token; số lần đọc thêm từ 0 đến 12.");
+            var s = await db.Settings.FirstOrDefaultAsync(x => x.OrgId == user.OrgId);
+            if (s is null) { s = new AiSettings { OrgId = user.OrgId }; db.Settings.Add(s); }
+            var before = new { s.ReviewContextTokens, s.ReviewToolCalls };
+            s.ReviewContextTokens = req.ReviewContextTokens; s.ReviewToolCalls = req.ReviewToolCalls; s.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync();
+            await audit.WriteAsync("ai_settings.updated", "ai_settings", user.OrgId.ToString(), new { before, after = new { s.ReviewContextTokens, s.ReviewToolCalls } });
+            return Ok(new { s.ReviewContextTokens, s.ReviewToolCalls });
+        });
+
         a.MapPut("/providers/{id:guid}", async (Guid id, ProviderRequest req, AiDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
             await policy.RequireAsync(Permissions.ProvidersManage);
@@ -277,6 +298,7 @@ public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, I
     }
 }
 
+public sealed record AiSettingsRequest(int ReviewContextTokens, int ReviewToolCalls);
 public sealed record ProviderRequest(string Name, string Kind, string DefaultModel, Dictionary<string, string>? TaskModels, string[] DataClasses, int Priority, bool Enabled, string? ApiKeySecretRef, decimal InputPricePerMTok, decimal OutputPricePerMTok, Dictionary<string, ModelPrice>? ModelPrices = null);
 public sealed record QuotaRequest(string Kind, decimal Limit, Guid? RepoId);
 public sealed record RetentionRequest(string ArtifactKind, int TtlDays, bool StoreForPassedRuns);
