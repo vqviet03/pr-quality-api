@@ -43,7 +43,18 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         var lastSeq = term.Max(x => x.GetProperty("seq").GetInt64());
 
         // Chat → CSS fix → hot reload (version 2); mock → restart (version 3) with readiness.
-        await owner.Post($"/v1/runbox/{id}/chat", new { text = "Sửa nút Thêm nhóm bị cắt ở 390 px" });
+        // The request returns at once; the answer streams on the chat channel and the change appears when it is done.
+        var sent = await owner.Post($"/v1/runbox/{id}/chat", new { text = "Sửa nút Thêm nhóm bị cắt ở 390 px" });
+        Assert.Equal(System.Net.HttpStatusCode.Accepted, sent.StatusCode);
+        var accepted = await sent.Data();
+        Assert.Equal("answering", accepted.GetProperty("status").GetString());
+        var msgId = accepted.GetProperty("messageId").GetString();
+        var chat = await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}/events/history?after={lastSeq}"),
+            h => h.EnumerateArray().Any(x => x.GetProperty("type").GetString() == "chat.agent_done"));
+        var forMsg = chat.EnumerateArray().Where(x => x.GetProperty("payload").GetString()!.Contains(msgId!)).Select(x => x.GetProperty("type").GetString()).ToList();
+        Assert.True(forMsg.Count(t => t == "chat.agent_delta") > 1, "reply should stream in several parts");
+        Assert.True(forMsg.IndexOf("chat.agent_done") > forMsg.LastIndexOf("chat.agent_delta"));
+        Assert.DoesNotContain(chat.EnumerateArray(), x => x.GetProperty("payload").GetString()!.Contains("<<<PROPOSAL>>>"));
         var changes = (await owner.GetData($"/v1/runbox/{id}/changes")).EnumerateArray().ToList();
         var css = changes.Last();
         Assert.Equal("code", css.GetProperty("kind").GetString());
@@ -52,7 +63,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal(2, hot.GetProperty("version").GetInt32());
 
         await owner.Post($"/v1/runbox/{id}/chat", new { text = "Thêm mock danh sách rỗng" });
-        var mock = (await owner.GetData($"/v1/runbox/{id}/changes")).EnumerateArray().Last();
+        var mock = (await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}/changes"), c => c.GetArrayLength() >= 2)).EnumerateArray().Last();
         var restart = await (await owner.Post($"/v1/runbox/{id}/changes/{mock.GetProperty("id").GetString()}/apply")).Data();
         Assert.Equal("restart", restart.GetProperty("mode").GetString());
         var list = await (await owner.Post($"/v1/runbox/{id}/http", new { method = "GET", path = "/api/groups" })).Data();

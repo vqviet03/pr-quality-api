@@ -88,6 +88,14 @@ public interface IModelProvider
 {
     string Kind { get; }
     Task<ModelResponse> CompleteAsync(AiProvider config, ModelRequest request, CancellationToken ct);
+
+    /// <summary>Streams text as it is generated; providers without streaming deliver the whole text once.</summary>
+    async Task<ModelResponse> StreamAsync(AiProvider config, ModelRequest request, Func<string, Task> onText, CancellationToken ct)
+    {
+        var res = await CompleteAsync(config, request, ct);
+        await onText(res.Text);
+        return res;
+    }
 }
 
 /// <summary>Deterministic responses for dev/test (no data leaves the server). Each role registers a responder.</summary>
@@ -106,6 +114,18 @@ public sealed class FixtureModelProvider(IEnumerable<IFixtureResponder> responde
             ?? throw new InvalidOperationException($"No fixture responder for {r.Role.Name}");
         var text = responder.Respond(r);
         return Task.FromResult(new ModelResponse(text, (r.System.Length + r.User.Length) / 4, text.Length / 4));
+    }
+
+    /// <summary>Emits the fixture answer in small chunks, like a model streaming tokens.</summary>
+    public async Task<ModelResponse> StreamAsync(AiProvider config, ModelRequest r, Func<string, Task> onText, CancellationToken ct)
+    {
+        var res = await CompleteAsync(config, r, ct);
+        for (var i = 0; i < res.Text.Length; i += 24)
+        {
+            await onText(res.Text.Substring(i, Math.Min(24, res.Text.Length - i)));
+            await Task.Delay(15, ct);
+        }
+        return res;
     }
 }
 
@@ -136,6 +156,42 @@ public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvide
         catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
         catch (HttpRequestException ex) { throw new TransientAiException(ex.Message); }
     }
+
+    /// <summary>Streams text deltas to the caller as Claude generates them (chat replies, explanations).</summary>
+    public async Task<ModelResponse> StreamAsync(AiProvider config, ModelRequest r, Func<string, Task> onText, CancellationToken ct)
+    {
+        var key = secrets.Get(config.ApiKeySecretRef) ?? throw new TransientAiException($"Missing secret {config.ApiKeySecretRef}");
+        var client = new AnthropicClient { ApiKey = key };
+        var text = new System.Text.StringBuilder();
+        long input = 0, output = 0;
+        var refused = false;
+        try
+        {
+            var parameters = new MessageCreateParams
+            {
+                Model = r.Model,
+                MaxTokens = r.MaxTokens,
+                System = r.System,
+                OutputConfig = new OutputConfig { Effort = Effort.Medium },
+                Messages = [new UserMessageParam { Content = r.User }],
+            };
+            await foreach (var e in client.Messages.CreateStreaming(parameters, ct))
+            {
+                if (e.TryPickContentBlockDelta(out var delta) && delta.Delta.TryPickText(out var chunk))
+                {
+                    text.Append(chunk.Text);
+                    await onText(chunk.Text);
+                }
+                else if (e.TryPickStart(out var start)) input = start.Message.Usage.InputTokens;
+                else if (e.TryPickDelta(out var md)) { output = md.Usage.OutputTokens; refused |= md.Delta.StopReason == "refusal"; }
+            }
+        }
+        catch (Anthropic.Exceptions.AnthropicRateLimitException ex) { throw new TransientAiException(ex.Message); }
+        catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
+        catch (HttpRequestException ex) { throw new TransientAiException(ex.Message); }
+        if (refused) throw new TransientAiException("Model declined the request (refusal)");
+        return new ModelResponse(text.ToString(), input, output);
+    }
 }
 
 public sealed class TransientAiException(string message) : Exception(message);
@@ -148,8 +204,10 @@ public sealed record AgentResult(string Text, Guid RunId, string Provider, strin
 /// </summary>
 public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> providers, IUsageMeter usage, IClock clock, ILogger<AgentRunner> log)
 {
+    /// <param name="onText">When set, the answer is streamed to it as it is generated. Once text has been streamed a failure is
+    /// not retried on a fallback provider (the reader would see two answers spliced together).</param>
     public async Task<AgentResult> RunAsync(Guid orgId, Guid? repoId, AgentRole role, string system, string user, object? context,
-        IEnumerable<string> sources, CancellationToken ct)
+        IEnumerable<string> sources, CancellationToken ct, Func<string, Task>? onText = null)
     {
         await usage.EnsureWithinQuotaAsync(orgId, "ai_tokens", repoId, ct);
         var configs = await db.Providers.Where(p => p.OrgId == orgId && p.Enabled).OrderBy(p => p.Priority).ToListAsync(ct);
@@ -174,9 +232,13 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
             var sw = Stopwatch.StartNew();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(role.Timeout);
+            var streamed = false;
             try
             {
-                var res = await impl.CompleteAsync(cfg, new ModelRequest(role, model, system, user, context, role.MaxTokens), timeout.Token);
+                var request = new ModelRequest(role, model, system, user, context, role.MaxTokens);
+                var res = onText is null
+                    ? await impl.CompleteAsync(cfg, request, timeout.Token)
+                    : await impl.StreamAsync(cfg, request, async t => { streamed = true; await onText(t); }, timeout.Token);
                 run.InputTokens = res.InputTokens; run.OutputTokens = res.OutputTokens;
                 run.CostUsd = (res.InputTokens * cfg.InputPricePerMTok + res.OutputTokens * cfg.OutputPricePerMTok) / 1_000_000m;
                 run.Status = "Succeeded"; run.DurationMs = sw.ElapsedMilliseconds;
@@ -189,6 +251,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                 run.Status = "Failed"; run.Error = ex.Message; run.DurationMs = sw.ElapsedMilliseconds;
                 await db.SaveChangesAsync(CancellationToken.None);
                 log.LogWarning("Provider {Provider} failed for {Role}: {Error}", cfg.Name, role.Name, ex.Message);
+                if (streamed) throw new TransientAiException($"Câu trả lời bị gián đoạn: {ex.Message}");
                 previous = cfg.Name;
             }
         }

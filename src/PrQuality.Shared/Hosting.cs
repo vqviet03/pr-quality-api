@@ -32,7 +32,8 @@ public static class SharedRegistration
             ?? (ModuleGroups.TryGetValue(module, out var group) && module != group ? config.GetConnectionString(group) : null)
             ?? config.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required");
-        s.AddDbContext<T>(o => o.UseNpgsql(cs, n => n.MigrationsHistoryTable("__ef", module.ToLowerInvariant())));
+        s.AddDbContext<T>((sp, o) => o.UseNpgsql(cs, n => n.MigrationsHistoryTable("__ef", module.ToLowerInvariant()))
+            .AddInterceptors(sp.GetRequiredService<Realtime.ChangeFeedInterceptor>()));
         s.AddSingleton(new ModuleRegistration(module, typeof(T), typeof(T).Assembly));
         return s;
     }
@@ -40,6 +41,8 @@ public static class SharedRegistration
     public static IServiceCollection AddShared(this IServiceCollection s, IConfiguration config)
     {
         s.AddSingleton<IClock, SystemClock>();
+        s.AddSingleton<Realtime.ChangeFeed>();
+        s.AddSingleton<Realtime.ChangeFeedInterceptor>();
         s.AddSingleton<Notifier>();
         s.AddSingleton<DbSecretStore>();
         s.AddSingleton<ISecretStore>(sp => sp.GetRequiredService<DbSecretStore>());
