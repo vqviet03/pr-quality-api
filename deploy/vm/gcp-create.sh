@@ -65,16 +65,18 @@ gcloud artifacts repositories add-iam-policy-binding prq --location "$REGION" --
 gcloud iam service-accounts add-iam-policy-binding "$RUNNER_SA" --member "serviceAccount:$DEPLOY_SA" --role roles/iam.serviceAccountUser >/dev/null
 
 echo "› Workload Identity Federation for GitHub Actions ($REPO, branch main only)"
-gcloud iam workload-identity-pools describe github --location global >/dev/null 2>&1 \
-  || gcloud iam workload-identity-pools create github --location global --display-name "GitHub Actions"
-gcloud iam workload-identity-pools providers describe github --location global --workload-identity-pool github >/dev/null 2>&1 \
-  || gcloud iam workload-identity-pools providers create-oidc github --location global --workload-identity-pool github \
+# Own pool and provider names, so a project that already trusts GitHub for another app is left as it is.
+POOL=prq-github
+gcloud iam workload-identity-pools describe "$POOL" --location global >/dev/null 2>&1 \
+  || gcloud iam workload-identity-pools create "$POOL" --location global --display-name "PR Quality GitHub Actions"
+gcloud iam workload-identity-pools providers describe github --location global --workload-identity-pool "$POOL" >/dev/null 2>&1 \
+  || gcloud iam workload-identity-pools providers create-oidc github --location global --workload-identity-pool "$POOL" \
        --issuer-uri https://token.actions.githubusercontent.com \
        --attribute-mapping "google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref" \
        --attribute-condition "assertion.repository=='$REPO' && assertion.ref=='refs/heads/main'"
-WIF_PROVIDER="projects/$NUMBER/locations/global/workloadIdentityPools/github/providers/github"
+WIF_PROVIDER="projects/$NUMBER/locations/global/workloadIdentityPools/$POOL/providers/github"
 gcloud iam service-accounts add-iam-policy-binding "$DEPLOY_SA" --role roles/iam.workloadIdentityUser \
-  --member "principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/github/attribute.repository/$REPO" >/dev/null
+  --member "principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/$POOL/attribute.repository/$REPO" >/dev/null
 
 mkdir -p "$KEY_DIR" && chmod 700 "$KEY_DIR"
 [ -f "$KEY" ] || ssh-keygen -t ed25519 -N '' -C "$NAME-deploy" -f "$KEY" -q

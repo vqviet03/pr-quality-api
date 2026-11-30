@@ -68,7 +68,7 @@ Chép **Client ID** và tạo một **Client secret**. Mục **Expire user acces
 
 ## 3. Tạo hạ tầng Google Cloud (một lệnh trong Cloud Shell)
 
-Cần một project Google Cloud đã gắn tài khoản thanh toán (gói miễn phí vẫn yêu cầu). Mở [Cloud Shell](https://shell.cloud.google.com), chạy:
+Cần một project Google Cloud đã gắn tài khoản thanh toán (gói miễn phí vẫn yêu cầu). Nên dùng **project riêng** cho app này: gói miễn phí tính theo tài khoản thanh toán nên không tốn thêm, và không đụng tới cấu hình của app khác. Nếu tài khoản thanh toán đã có máy e2-micro khác chạy cả tháng thì máy của app này sẽ bị tính tiền; Cloud Run và Artifact Registry dùng chung phần miễn phí với các service khác trên cùng tài khoản. Mở [Cloud Shell](https://shell.cloud.google.com), chạy:
 
 ```bash
 gh auth login     # đăng nhập GitHub CLI; script dùng phiên này để tự đặt secret và biến cho repo
