@@ -109,6 +109,11 @@ Bảng `jobs.jobs` trên PostgreSQL: enqueue idempotent theo khóa, claim bằng
   3. Token bot `AppTokenSecretRef` chỉ dùng nếu staff cấu hình, và chỉ khi hai nguồn trên không có.
 
   Nhật ký ghi lại `gitUser` và `tokenOf` cho mỗi lần ghi lên Git.
+- **Token có hạn** (GitHub OAuth App bật "Expire user access tokens"):
+  - Khi đăng nhập, app lưu token, thời hạn và refresh token (mã hóa).
+  - `GitIdentityTokens` xin token mới 5 phút trước khi hết hạn. Refresh token chỉ dùng được một lần, nên mỗi danh tính chỉ làm mới một lần tại một thời điểm. Khi lưu, app chỉ ghi đè nếu hàng vẫn giữ refresh token vừa dùng; yêu cầu đến sau dùng luôn token mà yêu cầu trước đã lưu.
+  - Khi refresh token cũng hết hạn (GitHub để 6 tháng) hoặc bị thu hồi, người dùng nhận `git_identity_required` và đăng nhập lại.
+  - Token không có hạn vẫn hoạt động như cũ.
 - Không có quyền và không tồn tại cùng trả `404 not_found_or_forbidden`.
 
 ## Realtime và việc chạy nền

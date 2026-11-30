@@ -56,6 +56,10 @@ public sealed class GitIdentity
     public string? Name { get; set; }
     public string? AvatarUrl { get; set; }
     public string? AccessTokenProtected { get; set; }
+    /// <summary>Set when the Git server issues expiring user tokens; null means the token does not expire.</summary>
+    public DateTimeOffset? TokenExpiresAt { get; set; }
+    public string? RefreshTokenProtected { get; set; }
+    public DateTimeOffset? RefreshTokenExpiresAt { get; set; }
     public DateTimeOffset LinkedAt { get; set; }
 }
 
@@ -169,7 +173,7 @@ public sealed class AccessDbContext(DbContextOptions<AccessDbContext> o) : Modul
         b.Entity<Organization>(e => { e.ToTable("organizations"); e.HasIndex(x => x.Slug).IsUnique(); });
         b.Entity<GitServer>(e => e.ToTable("git_servers"));
         b.Entity<User>(e => e.ToTable("users"));
-        b.Entity<GitIdentity>(e => { e.ToTable("git_identities"); e.HasIndex(x => new { x.GitServerId, x.GitUserId }).IsUnique(); e.HasIndex(x => x.UserId); e.Property(x => x.AccessTokenProtected).HasMaxLength(4000); });
+        b.Entity<GitIdentity>(e => { e.ToTable("git_identities"); e.HasIndex(x => new { x.GitServerId, x.GitUserId }).IsUnique(); e.HasIndex(x => x.UserId); e.Property(x => x.AccessTokenProtected).HasMaxLength(4000); e.Property(x => x.RefreshTokenProtected).HasMaxLength(4000); });
         b.Entity<ManagerAccount>(e => { e.ToTable("manager_accounts"); e.HasIndex(x => x.Username).IsUnique(); });
         b.Entity<Membership>(e => { e.ToTable("memberships"); e.HasKey(x => new { x.OrgId, x.UserId }); });
         b.Entity<RolePermission>(e => { e.ToTable("role_permissions"); e.HasKey(x => new { x.OrgId, x.Role, x.Permission }); });

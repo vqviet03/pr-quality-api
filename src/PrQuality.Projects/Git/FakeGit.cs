@@ -47,19 +47,41 @@ public sealed class FakeGitDbContext(DbContextOptions<FakeGitDbContext> o) : Mod
     }
 }
 
-public sealed class FakeGitOAuthClient(FakeGitDbContext db, IClock clock) : IGitOAuthClient
+/// <summary>
+/// Dev/test OAuth. FakeGit:TokenLifetimeSeconds &gt; 0 issues expiring tokens with single-use refresh tokens, like GitHub with
+/// "Expire user access tokens" on.
+/// </summary>
+public sealed class FakeGitOAuthClient(FakeGitDbContext db, IClock clock, Microsoft.Extensions.Configuration.IConfiguration config) : IGitOAuthClient
 {
     public string Kind => "fake";
     public string AuthorizeUrl(GitServer s, string state, string redirectUri) =>
         $"{s.WebUrl.TrimEnd('/')}/login/oauth/authorize?state={Uri.EscapeDataString(state)}&redirect_uri={Uri.EscapeDataString(redirectUri)}";
 
-    public async Task<string> ExchangeCodeAsync(GitServer s, string code, string redirectUri, CancellationToken ct)
+    public async Task<GitTokenGrant> ExchangeCodeAsync(GitServer s, string code, string redirectUri, CancellationToken ct)
     {
-        var c = await db.Codes.FirstOrDefaultAsync(x => x.Code == code && x.ServerId == s.Id, ct);
+        var c = await db.Codes.FirstOrDefaultAsync(x => x.Code == code && x.ServerId == s.Id && !x.Code.StartsWith("refresh:"), ct);
         if (c is null || c.ExpiresAt < clock.UtcNow) throw AppException.BadRequest("oauth_failed", "Mã đăng nhập không hợp lệ.");
         db.Codes.Remove(c);
+        return await GrantAsync(s, c.UserId, ct);
+    }
+
+    public async Task<GitTokenGrant?> RefreshAsync(GitServer s, string refreshToken, CancellationToken ct)
+    {
+        var c = await db.Codes.FirstOrDefaultAsync(x => x.Code == refreshToken && x.ServerId == s.Id, ct);
+        if (c is null || c.ExpiresAt < clock.UtcNow) return null;
+        db.Codes.Remove(c);   // single use
+        return await GrantAsync(s, c.UserId, ct);
+    }
+
+    private async Task<GitTokenGrant> GrantAsync(GitServer s, string userId, CancellationToken ct)
+    {
+        var access = $"fake:{s.Id}:{userId}:{Hashing.NewToken(8)}";
+        var lifetime = int.TryParse(config["FakeGit:TokenLifetimeSeconds"], out var l) ? l : 0;
+        if (lifetime <= 0) { await db.SaveChangesAsync(ct); return new GitTokenGrant(access, null, null, null); }
+        var refresh = new FakeOAuthCode { Code = $"refresh:{Hashing.NewToken(16)}", ServerId = s.Id, UserId = userId, ExpiresAt = clock.UtcNow.AddDays(180) };
+        db.Codes.Add(refresh);
         await db.SaveChangesAsync(ct);
-        return $"fake:{s.Id}:{c.UserId}:{Hashing.NewToken(8)}";
+        return new GitTokenGrant(access, refresh.Code, clock.UtcNow.AddSeconds(lifetime), refresh.ExpiresAt);
     }
 
     public async Task<GitUserInfo> GetUserAsync(GitServer s, string token, CancellationToken ct)
@@ -70,7 +92,7 @@ public sealed class FakeGitOAuthClient(FakeGitDbContext db, IClock clock) : IGit
     }
 }
 
-public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, IClock clock, Microsoft.Extensions.DependencyInjection.IServiceScopeFactory scopes, GitTokenResolver tokens) : IGitHost
+public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityTokens, IClock clock, Microsoft.Extensions.DependencyInjection.IServiceScopeFactory scopes, GitTokenResolver tokens) : IGitHost
 {
     public string Kind => "fake";
 
@@ -101,16 +123,20 @@ public sealed class FakeGitHost(FakeGitDbContext db, TokenProtector protector, I
 
     public async Task<string?> GetPermissionAsync(GitServer s, GitIdentity identity, GitRepoRef r, CancellationToken ct)
     {
-        if (protector.Unprotect(identity.AccessTokenProtected) is null) return null;
+        if (await identityTokens.GetAsync(s, identity, ct) is null) return null;
         var repo = await db.Repos.AsNoTracking().FirstOrDefaultAsync(x => x.ServerId == s.Id && x.FullName == r.FullName, ct);
         if (repo is null) return null;
         return (await db.Grants.AsNoTracking().FirstOrDefaultAsync(g => g.RepoId == repo.Id && g.UserId == identity.GitUserId, ct))?.Permission;
     }
 
     public async Task<List<GitRepoSummary>> ListUserReposAsync(GitServer s, GitIdentity identity, CancellationToken ct) =>
+        (await identityTokens.GetAsync(s, identity, ct)) is null ? throw AppException.Forbidden("git_identity_required", "Cần liên kết lại tài khoản Git.") :
         await db.Grants.AsNoTracking().Where(g => g.UserId == identity.GitUserId)
             .Join(db.Repos.Where(r => r.ServerId == s.Id), g => g.RepoId, r => r.Id, (g, r) => new { r.FullName, r.DefaultBranch, g.Permission })
-            .Select(x => new GitRepoSummary(x.FullName.Substring(0, x.FullName.IndexOf('/')), x.FullName.Substring(x.FullName.IndexOf('/') + 1), x.DefaultBranch, x.Permission)).ToListAsync(ct);
+            .ToListAsync(ct) is var rows
+            // Split owner/name in memory: EF cannot translate IndexOf with a char literal.
+            ? rows.Select(x => new GitRepoSummary(x.FullName[..x.FullName.IndexOf('/')], x.FullName[(x.FullName.IndexOf('/') + 1)..], x.DefaultBranch, x.Permission)).ToList()
+            : [];
 
     private async Task<GitPullInfo> MapPull(GitServer s, FakeRepo repo, FakePull p, CancellationToken ct)
     {
