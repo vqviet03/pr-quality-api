@@ -25,7 +25,7 @@
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
 | `Storage:Provider`, `Storage:LocalRoot` | Lưu artifact: `postgres` (trong DB, dùng trên Cloud Run) hoặc `local` (thư mục `Storage:LocalRoot`) |
-| `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd`, `AiModel`, `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |
+| `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd` (mặc định 5), `AiModel` (bỏ trống: mức Tiết kiệm, Haiku 5.5; đổi sau trên Portal), `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |
 | `FakeGit:Enabled`, `Seed:ManagerPassword` | **Chỉ dev** |
 
 Bí mật (OAuth client secret, webhook secret, token bot, API key AI) đặt trong **portal staff → Khóa bí mật**: được mã hóa bằng khóa Data Protection, lưu trong DB, không bao giờ hiển thị lại và được ghi nhật ký (`secret.updated`, `secret.deleted`). Biến môi trường `Secrets__<tên>` vẫn dùng được và làm giá trị dự phòng; giá trị đặt trên portal được ưu tiên.

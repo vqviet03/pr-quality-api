@@ -143,8 +143,9 @@ public static class DemoSeed
 
         ai.Providers.Add(new AiProvider { Id = Guid.NewGuid(), OrgId = OrgId, Name = "Fixture (nội bộ)", Kind = "fixture", DefaultModel = "fixture-v1", Priority = 10, Enabled = true, UpdatedAt = now,
             DataClassesJson = Json.Serialize(new[] { DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Screenshots, DataClass.Chat }) });
-        ai.Providers.Add(new AiProvider { Id = Guid.NewGuid(), OrgId = OrgId, Name = "Claude (Anthropic)", Kind = "anthropic", DefaultModel = "claude-opus-5-5", Priority = 1, ApiKeySecretRef = "anthropic-api-key",
-            Enabled = !string.IsNullOrEmpty(config["Secrets:anthropic-api-key"]), InputPricePerMTok = 4m, OutputPricePerMTok = 20m, UpdatedAt = now,
+        ai.Providers.Add(new AiProvider { Id = Guid.NewGuid(), OrgId = OrgId, Name = "Claude (Anthropic)", Kind = "anthropic", DefaultModel = ModelCatalog.DefaultModel, Priority = 1, ApiKeySecretRef = "anthropic-api-key",
+            Enabled = !string.IsNullOrEmpty(config["Secrets:anthropic-api-key"]), InputPricePerMTok = 0.10m, OutputPricePerMTok = 0.50m, UpdatedAt = now,
+            TaskModelsJson = Json.Serialize(ModelCatalog.Presets[0].TaskModels),
             DataClassesJson = Json.Serialize(new[] { DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Chat }) });
         await ai.SaveChangesAsync();
 

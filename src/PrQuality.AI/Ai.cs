@@ -40,8 +40,11 @@ public sealed class AiProvider
     public int Priority { get; set; }
     public bool Enabled { get; set; } = true;
     public string? ApiKeySecretRef { get; set; }
+    /// <summary>Fallback price for models the catalog does not list and that have no override.</summary>
     public decimal InputPricePerMTok { get; set; }
     public decimal OutputPricePerMTok { get; set; }
+    /// <summary>Price overrides per model ({model: {input, output, cacheRead}}), e.g. a company discount.</summary>
+    public string ModelPricesJson { get; set; } = "{}";
     public DateTimeOffset UpdatedAt { get; set; }
 }
 
@@ -59,6 +62,8 @@ public sealed class AgentRun
     public string? FallbackFrom { get; set; }
     public long InputTokens { get; set; }
     public long OutputTokens { get; set; }
+    public long CacheWriteTokens { get; set; }
+    public long CacheReadTokens { get; set; }
     public decimal CostUsd { get; set; }
     public string Status { get; set; } = "Running";
     public string? Error { get; set; }
@@ -82,7 +87,10 @@ public sealed class AiDbContext(DbContextOptions<AiDbContext> o) : ModuleDbConte
 }
 
 public sealed record ModelRequest(AgentRole Role, string Model, string System, string User, object? Context, int MaxTokens);
-public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens);
+public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
+{
+    public TokenUsage Usage => new(InputTokens, OutputTokens, CacheWriteTokens, CacheReadTokens);
+}
 
 public interface IModelProvider
 {
@@ -150,7 +158,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvide
             }, ct);
             if (response.StopReason == "refusal") throw new TransientAiException("Model declined the request (refusal)");
             var text = string.Concat(response.Content.Select(b => b.Value).OfType<TextBlock>().Select(t => t.Text));
-            return new ModelResponse(text, response.Usage.InputTokens, response.Usage.OutputTokens);
+            return new ModelResponse(text, response.Usage.InputTokens, response.Usage.OutputTokens, response.Usage.CacheCreationInputTokens ?? 0, response.Usage.CacheReadInputTokens ?? 0);
         }
         catch (Anthropic.Exceptions.AnthropicRateLimitException ex) { throw new TransientAiException(ex.Message); }
         catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
@@ -163,7 +171,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvide
         var key = secrets.Get(config.ApiKeySecretRef) ?? throw new TransientAiException($"Missing secret {config.ApiKeySecretRef}");
         var client = new AnthropicClient { ApiKey = key };
         var text = new System.Text.StringBuilder();
-        long input = 0, output = 0;
+        long input = 0, output = 0, cacheWrite = 0, cacheRead = 0;
         var refused = false;
         try
         {
@@ -182,7 +190,12 @@ public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvide
                     text.Append(chunk.Text);
                     await onText(chunk.Text);
                 }
-                else if (e.TryPickStart(out var start)) input = start.Message.Usage.InputTokens;
+                else if (e.TryPickStart(out var start))
+                {
+                    input = start.Message.Usage.InputTokens;
+                    cacheWrite = start.Message.Usage.CacheCreationInputTokens ?? 0;
+                    cacheRead = start.Message.Usage.CacheReadInputTokens ?? 0;
+                }
                 else if (e.TryPickDelta(out var md)) { output = md.Usage.OutputTokens; refused |= md.Delta.StopReason == "refusal"; }
             }
         }
@@ -190,7 +203,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets) : IModelProvide
         catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
         catch (HttpRequestException ex) { throw new TransientAiException(ex.Message); }
         if (refused) throw new TransientAiException("Model declined the request (refusal)");
-        return new ModelResponse(text.ToString(), input, output);
+        return new ModelResponse(text.ToString(), input, output, cacheWrite, cacheRead);
     }
 }
 
@@ -240,10 +253,12 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                     ? await impl.CompleteAsync(cfg, request, timeout.Token)
                     : await impl.StreamAsync(cfg, request, async t => { streamed = true; await onText(t); }, timeout.Token);
                 run.InputTokens = res.InputTokens; run.OutputTokens = res.OutputTokens;
-                run.CostUsd = (res.InputTokens * cfg.InputPricePerMTok + res.OutputTokens * cfg.OutputPricePerMTok) / 1_000_000m;
+                run.CacheWriteTokens = res.CacheWriteTokens; run.CacheReadTokens = res.CacheReadTokens;
+                // Priced by the model this call actually used (task models can differ from the provider's default).
+                run.CostUsd = ModelCatalog.Cost(ModelCatalog.PriceFor(cfg, model), res.Usage);
                 run.Status = "Succeeded"; run.DurationMs = sw.ElapsedMilliseconds;
                 await db.SaveChangesAsync(CancellationToken.None);
-                await usage.RecordAsync(orgId, "ai_tokens", res.InputTokens + res.OutputTokens, run.CostUsd, cfg.Name, model, repoId, run.Id, CancellationToken.None);
+                await usage.RecordAsync(orgId, "ai_tokens", res.Usage.Total, run.CostUsd, cfg.Name, model, repoId, run.Id, CancellationToken.None);
                 return new AgentResult(res.Text, run.Id, cfg.Name, model, previous is not null);
             }
             catch (Exception ex) when (ex is TransientAiException || (ex is OperationCanceledException && !ct.IsCancellationRequested))
