@@ -168,7 +168,7 @@ public static class AdminEndpoints
 }
 
 /// <summary>Applies retention policies and deletes expired artifacts (screenshots, traces, logs).</summary>
-public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, ILogger<ArtifactJanitor> log) : BackgroundService
+public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, IConfiguration config, ILogger<ArtifactJanitor> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
@@ -192,7 +192,7 @@ public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, I
                 await db.SaveChangesAsync(stop);
             }
             catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Janitor failed"); }
-            await Task.Delay(TimeSpan.FromMinutes(10), stop).ContinueWith(_ => { });
+            await Task.Delay(TimeSpan.FromMinutes(config.GetValue("Storage:JanitorMinutes", 360)), stop).ContinueWith(_ => { });
         }
     }
 }

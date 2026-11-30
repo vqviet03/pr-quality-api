@@ -131,6 +131,16 @@ WHERE ""GroupKey""={groupKey} AND ""Status"" IN ('Queued','Waiting','Running') A
         await db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE jobs.jobs SET ""Status""='Cancelled', ""LeaseToken""=NULL, ""LeaseUntil""=NULL, ""UpdatedAt""={clock.UtcNow} WHERE ""Id""={id}", ct);
 
     public Task<Job?> GetAsync(Guid id, CancellationToken ct) => db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == id, ct);
+
+    /// <summary>Earliest moment a job becomes claimable (due queued/waiting job or an expiring lease); null when the queue is idle.</summary>
+    public async Task<DateTimeOffset?> NextDueAsync(CancellationToken ct)
+    {
+        var due = await db.Jobs.AsNoTracking()
+            .Where(j => (j.Status == JobStatus.Queued || j.Status == JobStatus.Waiting) && !j.CancelRequested)
+            .MinAsync(j => (DateTimeOffset?)j.RunAfter, ct);
+        var lease = await db.Jobs.AsNoTracking().Where(j => j.Status == JobStatus.Running).MinAsync(j => j.LeaseUntil, ct);
+        return due is null ? lease : lease is null ? due : (due < lease ? due : lease);
+    }
 }
 
 public sealed class JobContext(Job job, JobQueue queue, CancellationToken ct)
@@ -168,22 +178,38 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
     {
         var lease = TimeSpan.FromSeconds(config.GetValue("Worker:LeaseSeconds", 60));
         var parallel = config.GetValue("Worker:Parallelism", 2);
+        // While the queue is idle the worker sleeps until the next due job (at most IdlePollSeconds) instead of polling,
+        // so a serverless database (e.g. Neon) can scale to zero. Jobs enqueued in this process wake it immediately.
+        var idle = TimeSpan.FromSeconds(config.GetValue("Worker:IdlePollSeconds", 60));
+        var minWait = TimeSpan.FromSeconds(2);
         var running = new List<Task>();
         while (!stop.IsCancellationRequested)
         {
             running.RemoveAll(t => t.IsCompleted);
-            Job? job = null;
-            if (running.Count < parallel)
+            if (running.Count >= parallel)
             {
-                try
-                {
-                    using var scope = scopes.CreateScope();
-                    job = await scope.ServiceProvider.GetRequiredService<JobQueue>().ClaimAsync(_id, lease, stop);
-                }
-                catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Claim failed"); }
+                await Task.WhenAny(running.Append(Task.Delay(Timeout.Infinite, stop))).ContinueWith(_ => { });
+                continue;
             }
+            Job? job = null;
+            var wait = minWait;
+            try
+            {
+                using var scope = scopes.CreateScope();
+                var queue = scope.ServiceProvider.GetRequiredService<JobQueue>();
+                job = await queue.ClaimAsync(_id, lease, stop);
+                if (job is null)
+                {
+                    var due = await queue.NextDueAsync(stop);
+                    wait = due is null ? idle : due.Value - DateTimeOffset.UtcNow;
+                    if (wait < minWait) wait = minWait;
+                    if (wait > idle) wait = idle;
+                }
+            }
+            catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Claim failed"); }
             if (job is not null) { running.Add(RunAsync(job, lease, stop)); continue; }
-            await notifier.WaitAsync("jobs", TimeSpan.FromSeconds(2), stop).ContinueWith(_ => { });
+            var wake = notifier.WaitAsync("jobs", wait, stop);
+            await (running.Count > 0 ? Task.WhenAny(running.Append(wake)) : wake).ContinueWith(_ => { });
         }
         await Task.WhenAll(running);
     }

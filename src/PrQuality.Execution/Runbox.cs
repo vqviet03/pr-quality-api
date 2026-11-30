@@ -239,7 +239,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
 }
 
 /// <summary>Reclaims sessions whose 20-minute lifetime ended or whose client stopped sending heartbeats.</summary>
-public sealed class RunboxReaper(IServiceScopeFactory scopes, IConfiguration config, IClock clock, ILogger<RunboxReaper> log) : BackgroundService
+public sealed class RunboxReaper(IServiceScopeFactory scopes, RunboxLive live, IConfiguration config, IClock clock, ILogger<RunboxReaper> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
@@ -259,8 +259,18 @@ public sealed class RunboxReaper(IServiceScopeFactory scopes, IConfiguration con
         }
         catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Startup cleanup failed"); }
 
+        // Sessions run in this process: with none live, check the database only occasionally (idle database can sleep).
+        var idleCheck = TimeSpan.FromMinutes(config.GetValue("Runbox:IdleCheckMinutes", 30));
+        var lastCheck = clock.UtcNow;
+        var tick = TimeSpan.FromSeconds(config.GetValue("Runbox:ReaperSeconds", 5));
         while (!stop.IsCancellationRequested)
         {
+            if (live.Sessions.IsEmpty && clock.UtcNow - lastCheck < idleCheck)
+            {
+                await Task.Delay(tick, stop).ContinueWith(_ => { });
+                continue;
+            }
+            lastCheck = clock.UtcNow;
             try
             {
                 using var scope = scopes.CreateScope();
@@ -272,7 +282,7 @@ public sealed class RunboxReaper(IServiceScopeFactory scopes, IConfiguration con
                 foreach (var s in due) await engine.StopAsync(s.Id, s.ExpiresAt < now ? "expired" : "heartbeat_lost");
             }
             catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Reaper failed"); }
-            await Task.Delay(TimeSpan.FromSeconds(config.GetValue("Runbox:ReaperSeconds", 5)), stop).ContinueWith(_ => { });
+            await Task.Delay(tick, stop).ContinueWith(_ => { });
         }
     }
 }
