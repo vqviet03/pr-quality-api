@@ -5,25 +5,59 @@ using PrQuality.Shared;
 
 namespace PrQuality.Projects;
 
-public enum RepoAction { Read, Operate, EditCode, Publish, Configure }
+public enum RepoAction { Read, Operate, EditCode, Publish, Configure, Comment, AiChat, AiEdit, Accept, ManageRoles, Trigger }
 
-public sealed record RepoAccess(Repository Repo, GitServer Server, GitIdentity? Identity, string? GitPermission, HashSet<string> AppPermissions)
+/// <summary>What someone may do in one repository. Repository admins give these through roles; nobody exceeds their Git permission.</summary>
+public static class RepoActions
+{
+    public const string Read = "read", Comment = "comment", AiChat = "ai_chat", Trigger = "trigger", Runbox = "runbox", AiEdit = "ai_edit",
+        EditCode = "edit_code", Accept = "accept", Publish = "publish", Configure = "configure", ManageRoles = "manage_roles";
+    public static readonly string[] All = [Read, Comment, AiChat, Trigger, Runbox, AiEdit, EditCode, Accept, Publish, Configure, ManageRoles];
+    /// <summary>Allowed with Git read access only: following and discussing.</summary>
+    public static readonly string[] ReadLevel = [Read, Comment, AiChat];
+    /// <summary>Need Git admin on the repository.</summary>
+    public static readonly string[] AdminLevel = [Configure, ManageRoles];
+
+    /// <summary>The most a Git permission allows, whatever role is assigned.</summary>
+    public static HashSet<string> Ceiling(string? git) => git switch
+    {
+        "admin" => [.. All],
+        "write" => [.. All.Except(AdminLevel)],
+        "read" => [.. ReadLevel],
+        _ => [],
+    };
+}
+
+/// <param name="Assigned">Actions from repository roles given to this user (directly or through a group); null when none is given,
+/// then the defaults of the user's Git permission apply.</param>
+public sealed record RepoAccess(Repository Repo, GitServer Server, GitIdentity? Identity, string? GitPermission, HashSet<string> AppPermissions, HashSet<string>? Assigned = null)
 {
     public bool CanRead => GitPermission is "read" or "write" or "admin";
     public bool CanWriteGit => GitPermission is "write" or "admin";
     public string State => Identity is null ? "git_unlinked" : !CanRead ? "denied" : CanWriteGit ? "operate" : "read_only";
     public GitRepoRef Ref => new(Repo.Owner, Repo.Name);
+    /// <summary>"roles" when repository roles decide, "git" when the defaults of the Git permission do.</summary>
+    public string Source => Assigned is null ? "git" : "roles";
 
     public IEnumerable<string> Actions()
     {
-        if (!CanRead) yield break;
-        yield return "read";
-        if (CanWriteGit && AppPermissions.Contains(Permissions.RunboxOpen)) yield return "runbox";
-        if (CanWriteGit && AppPermissions.Contains(Permissions.ReviewTrigger)) yield return "trigger";
-        // Editing a solution's code (by hand or with AI). A solution is always limited to its repository, so there is no scope step.
-        if (CanWriteGit && AppPermissions.Contains(Permissions.FixScope)) yield return "edit_code";
-        if (CanWriteGit && AppPermissions.Contains(Permissions.FixPublish)) yield return "publish";
-        if (GitPermission == "admin" && AppPermissions.Contains(Permissions.ProjectSettings)) yield return "configure";
+        if (!CanRead) return [];
+        var ceiling = RepoActions.Ceiling(GitPermission);
+        HashSet<string> result;
+        if (Assigned is not null) result = [.. Assigned.Where(ceiling.Contains), RepoActions.Read];
+        else
+        {
+            // Not assigned: what the Git permission (and the organization's role) allows.
+            result = [.. RepoActions.ReadLevel];
+            if (CanWriteGit && AppPermissions.Contains(Permissions.RunboxOpen)) { result.Add(RepoActions.Runbox); result.Add(RepoActions.AiEdit); result.Add(RepoActions.Accept); }
+            if (CanWriteGit && AppPermissions.Contains(Permissions.ReviewTrigger)) result.Add(RepoActions.Trigger);
+            if (CanWriteGit && AppPermissions.Contains(Permissions.FixScope)) result.Add(RepoActions.EditCode);
+            if (CanWriteGit && AppPermissions.Contains(Permissions.FixPublish)) result.Add(RepoActions.Publish);
+            if (GitPermission == "admin" && AppPermissions.Contains(Permissions.ProjectSettings)) result.Add(RepoActions.Configure);
+        }
+        // Git admins of the repository always manage its roles (nobody can lock them out).
+        if (GitPermission == "admin") result.Add(RepoActions.ManageRoles);
+        return RepoActions.All.Where(result.Contains);
     }
 }
 
@@ -51,7 +85,20 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
             try { perm = await HostFor(server).GetPermissionAsync(server, identity, new GitRepoRef(repo.Owner, repo.Name), ct); }
             catch (AppException) { perm = null; }
         }
-        return _cache[repoId] = new RepoAccess(repo, server, identity, perm, await policy.PermissionsAsync(ct));
+        return _cache[repoId] = new RepoAccess(repo, server, identity, perm, await policy.PermissionsAsync(ct), await AssignedAsync(repo.Id, ct));
+    }
+
+    /// <summary>Actions of the repository roles given to the current user, directly or through a group; null when none is given.</summary>
+    private async Task<HashSet<string>?> AssignedAsync(Guid repoId, CancellationToken ct)
+    {
+        var assignments = await db.RoleAssignments.AsNoTracking().Where(x => x.RepoId == repoId).ToListAsync(ct);
+        if (assignments.Count == 0) return null;
+        var groups = (await db.RepoGroups.AsNoTracking().Where(g => g.RepoId == repoId).ToListAsync(ct))
+            .Where(g => Json.Deserialize(g.MembersJson, new List<Guid>()).Contains(user.UserId)).Select(g => g.Id).ToHashSet();
+        var roleIds = assignments.Where(x => (x.SubjectKind == "user" && x.SubjectId == user.UserId) || (x.SubjectKind == "group" && groups.Contains(x.SubjectId))).Select(x => x.RoleId).ToList();
+        if (roleIds.Count == 0) return null;
+        var roles = await db.RepoRoles.AsNoTracking().Where(r => roleIds.Contains(r.Id)).ToListAsync(ct);
+        return roles.SelectMany(r => Json.Deserialize(r.ActionsJson, Array.Empty<string>())).ToHashSet();
     }
 
     /// <summary>Throws the same "not found or forbidden" for missing and denied, and git_identity_required without any repo detail.</summary>
@@ -64,10 +111,16 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
         var needed = action switch
         {
             RepoAction.Read => null,
-            RepoAction.Operate => "runbox",
-            RepoAction.EditCode => "edit_code",
-            RepoAction.Publish => "publish",
-            RepoAction.Configure => "configure",
+            RepoAction.Operate => RepoActions.Runbox,
+            RepoAction.EditCode => RepoActions.EditCode,
+            RepoAction.Publish => RepoActions.Publish,
+            RepoAction.Configure => RepoActions.Configure,
+            RepoAction.Comment => RepoActions.Comment,
+            RepoAction.AiChat => RepoActions.AiChat,
+            RepoAction.AiEdit => RepoActions.AiEdit,
+            RepoAction.Accept => RepoActions.Accept,
+            RepoAction.ManageRoles => RepoActions.ManageRoles,
+            RepoAction.Trigger => RepoActions.Trigger,
             _ => "x",
         };
         if (needed is not null && !a.Actions().Contains(needed))
@@ -75,7 +128,13 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
             {
                 RepoAction.Configure => "Cần quyền admin trên repository và quyền cấu hình dự án.",
                 RepoAction.Publish => "Cần quyền ghi Git hiện hành và quyền duyệt ghi Git.",
-                RepoAction.EditCode => "Cần quyền ghi Git và quyền sửa code.",
+                RepoAction.EditCode => "Cần quyền sửa code trong repository này.",
+                RepoAction.Comment => "Cần quyền bình luận trong repository này.",
+                RepoAction.AiChat => "Cần quyền hỏi AI trong repository này.",
+                RepoAction.AiEdit => "Cần quyền dùng AI để sửa code trong repository này.",
+                RepoAction.Accept => "Cần quyền chấp nhận giải pháp trong repository này.",
+                RepoAction.ManageRoles => "Chỉ admin của repository mới quản lý được phân quyền.",
+                RepoAction.Trigger => "Cần quyền kích hoạt review trong repository này.",
                 _ => "Cần quyền ghi Git và quyền mở Runbox.",
             });
         return a;

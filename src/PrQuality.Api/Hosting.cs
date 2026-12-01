@@ -162,6 +162,7 @@ public static class Hosting
         app.MapHealthChecks("/healthz");
         app.MapAccess();
         app.MapProjects();
+        app.MapRepoRoles();
         app.MapExecution();
         app.MapReview();
         app.MapFixes();

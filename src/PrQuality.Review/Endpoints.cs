@@ -335,7 +335,7 @@ public static class ReviewEndpoints
         {
             if (string.IsNullOrWhiteSpace(req.Text) || req.Text.Length > 4000) throw AppException.BadRequest("invalid_message", "Câu hỏi trống hoặc quá dài.");
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
-            var (_, a) = await LoadPr(f.PrId, projects, auth);
+            var (_, a) = await LoadPr(f.PrId, projects, auth, RepoAction.AiChat);
             var reply = await StartAnswer(db, jobs, clock, user, a.Repo.OrgId, a.Repo.Id, "finding", id, req.Text, new AgentAnswerPayload { FindingId = id });
             return Results.Json(new { data = new { messageId = reply.Id, status = reply.Status } }, statusCode: StatusCodes.Status202Accepted);
         });
@@ -345,7 +345,8 @@ public static class ReviewEndpoints
         {
             if (string.IsNullOrWhiteSpace(req.Text) || req.Text.Length > 4000) throw AppException.BadRequest("invalid_message", "Câu hỏi trống hoặc quá dài.");
             var readable = await auth.ReadableAsync();
-            var scope = readable.Where(a => req.RepoId is null || a.Repo.Id == req.RepoId).ToList();
+            // Only repositories where the asker may ask the AI.
+            var scope = readable.Where(a => (req.RepoId is null || a.Repo.Id == req.RepoId) && a.Actions().Contains(RepoActions.AiChat)).ToList();
             if (scope.Count == 0) throw AppException.NotFoundOrForbidden("dự án");
             var reply = await StartAnswer(db, jobs, clock, user, scope[0].Repo.OrgId, req.RepoId, "ask", null, req.Text,
                 new AgentAnswerPayload { RepoIds = scope.Select(a => a.Repo.Id).ToList() });
