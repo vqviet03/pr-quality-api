@@ -20,6 +20,8 @@ public class CostSavingTests(ApiFactory f) : IClassFixture<ApiFactory>
     [InlineData("src/app.ts", false)]
     [InlineData("src/distance.ts", false)]
     [InlineData("docs/build-notes.md", false)]
+    [InlineData("bin/cli.js", false)]
+    [InlineData("build/webpack.config.js", false)]
     public void Noise_files_are_not_fetched_for_review(string path, bool noise) => Assert.Equal(noise, ReviewNoise.IsNoise(path));
 
     [Fact]
@@ -35,6 +37,13 @@ public class CostSavingTests(ApiFactory f) : IClassFixture<ApiFactory>
     [InlineData("x\ny\n", "")]        // empty
     public void Edits_that_do_not_match_exactly_once_are_not_applied(string current, string find) =>
         Assert.Null(FixService.ApplyEdits(current, new FixChange("f.txt", null, [new FixEdit(find, "q")])));
+
+    [Fact]
+    public void Edits_match_files_with_windows_line_endings()
+    {
+        var after = FixService.ApplyEdits("a\r\nb\r\nc\r\n", new FixChange("f.txt", null, [new FixEdit("a\nb\n", "a\nB\n")]));
+        Assert.Equal("a\r\nB\r\nc\r\n", after);
+    }
 
     [Fact]
     public void Whole_file_is_used_for_a_new_file_and_edits_need_an_existing_file()

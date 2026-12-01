@@ -60,6 +60,7 @@ Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log v�
   - Giới hạn CPU đủ cho bước cài thư viện và dev server chạy 1 giờ.
 - **Cache thư viện:**
   - Lưu theo lockfile trên runner (`Runner:CacheEntries`, mặc định 2; không lưu cây phụ thuộc lớn hơn `Runner:CacheMaxMb`, mặc định 300 MB, vì ổ của runner trên Cloud Run là bộ nhớ).
+  - Lỗi của chính máy chạy khi cài (npm `Exit handler never called`, hết bộ nhớ, hết đĩa, hết số file, mã thoát 137) được thử lại một lần rồi báo là lỗi hạ tầng runner, không gọi AI. Lỗi mạng (`ECONNRESET`, `ETIMEDOUT`…) cũng được thử lại một lần, nhưng nếu vẫn lỗi thì AI vẫn chẩn đoán, vì có thể do chính dự án tải thêm thứ gì đó khi cài. Phần cuối log debug của npm được đưa vào log khi cài lỗi.
   - Trên Cloud Run, cache mất khi instance về 0. Lần đầu sau đó sẽ cài lại.
 - **Giới hạn hiện tại:**
   - Runner chỉ có Node.js. Dự án cần .NET, Python, Docker hoặc database thật sẽ được AI báo là "chưa chạy được".

@@ -24,29 +24,35 @@ public sealed record BootResult(bool Ok, string Step, string Message, string Log
 /// <summary>Recognises failures of the machine a command ran on rather than of the repository: the model cannot repair those.</summary>
 public static class InfraFailure
 {
-    private static readonly (string Pattern, string Reason)[] Signs =
+    /// <summary>Failures of the machine itself: the profile cannot change them, so the model is not asked.</summary>
+    private static readonly (string Pattern, string Reason)[] Machine =
     [
-        ("Exit handler never called", "npm dừng đột ngột (thường do thiếu bộ nhớ hoặc mất kết nối tới registry)"),
+        ("Exit handler never called", "npm dừng đột ngột (thường do thiếu bộ nhớ)"),
         ("JavaScript heap out of memory", "Node hết bộ nhớ"),
         ("Cannot allocate memory", "Runner hết bộ nhớ"),
         ("ENOMEM", "Runner hết bộ nhớ"),
         ("ENOSPC", "Runner hết dung lượng đĩa"),
         ("EMFILE", "Runner hết số file được mở"),
-        ("ECONNRESET", "Kết nối tới registry bị ngắt"),
-        ("ETIMEDOUT", "Kết nối tới registry quá thời gian"),
-        ("EAI_AGAIN", "Runner không phân giải được tên miền registry"),
-        ("socket hang up", "Kết nối tới registry bị ngắt"),
-        ("network aborted", "Kết nối tới registry bị ngắt"),
     ];
 
-    /// <summary>The reason when the output (or an exit code 137/139, i.e. killed for memory) shows a machine failure, otherwise null.</summary>
+    /// <summary>
+    /// Network errors: often a passing glitch (worth one retry), but they can also come from the project itself, e.g. an install
+    /// script downloading a browser, which the model can fix in the profile. So they are retried, never reported as the machine's fault.
+    /// </summary>
+    private static readonly string[] Network = ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "socket hang up", "network aborted"];
+
+    /// <summary>The reason when the output (or exit code 137, killed for memory) shows the machine failed, otherwise null.</summary>
     public static string? Detect(int exitCode, string output)
     {
-        if (exitCode is 137 or 139) return "Tiến trình bị hệ điều hành dừng (thường do thiếu bộ nhớ)";
-        foreach (var (pattern, reason) in Signs)
+        if (exitCode == 137) return "Tiến trình bị hệ điều hành dừng (thường do thiếu bộ nhớ)";
+        foreach (var (pattern, reason) in Machine)
             if (output.Contains(pattern, StringComparison.Ordinal)) return reason;
         return null;
     }
+
+    /// <summary>A failure worth retrying once as it is: the machine failed, or the network had a glitch.</summary>
+    public static string? Transient(int exitCode, string output) =>
+        Detect(exitCode, output) ?? (Network.FirstOrDefault(n => output.Contains(n, StringComparison.Ordinal)) is { } n ? $"Lỗi mạng khi cài ({n})" : null);
 }
 
 /// <summary>What the environment agent decided about a failed start.</summary>
@@ -164,7 +170,7 @@ public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
                 var r = await runner.ExecAsync(ws, install, installRc, Out("install"), ct);
                 string? infra = null;
                 // A failure of the machine (memory, network) is retried once as it is; asking the model about it never helps.
-                if (r.ExitCode != 0 && !r.TimedOut && InfraFailure.Detect(r.ExitCode, r.Stdout + r.Stderr) is { } first)
+                if (r.ExitCode != 0 && !r.TimedOut && InfraFailure.Transient(r.ExitCode, r.Stdout + r.Stderr) is { } first)
                 {
                     Keep($"[install] {first}; thử lại một lần");
                     await onOutput("install", "stderr", $"{first}. Đang thử lại một lần (không cần AI).");

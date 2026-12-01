@@ -178,15 +178,16 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
     /// <summary>AI:AnthropicBaseUrl routes calls through a company gateway or proxy; default is the Anthropic API.</summary>
     /// <summary>
     /// One client per key and address, kept for the life of the process: a new client per call opened a new connection (and TLS
-    /// handshake) for every call and every tool turn. The SDK does not retry (MaxRetries 0): AgentRunner falls back to the next
-    /// provider and the job queue retries with backoff, so a retry inside the SDK would only repeat a paid call a third time.
+    /// handshake) for every call and every tool turn. The SDK retries once (default was twice): a brief overload or rate limit
+    /// is absorbed here, which matters for answers that are not retried by the job queue (chat, explanations); beyond that
+    /// AgentRunner falls back to the next provider and review jobs retry with backoff.
     /// </summary>
     private AnthropicClient Client(string key)
     {
         var url = config["AI:AnthropicBaseUrl"] is { Length: > 0 } u ? u : null;
         return Clients.GetOrAdd((key, url), k => k.Url is null
-            ? new AnthropicClient { ApiKey = k.Key, MaxRetries = 0 }
-            : new AnthropicClient { ApiKey = k.Key, BaseUrl = k.Url, MaxRetries = 0 });
+            ? new AnthropicClient { ApiKey = k.Key, MaxRetries = 1 }
+            : new AnthropicClient { ApiKey = k.Key, BaseUrl = k.Url, MaxRetries = 1 });
     }
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Key, string? Url), AnthropicClient> Clients = new();
 

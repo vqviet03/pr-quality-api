@@ -169,9 +169,13 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
         foreach (var e in c.Edits)
         {
             if (string.IsNullOrEmpty(e.Find)) return null;
-            var at = text.IndexOf(e.Find, StringComparison.Ordinal);
-            if (at < 0 || text.IndexOf(e.Find, at + e.Find.Length, StringComparison.Ordinal) >= 0) return null;
-            text = string.Concat(text.AsSpan(0, at), e.Replace ?? "", text.AsSpan(at + e.Find.Length));
+            var (find, replace) = (e.Find, e.Replace ?? "");
+            // Models write \n; a file with Windows line endings stores \r\n.
+            if (!text.Contains(find, StringComparison.Ordinal) && text.Contains("\r\n", StringComparison.Ordinal) && !find.Contains('\r'))
+                (find, replace) = (find.Replace("\n", "\r\n"), replace.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+            var at = text.IndexOf(find, StringComparison.Ordinal);
+            if (at < 0 || text.IndexOf(find, at + find.Length, StringComparison.Ordinal) >= 0) return null;
+            text = string.Concat(text.AsSpan(0, at), replace, text.AsSpan(at + find.Length));
         }
         return text;
     }

@@ -180,11 +180,18 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
     [Theory]
     [InlineData(1, "npm error Exit handler never called!", true)]
     [InlineData(137, "", true)]
-    [InlineData(1, "npm error code ECONNRESET", true)]
+    [InlineData(1, "npm error code ECONNRESET", false)]   // retried once, but may be the project's own download: the model still looks
     [InlineData(1, "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/nope", false)]
     [InlineData(1, "SyntaxError: Unexpected token", false)]
     public void Machine_failures_are_told_apart_from_repository_failures(int exitCode, string output, bool infrastructure) =>
         Assert.Equal(infrastructure, InfraFailure.Detect(exitCode, output) is not null);
+
+    [Theory]
+    [InlineData("npm error code ECONNRESET", true)]
+    [InlineData("npm error Exit handler never called!", true)]
+    [InlineData("npm error code E404", false)]
+    public void Network_glitches_and_machine_failures_are_retried_once(string output, bool retried) =>
+        Assert.Equal(retried, InfraFailure.Transient(1, output) is not null);
 
     [Fact]
     public async Task Tcp_apps_reach_their_mocks_and_dependency_installs_are_reused()
