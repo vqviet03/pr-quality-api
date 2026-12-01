@@ -142,11 +142,16 @@ for _ in $(seq 1 60); do
   sleep 10
 done
 [ "${READY:-}" = 1 ] || { echo "VM did not become ready; check: gcloud compute instances get-serial-port-output $NAME --zone $ZONE" >&2; exit 1; }
-HOSTKEYS=$(grep -h "$IP" "$KNOWN")
+# ssh-keygen -F also matches hashed entries (Cloud Shell hashes known_hosts), which a plain grep for the IP misses.
+HOSTKEYS=$(ssh-keygen -F "$IP" -f "$KNOWN" | grep -v '^#' || true)
+[ -n "$HOSTKEYS" ] || { echo "No host key for $IP in $KNOWN; remove the file and run this script again." >&2; exit 1; }
 
 echo
 echo "VM ready at $IP"
 VARS=(GCP_PROJECT="$PROJECT" GCP_REGION="$REGION" GCP_WIF_PROVIDER="$WIF_PROVIDER" GCP_DEPLOY_SA="$DEPLOY_SA" GCP_RUNNER_SA="$RUNNER_SA" GCP_VM_SA="$VM_SA")
+if ! command -v gh >/dev/null || ! gh auth status >/dev/null 2>&1; then
+  echo "› GitHub CLI is not signed in: the values below are NOT set on $REPO yet (or run 'gh auth login' and this script again)."
+fi
 if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
   echo "› Setting GitHub secrets and variables on $REPO"
   gh secret set VM_HOST -R "$REPO" -b "$IP"
