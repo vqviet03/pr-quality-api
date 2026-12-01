@@ -363,6 +363,8 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         // Nothing to choose from, or every criterion already has a verdict: the planner has nothing to decide.
         if (scenarios.Count == 0 || reqs.All(r => r.Status != CriterionStatus.Unverified))
         {
+            foreach (var r in reqs.Where(r => r.Status == CriterionStatus.Unverified && string.IsNullOrEmpty(r.Rationale)))
+                r.Rationale = "Repository chưa bật kịch bản kiểm chứng nào nên tiêu chí này chưa được chạy thử.";
             run.PlanJson = "[]";
             cp.Step = "publish";
             await db.SaveChangesAsync(ct);
@@ -480,7 +482,8 @@ public static class ReviewNoise
 {
     private static readonly string[] Names = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "composer.lock", "Gemfile.lock", "poetry.lock", "Cargo.lock", "go.sum", "packages.lock.json"];
     private static readonly string[] Extensions = [".min.js", ".min.css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".woff", ".woff2", ".ttf", ".eot", ".zip", ".gz", ".jar", ".dll", ".exe", ".mp4", ".mov"];
-    private static readonly string[] Folders = ["node_modules/", "dist/", "build/", "bin/", "obj/", "vendor/", ".next/", "coverage/"];
+    // Only folders that are always generated: "bin/", "build/" or "vendor/" can hold real source in some projects, so they are reviewed.
+    private static readonly string[] Folders = ["node_modules/", "dist/", ".next/", "coverage/"];
 
     public static bool IsNoise(string path)
     {

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -177,14 +178,53 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal(before, await ai.AgentRuns.CountAsync(r => r.Role == "runbox_env"));   // no model call
     }
 
+    [Fact]
+    public async Task A_long_install_reports_progress_and_a_failed_install_shows_the_end_of_the_npm_log()
+    {
+        using var scope = f.Services.CreateScope();
+        var runner = scope.ServiceProvider.GetRequiredService<IRunner>();
+        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Runbox:ProgressSeconds"] = "1" }).Build();
+        var booter = new RunboxBooter(runner, config, Microsoft.Extensions.Logging.Abstractions.NullLogger<RunboxBooter>.Instance);
+        await runner.PrepareAsync("envtest-progress", new Dictionary<string, string> { ["package.json"] = "{}" }, default);
+        // An install that is quiet for a while, leaves npm's debug log behind (as npm does) and then fails.
+        var rc = new RuntimeConfig
+        {
+            StartCommand = "node server.js",
+            InstallCommand = "mkdir -p \"$HOME/.npm/_logs\" && echo '17 http fetch GET 200 https://registry.npmjs.org/left-pad 12ms' > \"$HOME/.npm/_logs/x-debug-0.log\" && sleep 3 && echo 'npm error code E404' >&2 && exit 1",
+        };
+        var lines = new List<(string Source, string Stream, string Text)>();
+        var result = await booter.BootAsync("envtest-progress", rc, (src, stream, text) => { lock (lines) lines.Add((src, stream, text)); return Task.CompletedTask; }, default);
+        await runner.DestroyAsync("envtest-progress", default);
+
+        Assert.False(result.Ok);
+        var progress = lines.Where(l => l.Source == "install" && l.Text.StartsWith("Đang cài thư viện…")).ToList();
+        Assert.NotEmpty(progress);
+        Assert.Contains(progress, l => l.Text.Contains("npm: http fetch GET 200 https://registry.npmjs.org/left-pad"));
+        Assert.Contains(lines, l => l.Source == "npm-log" && l.Text.Contains("left-pad"));
+    }
+
+    [Theory]
+    [InlineData("mem 1717986918 2147483648\nnpm 42 http fetch GET 200 https://registry.npmjs.org/react 80ms", "Đang cài… 30 giây · RAM runner 1.6/2.0 GiB (80%) · npm: http fetch GET 200 https://registry.npmjs.org/react 80ms")]
+    [InlineData("mem  \n", "Đang cài… 30 giây")]
+    [InlineData("", "Đang cài… 30 giây")]
+    public void Progress_lines_show_time_memory_and_npm_activity(string probe, string expected) =>
+        Assert.Equal(expected, RunboxBooter.ProgressLine("Đang cài", TimeSpan.FromSeconds(30), probe));
+
     [Theory]
     [InlineData(1, "npm error Exit handler never called!", true)]
     [InlineData(137, "", true)]
-    [InlineData(1, "npm error code ECONNRESET", true)]
+    [InlineData(1, "npm error code ECONNRESET", false)]   // retried once, but may be the project's own download: the model still looks
     [InlineData(1, "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/nope", false)]
     [InlineData(1, "SyntaxError: Unexpected token", false)]
     public void Machine_failures_are_told_apart_from_repository_failures(int exitCode, string output, bool infrastructure) =>
         Assert.Equal(infrastructure, InfraFailure.Detect(exitCode, output) is not null);
+
+    [Theory]
+    [InlineData("npm error code ECONNRESET", true)]
+    [InlineData("npm error Exit handler never called!", true)]
+    [InlineData("npm error code E404", false)]
+    public void Network_glitches_and_machine_failures_are_retried_once(string output, bool retried) =>
+        Assert.Equal(retried, InfraFailure.Transient(1, output) is not null);
 
     [Fact]
     public async Task Tcp_apps_reach_their_mocks_and_dependency_installs_are_reused()

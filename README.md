@@ -45,7 +45,7 @@ cd src/PrQuality.Api && dotnet run           # http://localhost:5080, môi trư�
 
 **Triển khai production (Neon làm database):** [VM e2-micro + runner trên Cloud Run](docs/deploy-vm.md) (khuyên dùng, nằm trong gói miễn phí, tự deploy khi merge) hoặc [mọi thứ trong một Cloud Run service](docs/deploy-cloud-run.md).
 
-Dockerfile có 3 target: `api` (API + Portal + worker, không trình duyệt), `runner` (runner service có Node, Chromium và công cụ sandbox), `allinone` (mặc định: cả hai trong một container).
+Dockerfile có 3 target: `api` (API + worker, không có Portal hay trình duyệt; Portal deploy riêng trên Vercel), `runner` (runner service có Node, Chromium và công cụ sandbox), `allinone` (mặc định: cả hai trong một container).
 
 `appsettings.Development.json` chỉ chứa giá trị **dev-only** (máy chủ Git giả lập, secret webhook giả, mật khẩu seed). Production: xem `.env.example` (mọi bí mật qua kho bí mật / biến môi trường; DB chỉ lưu *tên* secret).
 

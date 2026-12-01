@@ -15,6 +15,9 @@ using PrQuality.Shared.Text;
 
 namespace PrQuality.Execution;
 
+/// <summary>The app did not start; the reason was already sent as an env.code_error or env.unresolved event.</summary>
+public sealed class RunboxBootFailed(string message) : InvalidOperationException(message);
+
 public static class Channels { public const string Chat = "chat", Activity = "activity", Env = "env"; }
 
 /// <summary>Appends ordered events (seq per session) and wakes SSE tails. Safe to call from any thread.</summary>
@@ -195,7 +198,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         {
             log.LogWarning(ex, "Runbox {Id} failed to start", sessionId);
             await SetStatus(sessionId, "Failed");
-            await events.AppendAsync(sessionId, Channels.Env, "env.failed", new { message = ex.Message });
+            // A failed boot already reported its reason (code error or unresolved environment) one line above: do not repeat it.
+            await events.AppendAsync(sessionId, Channels.Env, "env.failed", new { message = ex is RunboxBootFailed ? "Không khởi động được ứng dụng (lý do ở dòng phía trên)." : ex.Message });
         }
         finally { st.Gate.Release(); }
     }
@@ -217,7 +221,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             sp.GetRequiredService<IConfiguration>().GetValue("Runbox:MaxRepairs", 2), CancellationToken.None, draft);
         st.Config = outcome.Config;
         st.AppStarted = true;
-        if (!outcome.Ok) throw new InvalidOperationException(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message);
+        if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message);
         await SetStatus(sessionId, "Ready");
         await events.AppendAsync(sessionId, Channels.Env, "env.ready", new { message = outcome.Last.UsedCache ? "Readiness đạt · dùng lại thư viện đã cài" : "Readiness đạt", readinessPath = st.Config.ReadinessPath });
         if (Json.Deserialize(session.GuideJson, new RunboxGuide()).Status == "pending") _ = Task.Run(() => GuideAsync(sessionId));
