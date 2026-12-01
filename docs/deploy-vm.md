@@ -109,6 +109,14 @@ App__WebhookBaseUrl=https://api-cqe.eeslern.com
 - **Địa chỉ API** chỉ trả `/v1/*` và `/healthz`. Webhook mà app cài lên GitHub dùng địa chỉ này.
 - **Ẩn IP:** cả hai bản ghi A đều trả IP của VM, nên ai tra DNS cũng thấy. Muốn ẩn IP, chuyển DNS của domain sang Cloudflare và bật proxy (biểu tượng đám mây màu cam) cho cả hai bản ghi. Sau đó giới hạn firewall cổng 80/443 chỉ cho dải IP của Cloudflare.
 
+**Web trên Vercel (tùy chọn):** VM chỉ chạy API, còn Portal nằm trên Vercel. Repo `pr-quality-web` có sẵn `vercel.json`: Vercel build Portal và chuyển tiếp `/v1/*` sang `https://api-cqe.eeslern.com`.
+- **DNS:** `cqe` là **CNAME** tới `cname.vercel-dns.com` (hoặc theo giá trị Vercel hiển thị khi thêm domain). `api-cqe` là **A** tới IP của VM.
+- **`PRQ_ENV_FILE`:** bỏ dòng `PRQ_DOMAIN`. Giữ `PRQ_API_DOMAIN=api-cqe.eeslern.com`, `App__PublicApiUrl=https://cqe.eeslern.com`, `App__FrontendUrl=https://cqe.eeslern.com` và `App__WebhookBaseUrl=https://api-cqe.eeslern.com`.
+- **Callback OAuth** vẫn là `https://cqe.eeslern.com/v1/auth/github/callback`. Vercel chuyển nó vào API. Với trình duyệt, cookie đăng nhập và luồng realtime vẫn cùng một nguồn.
+- **Luồng realtime:** Vercel có thể cắt kết nối giữ lâu. Portal tự kết nối lại và nhận tiếp từ sự kiện cuối, nên không mất thông báo.
+- **IP của VM:** trình duyệt không bao giờ gọi thẳng VM. Tuy vậy bản ghi `api-cqe` vẫn công khai IP. Muốn ẩn hẳn IP, xem ghi chú Cloudflare ở trên.
+- **Gói Hobby:** Vercel chỉ cho phép dùng gói Hobby cho mục đích phi thương mại. Dùng trong công ty thì cần gói Pro.
+
 ## 4. Cấu hình trên GitHub
 
 `pr-quality-api` → **Settings → Secrets and variables → Actions**:
