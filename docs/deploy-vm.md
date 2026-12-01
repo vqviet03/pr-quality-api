@@ -125,6 +125,7 @@ App__WebhookBaseUrl=https://api-cqe.eeslern.com
 |---|---|---|
 | Secret + Variable | Các giá trị ở bước 3 | Script đã tự đặt nếu `gh` đăng nhập |
 | Secret | `PRQ_ENV_FILE` | Toàn bộ nội dung cấu hình: chép [`deploy/vm/env.example`](../deploy/vm/env.example), điền domain, 4 chuỗi Neon, GitHub OAuth, Anthropic key, `Bootstrap__*` |
+| Secret | `WEB_REPO_TOKEN` | Fine-grained token chỉ cho repo `pr-quality-web`, quyền **Contents: Read-only**. Cần vì `pr-quality-web` là private: CI và deploy checkout Portal bằng token này để build vào image. Thiếu thì job build image và deploy dừng với thông báo rõ ràng. |
 | Variable | `DEPLOY_ENABLED` | `true`: bật bước deploy. Khi chưa có biến này, workflow chỉ chạy test. |
 
 `pr-quality-web` → **Settings → Secrets and variables → Actions**:

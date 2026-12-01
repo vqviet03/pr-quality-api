@@ -60,11 +60,17 @@ jobs:
           [ -z "$missing" ] || { echo "::error::Missing secrets/variables:$missing (run deploy/vm/gcp-create.sh, see docs/deploy-vm.md)"; exit 1; }
 
       - uses: actions/checkout@v5
+      - name: Web repository access
+        env: { TOKEN: "${{ secrets.WEB_REPO_TOKEN }}" }
+        run: |
+          # pr-quality-web is private: the default token of this repository cannot read it.
+          [ -n "$TOKEN" ] || { echo "::error::Secret WEB_REPO_TOKEN is missing: a fine-grained token with Contents read-only on vqviet03/pr-quality-web (see docs/deploy-vm.md)"; exit 1; }
       - uses: actions/checkout@v5
         with:
           repository: vqviet03/pr-quality-web
           ref: main
           path: web
+          token: ${{ secrets.WEB_REPO_TOKEN }}
 
       - name: Release id
         id: rel
