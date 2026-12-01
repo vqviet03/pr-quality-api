@@ -60,6 +60,7 @@ public class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["Runbox:HeartbeatGraceSeconds"] = "6",
             ["Runbox:ReaperSeconds"] = "1",
             ["Review:CiWaitMinutes"] = "1",
+            ["Review:DebounceSeconds"] = "0",
         };
         if (RemoteRunner)
         {

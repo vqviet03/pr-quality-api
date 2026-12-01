@@ -66,7 +66,7 @@ Cập nhật theo nội dung file: job `code.index` so mã nội dung (blob sha)
 - khi có push lên nhánh chính (webhook `push`);
 - khi review thấy chỉ mục cũ.
 
-Lần review đầu chờ chỉ mục tối đa `Code:WaitMinutes` (5 phút). Các lần sau dùng chỉ mục hoàn chỉnh gần nhất trong lúc chỉ mục mới đang được cập nhật.
+Lần review đầu chờ chỉ mục tối đa `Code:WaitMinutes` (5 phút). Khi chờ, job thức dậy mỗi `Code:WaitPollSeconds` (20 giây). Các lần sau dùng chỉ mục hoàn chỉnh gần nhất trong lúc chỉ mục mới đang được cập nhật.
 
 Khi review, `DuplicateFinder` làm 3 bước:
 1. Lấy dấu vân tay của phần code PR thêm vào, tra trong chỉ mục ra các file nghi ngờ. Dấu vân tay xuất hiện ở hơn 8 file bị coi là mẫu chung và bỏ qua.

@@ -26,6 +26,8 @@
 | `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng), `auto` (chọn `linux` nếu được), `none` (chỉ dev) |
 | `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
+| `Review:DebounceSeconds` | Review tự động (webhook) chờ chừng này giây yên tĩnh trước khi chạy (60); push liên tiếp chỉ review commit cuối. Chạy thủ công thì chạy ngay. 0 là tắt. |
+| `Code:WaitPollSeconds` | Chu kỳ kiểm tra chỉ mục code khi review đầu tiên đang chờ (20 giây) |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
 | `Storage:Provider`, `Storage:LocalRoot` | Lưu artifact: `postgres` (trong DB, dùng trên Cloud Run) hoặc `local` (thư mục `Storage:LocalRoot`) |
 | `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd` (mặc định 5), `AiModel` (bỏ trống: mức Tiết kiệm, Haiku 5.5; đổi sau trên Portal), `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |

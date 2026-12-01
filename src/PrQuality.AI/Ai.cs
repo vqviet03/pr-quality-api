@@ -17,11 +17,11 @@ public static class DataClass
 }
 
 /// <summary>Agent roles with their own data scope, tool permissions and limits. Backend grants tools; prompts never do.</summary>
-public sealed record AgentRole(string Name, string PromptVersion, string[] DataClasses, string[] Tools, int MaxTokens, int MaxToolCalls, TimeSpan Timeout)
+public sealed record AgentRole(string Name, string PromptVersion, string[] DataClasses, string[] Tools, int MaxTokens, int MaxToolCalls, TimeSpan Timeout, bool LightReasoning = false)
 {
-    public static readonly AgentRole PrReader = new("pr_reader", "pr-reader/v1", [DataClass.PrText], ["read_pr", "read_docs"], 4000, 4, TimeSpan.FromMinutes(2));
+    public static readonly AgentRole PrReader = new("pr_reader", "pr-reader/v1", [DataClass.PrText], ["read_pr", "read_docs"], 4000, 4, TimeSpan.FromMinutes(2), LightReasoning: true);
     public static readonly AgentRole Reviewer = new("reviewer", "reviewer/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_diff", "read_ci"], 8000, 12, TimeSpan.FromMinutes(5));
-    public static readonly AgentRole VerificationPlanner = new("verification_planner", "planner/v1", [DataClass.PrText], ["list_scenarios"], 2000, 2, TimeSpan.FromMinutes(1));
+    public static readonly AgentRole VerificationPlanner = new("verification_planner", "planner/v1", [DataClass.PrText], ["list_scenarios"], 2000, 2, TimeSpan.FromMinutes(1), LightReasoning: true);
     public static readonly AgentRole Explainer = new("explainer", "explainer/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_report", "read_source", "read_logs"], 3000, 6, TimeSpan.FromMinutes(2));
     public static readonly AgentRole FixProposer = new("fix_proposer", "fixer/v1", [DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_source", "write_workspace", "run_tests"], 8000, 20, TimeSpan.FromMinutes(5));
     public static readonly AgentRole ProjectMapper = new("project_mapper", "mapper/v1", [DataClass.Source], ["read_tree", "read_source"], 6000, 30, TimeSpan.FromMinutes(5));
@@ -176,8 +176,19 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
     public string Kind => "anthropic";
 
     /// <summary>AI:AnthropicBaseUrl routes calls through a company gateway or proxy; default is the Anthropic API.</summary>
-    private AnthropicClient Client(string key) =>
-        config["AI:AnthropicBaseUrl"] is { Length: > 0 } url ? new AnthropicClient { ApiKey = key, BaseUrl = url, MaxRetries = 1 } : new AnthropicClient { ApiKey = key };
+    /// <summary>
+    /// One client per key and address, kept for the life of the process: a new client per call opened a new connection (and TLS
+    /// handshake) for every call and every tool turn. The SDK does not retry (MaxRetries 0): AgentRunner falls back to the next
+    /// provider and the job queue retries with backoff, so a retry inside the SDK would only repeat a paid call a third time.
+    /// </summary>
+    private AnthropicClient Client(string key)
+    {
+        var url = config["AI:AnthropicBaseUrl"] is { Length: > 0 } u ? u : null;
+        return Clients.GetOrAdd((key, url), k => k.Url is null
+            ? new AnthropicClient { ApiKey = k.Key, MaxRetries = 0 }
+            : new AnthropicClient { ApiKey = k.Key, BaseUrl = k.Url, MaxRetries = 0 });
+    }
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Key, string? Url), AnthropicClient> Clients = new();
 
     public async Task<ModelResponse> CompleteAsync(AiProvider config, ModelRequest r, CancellationToken ct)
     {
@@ -243,7 +254,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
             Model = r.Model,
             MaxTokens = r.MaxTokens,
             System = system,
-            OutputConfig = new OutputConfig { Effort = Effort.Medium },
+            OutputConfig = new OutputConfig { Effort = r.Role.LightReasoning ? Effort.Low : Effort.Medium },
             Messages = messages,
             CacheControl = new CacheControlEphemeral(),
         };
