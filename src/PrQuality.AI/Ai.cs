@@ -35,7 +35,7 @@ public sealed class AiProvider
     public Guid Id { get; set; }
     public Guid OrgId { get; set; }
     public string Name { get; set; } = "";
-    public string Kind { get; set; } = "fixture"; // anthropic | fixture
+    public string Kind { get; set; } = "fixture"; // anthropic | gemini | fixture
     public string DefaultModel { get; set; } = "";
     public string TaskModelsJson { get; set; } = "{}";
     public string DataClassesJson { get; set; } = "[]";
@@ -385,6 +385,8 @@ public static class AiRegistration
         s.AddModuleDb<AiDbContext>(config, "AI");
         s.AddScoped<IModelProvider, FixtureModelProvider>();
         s.AddScoped<IModelProvider, AnthropicModelProvider>();
+        s.AddHttpClient("gemini", h => h.Timeout = TimeSpan.FromMinutes(6));
+        s.AddScoped<IModelProvider, GeminiModelProvider>();
         s.AddScoped<AgentRunner>();
         return s;
     }

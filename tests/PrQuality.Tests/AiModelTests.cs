@@ -13,7 +13,10 @@ public sealed class AiModelTests(ApiFactory f) : IClassFixture<ApiFactory>
         var catalog = await owner.GetData("/v1/admin/ai/catalog");
         Assert.Contains(catalog.GetProperty("models").EnumerateArray(), m => m.GetProperty("id").GetString() == "claude-haiku-5-5"
             && m.GetProperty("price").GetProperty("input").GetDecimal() == 0.10m);
-        Assert.Equal(["economy", "balanced", "quality"], catalog.GetProperty("presets").EnumerateArray().Select(p => p.GetProperty("id").GetString()!));
+        // Presets per provider kind: Claude and Gemini each offer economy, balanced and quality.
+        foreach (var kind in new[] { "anthropic", "gemini" })
+            Assert.Equal(["economy", "balanced", "quality"], catalog.GetProperty("presets").EnumerateArray().Where(p => p.GetProperty("kind").GetString() == kind).Select(p => p.GetProperty("id").GetString()!));
+        Assert.Contains(catalog.GetProperty("models").EnumerateArray(), m => m.GetProperty("id").GetString() == "gemini-3.1-flash-lite" && m.GetProperty("kind").GetString() == "gemini");
         Assert.Equal("demo", catalog.GetProperty("usage").GetProperty("source").GetString());
         Assert.True(catalog.GetProperty("usage").GetProperty("perRole").TryGetProperty("reviewer", out _));
 

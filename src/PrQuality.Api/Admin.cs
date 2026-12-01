@@ -131,7 +131,7 @@ public static class AdminEndpoints
             await policy.RequireAsync(Permissions.ProvidersManage);
             var p = id == Guid.Empty ? null : await db.Providers.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId);
             if (p is null) { p = new AiProvider { Id = Guid.NewGuid(), OrgId = user.OrgId }; db.Providers.Add(p); }
-            if (req.Kind is not ("anthropic" or "fixture")) throw AppException.BadRequest("invalid_kind", "Loại nhà cung cấp không hỗ trợ.");
+            if (req.Kind is not ("anthropic" or "gemini" or "fixture")) throw AppException.BadRequest("invalid_kind", "Loại nhà cung cấp không hỗ trợ.");
             var invalid = req.DataClasses.Except([DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Screenshots, DataClass.Chat]).ToList();
             if (invalid.Count > 0) throw AppException.BadRequest("invalid_data_class", "Loại dữ liệu không hợp lệ.", invalid);
             if (string.IsNullOrWhiteSpace(req.DefaultModel) || (req.TaskModels ?? new()).Values.Any(string.IsNullOrWhiteSpace))

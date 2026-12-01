@@ -35,6 +35,16 @@ Bí mật (OAuth client secret, webhook secret, token bot, API key AI) đặt tr
 
 Mọi request thay đổi dữ liệu dưới `/v1/` đều được ghi nhật ký (`request.completed`, `request.failed`, `request.denied` cho 401/403), trừ heartbeat, đánh dấu đã đọc thông báo và webhook (webhook có bảng riêng). Thao tác có bản ghi chi tiết riêng không bị ghi trùng.
 
+## Nhà cung cấp AI
+
+Hỗ trợ Anthropic (Claude) và Google Gemini (Gemini Developer API). Thêm nhà cung cấp ở Quản trị → Nhà cung cấp AI:
+- Chọn loại Google (Gemini) và lưu API key từ Google AI Studio vào Quản trị → Khóa bí mật với tên `gemini-api-key`.
+- Mỗi nhà cung cấp có preset (Tiết kiệm, Cân bằng, Chất lượng) và giá theo từng model.
+- Nhiều nhà cung cấp dùng được cùng lúc. Số ưu tiên nhỏ hơn được dùng trước; khi nhà cung cấp lỗi hoặc quá tải, app chuyển sang nhà cung cấp kế tiếp đã được phép nhận cùng loại dữ liệu.
+- Gemini tự cache phần đầu prompt lặp lại, phần này được tính theo giá đọc cache. Token suy nghĩ (thinking) được tính là output.
+- Có thể đi qua gateway của công ty bằng `AI:GeminiBaseUrl`.
+- Giá Gemini 3.8 Flash là giá khuyến mãi đến 31/12/2026, sau đó là $1.50/$7.50. Sửa giá ở mục Nâng cao của nhà cung cấp.
+
 ## Theo dõi
 
 Chi phí của các tài khoản dịch vụ (Anthropic, Vercel, Neon, Google Cloud, GitHub) xem ở Quản trị → Chi phí; chi tiết ở `docs/costs.md`.
