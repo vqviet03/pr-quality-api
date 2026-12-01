@@ -30,6 +30,7 @@ services:
     image: mirror.gcr.io/library/caddy:2
     environment:
       PRQ_DOMAIN: ${PRQ_DOMAIN:?set PRQ_DOMAIN in .env}
+      PRQ_API_DOMAIN: ${PRQ_API_DOMAIN:-api.localhost}
     ports: ["80:80", "443:443", "443:443/udp"]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
