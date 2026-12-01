@@ -59,7 +59,7 @@ Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log v�
   - Không giới hạn bộ nhớ ảo, vì V8 và WebAssembly (fetch, esbuild) cần nhiều.
   - Giới hạn CPU đủ cho bước cài thư viện và dev server chạy 1 giờ.
 - **Cache thư viện:**
-  - Lưu theo lockfile trên runner (`Runner:CacheEntries`, mặc định 6).
+  - Lưu theo lockfile trên runner (`Runner:CacheEntries`, mặc định 2; không lưu cây phụ thuộc lớn hơn `Runner:CacheMaxMb`, mặc định 300 MB, vì ổ của runner trên Cloud Run là bộ nhớ).
   - Trên Cloud Run, cache mất khi instance về 0. Lần đầu sau đó sẽ cài lại.
 - **Giới hạn hiện tại:**
   - Runner chỉ có Node.js. Dự án cần .NET, Python, Docker hoặc database thật sẽ được AI báo là "chưa chạy được".

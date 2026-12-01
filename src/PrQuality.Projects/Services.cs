@@ -176,13 +176,15 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
         var triggers = await db.Triggers.Where(t => t.RepoId == repo.Id).ToListAsync(ct);
         var reasons = new List<string>();
         Trigger? matched = null;
+        // A merged or closed pull request is not reviewed again by itself, whatever changed: only the manual button does.
+        if (evt != "manual" && pr.State != "open") { triggers = []; reasons.Add($"PR đã {(pr.State == "merged" ? "merge" : "đóng")}; chỉ review lại khi bấm chạy thủ công"); }
         foreach (var t in triggers)
         {
             var (ok, reason) = TriggerEvaluator.Evaluate(t, evt, pr, files, label);
             if (ok) { matched = t; break; }
             reasons.Add(reason!);
         }
-        if (triggers.Count == 0) reasons.Add("Repository chưa có trigger nào");
+        if (triggers.Count == 0 && reasons.Count == 0) reasons.Add("Repository chưa có trigger nào");
         var run = new TriggerRun { Id = Guid.NewGuid(), RepoId = repo.Id, PrId = pr.Id, PrNumber = pr.Number, Event = evt, Actor = actor, HeadSha = pr.HeadSha, DeliveryId = deliveryId, CreatedAt = clock.UtcNow };
         if (matched is null) { run.Outcome = "skipped"; run.Reason = string.Join("; ", reasons); }
         else

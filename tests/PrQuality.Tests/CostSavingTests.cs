@@ -1,10 +1,13 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using PrQuality.Fixes;
+using PrQuality.Projects;
 using PrQuality.Review;
 using Xunit;
 
 namespace PrQuality.Tests;
 
-public class CostSavingTests
+public class CostSavingTests(ApiFactory f) : IClassFixture<ApiFactory>
 {
     [Theory]
     [InlineData("package-lock.json", true)]
@@ -38,5 +41,21 @@ public class CostSavingTests
     {
         Assert.Equal("new", FixService.ApplyEdits(null, new FixChange("n.txt", "new", null)));
         Assert.Null(FixService.ApplyEdits(null, new FixChange("n.txt", null, [new FixEdit("a", "b")])));
+    }
+
+    [Theory]
+    [InlineData("merged", "synchronize", "skipped")]
+    [InlineData("closed", "edited", "skipped")]
+    [InlineData("merged", "manual", "queued")]
+    public async Task A_merged_or_closed_pull_request_is_reviewed_only_by_hand(string state, string evt, string expected)
+    {
+        var (_, prId) = await Flows.Reviewed(f);
+        using var scope = f.Services.CreateScope();
+        var projects = scope.ServiceProvider.GetRequiredService<ProjectsDbContext>();
+        var pr = await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == Guid.Parse(prId));
+        var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == pr.RepoId);
+        pr.State = state;
+        var outcome = await scope.ServiceProvider.GetRequiredService<WebhookProcessor>().EvaluateAndQueueAsync(repo, pr, evt, "test", [], null, null, default);
+        Assert.Equal(expected, outcome);
     }
 }
