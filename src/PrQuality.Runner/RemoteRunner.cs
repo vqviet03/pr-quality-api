@@ -233,6 +233,14 @@ public sealed class RemoteRunner : IRunner, IDisposable
         await CallAsync<bool>(HttpMethod.Delete, W(ws), null, ws, ct);
     }
 
+    private sealed record RestoredReply(bool Restored);
+
+    public async Task<bool> RestoreCacheAsync(string ws, string key, string[] paths, CancellationToken ct) =>
+        (await CallAsync<RestoredReply>(HttpMethod.Post, W(ws) + "/cache/restore", new { key, paths }, ws, ct)).Restored;
+
+    public Task SaveCacheAsync(string ws, string key, string[] paths, CancellationToken ct) =>
+        CallAsync<bool>(HttpMethod.Post, W(ws) + "/cache/save", new { key, paths }, ws, ct);
+
     public async Task ResetAsync(CancellationToken ct)
     {
         foreach (var ws in _apps.Keys.ToList()) await StopStreamAsync(ws);

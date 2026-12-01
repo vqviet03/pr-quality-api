@@ -1,0 +1,66 @@
+# Môi trường Runbox
+
+Mỗi repository được **thiết lập một lần**. Các phiên Runbox sau dùng lại kết quả đó.
+
+## Thiết lập lần đầu
+
+Khi mở Runbox lần đầu cho một repository, hoặc khi bấm **Thiết lập bằng AI** ở trang dự án, app làm các bước sau:
+
+1. **AI đọc dự án.** Gồm `package.json`, lockfile, cấu hình framework, `.env.example`, README, OpenAPI và các file gọi API (`fetch`, axios, biến `process.env`/`import.meta.env`).
+2. **AI đề xuất hồ sơ môi trường:**
+   - lệnh cài thư viện, build và khởi động;
+   - thư mục chạy (với monorepo);
+   - cổng TCP;
+   - đường dẫn kiểm tra sẵn sàng;
+   - biến môi trường, trong đó các URL API trỏ về máy chủ mock `{{mock}}`;
+   - danh sách mock: thay cho API nào, file nào dùng, dữ liệu mẫu, các kịch bản rỗng hoặc lỗi;
+   - các màn hình chính.
+3. **Chạy thử** trong workspace cô lập:
+   - cài thư viện (có cache theo lockfile), build, khởi động, kiểm tra sẵn sàng;
+   - nếu lỗi, xem mục Tự sửa lỗi bên dưới.
+4. **Lưu kết quả.** Hồ sơ nằm trong `projects.runtime_profiles`. Trạng thái và lịch sử nằm trong `execution.runbox_environments`.
+
+Khi gọi `POST /v1/repos/{repoId}/runbox-env/setup` có thể truyền `prId` để phân tích đúng commit của PR đó. Nhờ vậy các API mà PR mới gọi tới cũng có mock.
+
+## Tự sửa lỗi
+
+Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log và hồ sơ rồi phân loại lỗi:
+
+- **Lỗi môi trường** (sai lệnh, thiếu biến, thiếu mock, sai cổng, hết thời gian, cài thư viện):
+  - AI sửa hồ sơ rồi chạy lại, tối đa `Runbox:MaxRepairs` lần (mặc định 2);
+  - bản sửa được lưu cho repository nên lần sau không gặp lại;
+  - mỗi lần sửa có trong lịch sử.
+- **Lỗi trong code** (cú pháp, crash do code):
+  - không sửa hồ sơ;
+  - ghi lại file, dòng và gợi ý sửa;
+  - nút **Nhờ AI sửa** trong Runbox gửi lỗi vào chat để AI đề xuất bản sửa code như bình thường.
+  - Nếu lỗi nằm trong bản nháp của phiên, trạng thái môi trường của repository không bị đổi.
+
+## Trong phiên
+
+- **Thời lượng:** mỗi phiên kéo dài 1 giờ (`Runbox:MaxMinutes`, tối đa 120), vẫn giữ heartbeat.
+- **Chỗ cần xem cho PR này:**
+  - AI đọc các file PR thay đổi và liệt kê màn hình, API hoặc luồng cần kiểm tra, kèm lý do, viewport, kịch bản mock và các bước thao tác.
+  - Bấm **Mở** thì Runbox tự đặt mock, route và viewport, rồi chạy các bước (click, điền, chọn, chờ) ngay trong khung xem trước.
+- **Mock dữ liệu:**
+  - Bảng hiện mỗi mock: thay cho API nào, file nào dùng, số lượt gọi, dữ liệu trả về.
+  - Đổi kịch bản không cần khởi động lại.
+  - Các lời gọi chưa có mock được liệt kê riêng.
+- **Máy chủ mock:**
+  - Đọc `.runbox/mocks.json` trong workspace ở mỗi request.
+  - Ghi lại mọi lời gọi vào `.runbox/mock-hits.jsonl`.
+
+## Runner
+
+- **Cổng TCP:**
+  - App nghe `127.0.0.1:$PORT`; cầu nối nội bộ chuyển socket của runner sang cổng đó.
+  - Ở chế độ sandbox có network namespace, loopback được bật (cần `iproute2`, đã có trong image runner). Bên ngoài vẫn không truy cập được.
+- **Giới hạn tài nguyên:**
+  - Không giới hạn bộ nhớ ảo, vì V8 và WebAssembly (fetch, esbuild) cần nhiều.
+  - Giới hạn CPU đủ cho bước cài thư viện và dev server chạy 1 giờ.
+- **Cache thư viện:**
+  - Lưu theo lockfile trên runner (`Runner:CacheEntries`, mặc định 6).
+  - Trên Cloud Run, cache mất khi instance về 0. Lần đầu sau đó sẽ cài lại.
+- **Giới hạn hiện tại:**
+  - Runner chỉ có Node.js. Dự án cần .NET, Python, Docker hoặc database thật sẽ được AI báo là "chưa chạy được".
+  - Khi đó vẫn có thể mock toàn bộ backend để chạy phần front end.

@@ -1,0 +1,200 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using PrQuality.Execution;
+using PrQuality.Projects;
+using PrQuality.Runner;
+
+namespace PrQuality.Tests;
+
+/// <summary>Runbox environments: set up once by the agent, repaired when the environment is wrong, code errors reported, guide and mocks.</summary>
+public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
+{
+    private async Task<Guid> RepoIdAsync(string prId)
+    {
+        using var scope = f.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<ProjectsDbContext>().Pulls.Where(p => p.Id == Guid.Parse(prId)).Select(p => p.RepoId).FirstAsync();
+    }
+
+    /// <summary>Forgets the repository's environment, as for a repository connected before Runbox environments existed.</summary>
+    private async Task ResetEnvironmentAsync(Guid repoId)
+    {
+        using var scope = f.Services.CreateScope();
+        var sp = scope.ServiceProvider;
+        await sp.GetRequiredService<ProjectsDbContext>().Runtimes.Where(r => r.RepoId == repoId).ExecuteUpdateAsync(u => u.SetProperty(r => r.ConfigJson, "{}"));
+        await sp.GetRequiredService<ExecutionDbContext>().Environments.Where(e => e.RepoId == repoId).ExecuteDeleteAsync();
+    }
+
+    private static async Task<(string Id, CancellationTokenSource Beat)> OpenAsync(HttpClient c, string prId)
+    {
+        var session = await (await c.Post("/v1/runbox", new { prId })).Data();
+        var id = session.GetProperty("id").GetString()!;
+        var beat = new CancellationTokenSource();
+        _ = Task.Run(async () => { while (!beat.IsCancellationRequested) { try { await c.Post($"/v1/runbox/{id}/heartbeat"); await Task.Delay(2000, beat.Token); } catch { } } });
+        return (id, beat);
+    }
+
+    private static async Task<List<JsonElement>> Events(HttpClient c, string id) =>
+        (await c.GetData($"/v1/runbox/{id}/events/history?after=0")).EnumerateArray().ToList();
+
+    [Fact]
+    public async Task First_session_sets_the_environment_up_once_then_lists_places_to_check_with_switchable_mocks()
+    {
+        var (owner, prId) = await Flows.Reviewed(f);
+        var repoId = await RepoIdAsync(prId);
+        await ResetEnvironmentAsync(repoId);
+        Assert.Equal("none", (await owner.GetData($"/v1/repos/{repoId}/runbox-env")).GetProperty("status").GetString());
+
+        var (id, beat) = await OpenAsync(owner, prId);
+        await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ready", 90);
+        var types = (await Events(owner, id)).Select(e => e.GetProperty("type").GetString()).ToList();
+        Assert.Contains("env.setup", types);
+        Assert.Contains("env.profile", types);
+
+        // Saved for the repository: commands, environment notes and the mocks (what each replaces and who uses it).
+        var env = await owner.GetData($"/v1/repos/{repoId}/runbox-env");
+        Assert.Equal("ready", env.GetProperty("status").GetString());
+        Assert.True(env.GetProperty("version").GetInt32() >= 1);
+        var profile = env.GetProperty("profile");
+        Assert.Equal("node server.js", profile.GetProperty("startCommand").GetString());
+        var mock = profile.GetProperty("mocks").EnumerateArray().Single();
+        Assert.Equal("/api/groups", mock.GetProperty("path").GetString());
+        Assert.Contains(mock.GetProperty("usedBy").EnumerateArray(), u => u.GetString() == "public/app.js");
+        Assert.Contains(env.GetProperty("history").EnumerateArray(), h => h.GetProperty("kind").GetString() == "setup");
+
+        // Places to check for this pull request, then opening one: route, viewport and mock scenario are applied.
+        var guide = await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}/guide"), g => g.GetProperty("status").GetString() == "ready", 60);
+        var targets = guide.GetProperty("targets").EnumerateArray().ToList();
+        Assert.True(targets.Count >= 2);
+        var t2 = targets[1];
+        var applied = await (await owner.Post($"/v1/runbox/{id}/guide/{t2.GetProperty("id").GetString()}/apply", new { })).Data();
+        Assert.Equal(t2.GetProperty("route").GetString(), applied.GetProperty("settings").GetProperty("route").GetString());
+        Assert.Equal(390, applied.GetProperty("settings").GetProperty("viewport")[0].GetInt32());
+        var mocks = await owner.GetData($"/v1/runbox/{id}/mocks");
+        var groups = mocks.GetProperty("mocks").EnumerateArray().Single();
+        Assert.Equal("empty", groups.GetProperty("active").GetString());
+        Assert.Equal(["empty", "error"], groups.GetProperty("scenarios").EnumerateArray().Select(x => x.GetProperty("name").GetString()!).ToArray());
+
+        // Switching a scenario needs no restart; back to the default response.
+        Assert.True((await owner.PutAsJsonAsync($"/v1/runbox/{id}/mocks/{groups.GetProperty("id").GetString()}", new { scenario = (string?)null })).IsSuccessStatusCode);
+        Assert.Equal(JsonValueKind.Null, (await owner.GetData($"/v1/runbox/{id}/mocks")).GetProperty("mocks")[0].GetProperty("active").ValueKind);
+        Assert.Equal("unknown_scenario", await (await owner.PutAsJsonAsync($"/v1/runbox/{id}/mocks/{groups.GetProperty("id").GetString()}", new { scenario = "nope" })).ErrorCode());
+        Assert.Equal("Ready", (await owner.GetData($"/v1/runbox/{id}")).GetProperty("session").GetProperty("status").GetString());
+
+        // The next session reuses the environment: no new setup.
+        await owner.Post($"/v1/runbox/{id}/stop");
+        beat.Cancel();
+        var (id2, beat2) = await OpenAsync(owner, prId);
+        await Http.Eventually(() => owner.GetData($"/v1/runbox/{id2}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ready", 90);
+        Assert.DoesNotContain("env.setup", (await Events(owner, id2)).Select(e => e.GetProperty("type").GetString()));
+        await owner.Post($"/v1/runbox/{id2}/stop");
+        beat2.Cancel();
+    }
+
+    [Fact]
+    public async Task A_wrong_environment_is_repaired_by_the_agent_and_remembered_for_the_repository()
+    {
+        var (owner, prId) = await Flows.Reviewed(f);
+        var repoId = await RepoIdAsync(prId);
+        var broken = new { startCommand = "node missing.js", listen = "socket", readinessPath = "/health", readinessTimeoutSeconds = 15, defaultRoute = "/exercises/new", routes = new[] { "/exercises/new" }, hotReloadGlobs = new[] { "public/**" } };
+        var put = await owner.PutAsJsonAsync($"/v1/repos/{repoId}/runbox-env", new { profile = broken });
+        Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+
+        var (id, beat) = await OpenAsync(owner, prId);
+        await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ready", 120);
+        var events = await Events(owner, id);
+        var repaired = JsonDocument.Parse(events.First(e => e.GetProperty("type").GetString() == "env.repaired").GetProperty("payload").GetString()!).RootElement;
+        Assert.Equal("node server.js", repaired.GetProperty("patch").GetProperty("startCommand").GetString());
+
+        var env = await owner.GetData($"/v1/repos/{repoId}/runbox-env");
+        Assert.Equal("node server.js", env.GetProperty("profile").GetProperty("startCommand").GetString());
+        Assert.Contains(env.GetProperty("history").EnumerateArray(), h => h.GetProperty("kind").GetString() == "doctor" && h.GetProperty("ok").GetBoolean());
+        await owner.Post($"/v1/runbox/{id}/stop");
+        beat.Cancel();
+
+        // Only repository admins change the environment.
+        var reader = await f.LoginAsync("an-pham");
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.PutAsJsonAsync($"/v1/repos/{repoId}/runbox-env", new { profile = broken })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.Post($"/v1/repos/{repoId}/runbox-env/setup", new { })).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_code_error_is_reported_with_a_suggestion_instead_of_being_patched_into_the_environment()
+    {
+        var (_, prId) = await Flows.Reviewed(f);
+        var repoId = await RepoIdAsync(prId);
+        using var scope = f.Services.CreateScope();
+        var sp = scope.ServiceProvider;
+        var repo = await sp.GetRequiredService<ProjectsDbContext>().Repos.AsNoTracking().FirstAsync(r => r.Id == repoId);
+        await sp.GetRequiredService<RunboxEnvironments>().GetAsync(repo, default);
+        var runner = sp.GetRequiredService<IRunner>();
+        var files = new Dictionary<string, string> { ["package.json"] = "{\"scripts\":{\"start\":\"node server.js\"}}", ["server.js"] = "const http = require('http');\nhttp.createServer((req, res) => { res.end('ok') .listen(process.env.PORT;\n" };
+        await runner.PrepareAsync("envtest-code", files, default);
+        var rc = new RuntimeConfig { StartCommand = "node server.js", ReadinessPath = "/", ReadinessTimeoutSeconds = 10 };
+        var seen = new List<string>();
+        var outcome = await sp.GetRequiredService<RunboxEnvRunner>().RunAsync(repo, "envtest-code", rc, files, null,
+            (type, _) => { seen.Add(type); return Task.CompletedTask; }, (_, _, _) => Task.CompletedTask, 2, default);
+        await runner.DestroyAsync("envtest-code", default);
+
+        Assert.False(outcome.Ok);
+        Assert.Equal("code", outcome.Diagnosis!.Kind);
+        Assert.Equal("server.js", outcome.Diagnosis.File);
+        Assert.Contains("env.code_error", seen);
+        Assert.DoesNotContain("env.repaired", seen);
+        var env = await sp.GetRequiredService<ExecutionDbContext>().Environments.AsNoTracking().FirstAsync(e => e.RepoId == repoId);
+        Assert.Equal("code_error", env.Status);
+        Assert.Contains("server.js", env.CodeErrorJson);
+    }
+
+    [Fact]
+    public async Task Tcp_apps_reach_their_mocks_and_dependency_installs_are_reused()
+    {
+        using var scope = f.Services.CreateScope();
+        var sp = scope.ServiceProvider;
+        var runner = sp.GetRequiredService<IRunner>();
+        var booter = sp.GetRequiredService<RunboxBooter>();
+        var files = new Dictionary<string, string>
+        {
+            ["package-lock.json"] = "{\"lockfileVersion\":3}",
+            ["server.js"] = """
+                const http = require('http');
+                http.createServer(async (req, res) => {
+                  if (req.url === '/proxy') { const r = await fetch(process.env.API_URL + '/api/items'); res.end(await r.text()); return; }
+                  res.end('ok ' + require('./node_modules/dep/value.json').v);
+                }).listen(Number(process.env.PORT), process.env.HOST);
+                """,
+        };
+        var rc = new RuntimeConfig
+        {
+            StartCommand = "node server.js", Listen = "tcp", ReadinessPath = "/", ReadinessTimeoutSeconds = 20,
+            InstallCommand = "mkdir -p node_modules/dep && echo '{\"v\":42}' > node_modules/dep/value.json && echo installed",
+            CacheKeyFiles = ["package-lock.json"], CachePaths = ["node_modules"], Env = new() { ["API_URL"] = "{{mock}}" },
+            Mocks = [new MockDef { Id = "items", Name = "Items", Path = "/api/items", Body = "[1,2,3]", Scenarios = [new MockScenario { Name = "empty", Body = "[]" }] }],
+        };
+        var lines = new List<string>();
+        await runner.PrepareAsync("envtest-tcp-a", files, default);
+        var first = await booter.BootAsync("envtest-tcp-a", rc, (_, _, l) => { lock (lines) lines.Add(l); return Task.CompletedTask; }, default);
+        Assert.True(first.Ok, first.Message + "\n" + first.LogTail);
+        Assert.False(first.UsedCache);
+        Assert.Contains("installed", lines);
+        using (var res = await runner.SendToAppAsync("envtest-tcp-a", new HttpRequestMessage(HttpMethod.Get, "/"), default)) Assert.Equal("ok 42", await res.Content.ReadAsStringAsync());
+        // fetch (undici) needs WebAssembly: the sandbox must not cap virtual memory.
+        try { using var res = await runner.SendToAppAsync("envtest-tcp-a", new HttpRequestMessage(HttpMethod.Get, "/proxy"), default); Assert.Equal("[1,2,3]", await res.Content.ReadAsStringAsync()); }
+        catch (HttpRequestException) { await Task.Delay(500); Assert.Fail("app output:\n" + string.Join("\n", lines)); }
+        var hits = (await runner.ReadFilesAsync("envtest-tcp-a", [RunboxBooter.HitsFile], default))[RunboxBooter.HitsFile]!;
+        Assert.Contains("\"mockId\":\"items\"", hits);
+        await runner.DestroyAsync("envtest-tcp-a", default);
+
+        // Same lockfile in another workspace: the installed folders come from the cache, the install command does not run.
+        lines.Clear();
+        await runner.PrepareAsync("envtest-tcp-b", files, default);
+        var second = await booter.BootAsync("envtest-tcp-b", rc, (_, _, l) => { lock (lines) lines.Add(l); return Task.CompletedTask; }, default);
+        Assert.True(second.Ok, second.Message + "\n" + second.LogTail);
+        Assert.True(second.UsedCache);
+        Assert.DoesNotContain("installed", lines);
+        using (var res = await runner.SendToAppAsync("envtest-tcp-b", new HttpRequestMessage(HttpMethod.Get, "/"), default)) Assert.Equal("ok 42", await res.Content.ReadAsStringAsync());
+        await runner.DestroyAsync("envtest-tcp-b", default);
+    }
+}

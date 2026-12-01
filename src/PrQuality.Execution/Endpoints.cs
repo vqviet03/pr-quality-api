@@ -125,7 +125,10 @@ public static class ExecutionEndpoints
             });
         });
 
-        MapRunbox(app.MapGroup("/v1/runbox"));
+        var runbox = app.MapGroup("/v1/runbox");
+        MapRunbox(runbox);
+        RunboxEnvEndpoints.MapRunboxGuide(runbox);
+        app.MapRunboxEnvironments();
     }
 
     private static async Task<RunboxSession> Owned(ExecutionDbContext db, ICurrentUser user, Guid id, bool allowEnded = false)
@@ -552,6 +555,13 @@ public static class ExecutionRegistration
         s.AddScoped<IJobHandler, RunVerifyHandler>();
         s.AddScoped<IJobHandler, RunboxChatHandler>();
         s.AddScoped<IFixtureResponder, FixProposerFixture>();
+        s.AddScoped<IFixtureResponder, RunboxEnvFixture>();
+        s.AddScoped<RunboxBooter>();
+        s.AddScoped<RunboxEnvAgent>();
+        s.AddScoped<RunboxEnvironments>();
+        s.AddScoped<RunboxEnvRunner>();
+        s.AddScoped<AccessDbContextAccessor>();
+        s.AddScoped<IJobHandler, RunboxSetupHandler>();
         if (config.GetValue("Runbox:Enabled", true)) s.AddHostedService<RunboxReaper>();
         return s;
     }

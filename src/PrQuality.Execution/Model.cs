@@ -91,6 +91,8 @@ public sealed class RunboxSession
     public string ToolsJson { get; set; } = "[]";
     public long LastSeq { get; set; }
     public string? RunnerId { get; set; }
+    /// <summary>Places to check for this pull request (AI guide), filled once the app is ready.</summary>
+    public string GuideJson { get; set; } = "{}";
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
     public DateTimeOffset LastHeartbeat { get; set; }
@@ -123,6 +125,27 @@ public sealed class RunboxChange
     public DateTimeOffset CreatedAt { get; set; }
 }
 
+/// <summary>
+/// The Runbox environment of a repository: set up once (AI proposes install/build/start, environment and mocks, then a
+/// trial run confirms it), repaired automatically when an environment problem shows up later. The profile itself lives in
+/// projects.runtime_profiles; this row keeps its status and history.
+/// </summary>
+public sealed class RunboxEnvironment
+{
+    public Guid RepoId { get; set; }
+    public Guid OrgId { get; set; }
+    /// <summary>none, setting_up, ready, failed (environment could not be fixed), code_error (the repository's code fails).</summary>
+    public string Status { get; set; } = "none";
+    public int Version { get; set; }
+    /// <summary>Attempts and repairs, newest first: {at, kind, ok, step, summary, patch, by}.</summary>
+    public string HistoryJson { get; set; } = "[]";
+    public string? LogText { get; set; }
+    public string? CodeErrorJson { get; set; }
+    public DateTimeOffset? SetupStartedAt { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) : ModuleDbContext(o)
 {
     public override string Schema => "execution";
@@ -133,6 +156,7 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) :
     public DbSet<RunboxSession> Sessions => Set<RunboxSession>();
     public DbSet<RunboxEvent> Events => Set<RunboxEvent>();
     public DbSet<RunboxChange> Changes => Set<RunboxChange>();
+    public DbSet<RunboxEnvironment> Environments => Set<RunboxEnvironment>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -143,6 +167,7 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) :
         b.Entity<RunboxSession>(e => { e.ToTable("runbox_sessions"); e.HasIndex(x => new { x.Status, x.ExpiresAt }); e.HasIndex(x => x.Code).IsUnique(); });
         b.Entity<RunboxEvent>(e => { e.ToTable("runbox_events"); e.HasKey(x => new { x.SessionId, x.Seq }); });
         b.Entity<RunboxChange>(e => { e.ToTable("runbox_changes"); e.HasIndex(x => x.SessionId); });
+        b.Entity<RunboxEnvironment>(e => { e.ToTable("runbox_environments"); e.HasKey(x => x.RepoId); e.Property(x => x.LogText).HasColumnType("text"); });
         base.OnModelCreating(b);
     }
 }

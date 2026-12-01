@@ -13,7 +13,7 @@ namespace PrQuality.Runner;
 /// listens on a unix socket), an unprivileged uid per workspace and rlimits. Used by the API itself (single machine)
 /// and by the runner service (remote mode).
 /// </summary>
-public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandboxRunner> log) : IRunner, IDisposable
+public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandboxRunner> log) : IRunner, IDisposable
 {
     public string Id => config["Runner:Id"] ?? $"server:{Environment.MachineName}";
     public string Root => Path.GetFullPath(config["Runner:Root"] ?? Path.Combine(Path.GetTempPath(), "prq-runner"));
@@ -58,6 +58,17 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
             .FirstOrDefault(dir => File.Exists(Path.Combine(dir, exe)));
 
     private static string ScriptPath => Path.Combine(AppContext.BaseDirectory, "runner-scripts", "scenario.cjs");
+    private static string RunnerScript(string name) => Path.Combine(AppContext.BaseDirectory, "runner-scripts", name);
+
+    /// <summary>TCP ports inside the sandbox: the app on an even port, the mock server on the next one.</summary>
+    public static int AppPort(string id) => 20_000 + (int)(BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("port:" + id)), 0) % 4_000) * 2;
+    public static int MockPort(string id) => AppPort(id) + 1;
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
+    private static partial System.Text.RegularExpressions.Regex EnvName();
+    private static readonly HashSet<string> ReservedEnv = new(StringComparer.OrdinalIgnoreCase) { "PATH", "HOME", "PORT", "PRQ_RUNBOX", "LD_PRELOAD", "LD_LIBRARY_PATH" };
+
+    private string CacheRoot => Path.Combine(Root, ".cache");
 
     private string Dir(string id) => Path.Combine(Root, Workspaces.Check(id));
 
@@ -148,18 +159,32 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
         psi.Environment.Clear();
         psi.Environment["PATH"] = SandboxPath;
         psi.Environment["HOME"] = dir;
-        psi.Environment["PORT"] = SocketPath(dir);
         psi.Environment["NODE_ENV"] = "test";
+        // Profile environment first, so the runner's own variables below always win.
+        var tcp = rc.Listen == "tcp";
+        foreach (var (k, v) in rc.Env.Concat(rc.ResolvedSecrets))
+            if (EnvName().IsMatch(k) && !ReservedEnv.Contains(k))
+                psi.Environment[k] = v.Replace("{{port}}", AppPort(id).ToString()).Replace("{{app}}", $"http://127.0.0.1:{AppPort(id)}").Replace("{{mock}}", $"http://127.0.0.1:{MockPort(id)}");
+        psi.Environment["PORT"] = tcp ? AppPort(id).ToString() : SocketPath(dir);
+        if (tcp) psi.Environment["HOST"] = "127.0.0.1";
         psi.Environment["PRQ_RUNBOX"] = "1";
+        psi.Environment["PRQ_MOCK_URL"] = $"http://127.0.0.1:{MockPort(id)}";
+        if (rc.WorkDir is { Length: > 0 } wd && command != "bash .prq/start.sh")
+            command = $"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' && {command}";
         if (Sandboxed)
         {
             var isolateNet = Mode == "linux";
             if (isolateNet && !NetNsAvailable.Value)
                 throw new InvalidOperationException("Runner:Sandbox=linux needs network namespaces (unshare -n), which this host does not allow. Use Runner:Sandbox=linux-uid.");
             psi.FileName = isolateNet ? "unshare" : "setpriv";
-            if (isolateNet) psi.ArgumentList.Add("-n");
+            // A new network namespace starts with loopback down: bring it up (as root, before dropping privileges) so
+            // TCP apps and the mock server can use 127.0.0.1 inside the sandbox. Nothing outside is reachable.
+            if (isolateNet) foreach (var a in new[] { "-n", "bash", "-c", "ip link set lo up 2>/dev/null || true; exec \"$@\"", "_" }) psi.ArgumentList.Add(a);
+            // No address-space limit: V8 and WebAssembly (fetch, esbuild, SWC) reserve far more virtual memory than they use.
+            // Memory is bounded by the container; CPU time by the limit below (generous for installs and hour-long dev servers).
+            var cpu = command == "bash .prq/start.sh" ? Math.Max(rc.CpuSeconds, 7200) : Math.Max(rc.CpuSeconds, rc.CommandTimeoutSeconds * 2);
             foreach (var a in new[] { "setpriv", $"--reuid={UidFor(id)}", $"--regid={UidFor(id)}", "--clear-groups", "prlimit",
-                $"--cpu={rc.CpuSeconds}", $"--as={(long)rc.MemoryMb * 1024 * 1024 * 4}", "--nproc=256", "--fsize=67108864", "--", "bash", "-c", command }.Skip(isolateNet ? 0 : 1))
+                $"--cpu={cpu}", "--nproc=512", "--fsize=536870912", "--", "bash", "-c", command }.Skip(isolateNet ? 0 : 1))
                 psi.ArgumentList.Add(a);
         }
         else
@@ -196,7 +221,18 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
         await StopAppAsync(id, ct);
         var sock = SocketPath(dir);
         if (File.Exists(sock)) File.Delete(sock);
-        var p = new Process { StartInfo = Wrap(id, dir, rc.StartCommand, rc), EnableRaisingEvents = true };
+        // Start script: the mock server (when mocks exist), the socket→TCP bridge for TCP apps, then the app itself.
+        var prq = Path.Combine(dir, ".prq");
+        Directory.CreateDirectory(prq);
+        foreach (var f in new[] { "bridge.cjs", "mock-server.cjs" }) File.Copy(RunnerScript(f), Path.Combine(prq, f), true);
+        var script = new StringBuilder("#!/bin/bash\n");
+        if (File.Exists(Path.Combine(dir, ".runbox", "mocks.json"))) script.Append($"node .prq/mock-server.cjs {MockPort(id)} &\n");
+        if (rc.Listen == "tcp") script.Append($"node .prq/bridge.cjs '{sock}' {AppPort(id)} &\n");
+        if (rc.WorkDir is { Length: > 0 } wd) script.Append($"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' || exit 2\n");
+        script.Append(rc.StartCommand).Append('\n');
+        await File.WriteAllTextAsync(Path.Combine(prq, "start.sh"), script.ToString(), ct);
+        if (Sandboxed) await Run("chown", ["-R", $"{UidFor(id)}:{UidFor(id)}", prq], ct);
+        var p = new Process { StartInfo = Wrap(id, dir, "bash .prq/start.sh", rc), EnableRaisingEvents = true };
         p.OutputDataReceived += (_, e) => { if (e.Data is not null) onOutput("stdout", e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data is not null) onOutput("stderr", e.Data); };
         p.Start(); p.StandardInput.Close();
@@ -302,11 +338,61 @@ public sealed class LocalSandboxRunner(IConfiguration config, ILogger<LocalSandb
         catch (Exception ex) { log.LogWarning(ex, "Cleanup failed for {Ws}", id); }
     }
 
+    public async Task<bool> RestoreCacheAsync(string id, string key, string[] paths, CancellationToken ct)
+    {
+        var dir = Existing(id);
+        var src = Path.Combine(CacheRoot, CacheKey(key));
+        if (!Directory.Exists(src)) return false;
+        foreach (var rel in paths.Select(Workspaces.SafeRelative))
+        {
+            var from = Path.Combine(src, rel);
+            if (!Directory.Exists(from)) return false;
+        }
+        foreach (var rel in paths.Select(Workspaces.SafeRelative))
+        {
+            var to = Path.Combine(dir, rel);
+            if (Directory.Exists(to)) Directory.Delete(to, true);
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            await Run("cp", ["-a", Path.Combine(src, rel), to], ct);
+        }
+        Directory.SetLastWriteTimeUtc(src, DateTime.UtcNow);
+        if (Sandboxed) await Run("chown", ["-R", $"{UidFor(id)}:{UidFor(id)}", dir], ct);
+        return true;
+    }
+
+    public async Task SaveCacheAsync(string id, string key, string[] paths, CancellationToken ct)
+    {
+        var dir = Existing(id);
+        Directory.CreateDirectory(CacheRoot);
+        var target = Path.Combine(CacheRoot, CacheKey(key));
+        var tmp = target + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+        try
+        {
+            foreach (var rel in paths.Select(Workspaces.SafeRelative))
+            {
+                var from = Path.Combine(dir, rel);
+                if (!Directory.Exists(from)) continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(tmp, rel))!);
+                await Run("cp", ["-a", from, Path.Combine(tmp, rel)], ct);
+            }
+            if (Directory.Exists(target)) Directory.Delete(target, true);
+            if (Directory.Exists(tmp)) Directory.Move(tmp, target);
+        }
+        finally { try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch (IOException) { } }
+        // Keep the most recently used entries only (disk on the runner is limited).
+        var keep = config.GetValue("Runner:CacheEntries", 6);
+        foreach (var old in new DirectoryInfo(CacheRoot).GetDirectories().OrderByDescending(d => d.LastWriteTimeUtc).Skip(keep))
+            try { old.Delete(true); } catch (IOException) { }
+    }
+
+    private static string CacheKey(string key) =>
+        System.Text.RegularExpressions.Regex.IsMatch(key, "^[a-f0-9]{16,64}$") ? key : throw new ArgumentException("Invalid cache key");
+
     public async Task ResetAsync(CancellationToken ct)
     {
         foreach (var id in _apps.Keys.ToList()) await StopAppAsync(id, ct);
         if (!Directory.Exists(Root)) return;
-        foreach (var dir in Directory.EnumerateDirectories(Root))
+        foreach (var dir in Directory.EnumerateDirectories(Root).Where(d => Path.GetFileName(d) != ".cache"))
         {
             try { await DestroyAsync(Path.GetFileName(dir), ct); }
             catch (ArgumentException) { try { Directory.Delete(dir, true); } catch (IOException) { } }

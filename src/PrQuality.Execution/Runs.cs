@@ -181,7 +181,7 @@ public sealed class RunService(ExecutionDbContext db, ProjectsDbContext projects
 public sealed class RunPayload { public Guid RunId { get; set; } }
 public sealed class RunCheckpoint { public List<ScenarioResult> Done { get; set; } = []; }
 
-public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec,
+public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxBooter booter, RunboxEnvRunner envRunner,
     IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs) : IJobHandler
 {
     public string Kind => "run.verify";
@@ -218,9 +218,9 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             await db.SaveChangesAsync(ct);
             if (scenarios.Any(ScenarioExecutor.NeedsApp))
             {
-                if (rc.BuildCommand is { } build) { var b = await runner.ExecAsync(ws, build, rc, (s, l) => Log(run.Id, s, s == "stderr" ? "warn" : "info", "build", l, CancellationToken.None).GetAwaiter().GetResult(), ct); if (b.ExitCode != 0) throw new InvalidOperationException("Build thất bại"); }
-                await runner.StartAppAsync(ws, rc, (s, l) => _ = Log(run.Id, s, s == "stderr" ? "warn" : "info", "app", l, CancellationToken.None), ct);
-                if (!await runner.WaitReadyAsync(ws, rc.ReadinessPath, TimeSpan.FromSeconds(30), ct)) throw new InvalidOperationException("Ứng dụng không đạt readiness trong 30 giây");
+                // Same start as Runbox: mocks, cached dependency install, build, start, readiness from the repository's environment profile.
+                var boot = await booter.BootAsync(ws, envRunner.WithSecrets(rc), (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None), ct);
+                if (!boot.Ok) throw new InvalidOperationException(boot.Message);
             }
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {

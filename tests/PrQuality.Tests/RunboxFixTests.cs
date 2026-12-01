@@ -17,7 +17,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         var other = await f.LoginAsync("linh-nguyen");
         var session = await (await owner.Post("/v1/runbox", new { prId })).Data();
         var id = session.GetProperty("id").GetString()!;
-        Assert.True(session.GetProperty("remainingSeconds").GetInt32() <= 20 * 60);
+        Assert.InRange(session.GetProperty("remainingSeconds").GetInt32(), 55 * 60, 60 * 60);   // sessions last one hour
         using var beat = new CancellationTokenSource();
         _ = Task.Run(async () => { while (!beat.IsCancellationRequested) { try { await owner.Post($"/v1/runbox/{id}/heartbeat"); await Task.Delay(2000, beat.Token); } catch { } } });
         await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ready", 60);

@@ -20,12 +20,69 @@ public sealed class RuntimeConfig
     public string Network { get; set; } = "none";
     public string[] Fixtures { get; set; } = [];
 
+    // ---- Environment profile (set up once per repository, mostly by the AI setup agent) ----
+    /// <summary>Folder (relative to the repository root) the app lives in, for monorepos. Commands run there.</summary>
+    public string? WorkDir { get; set; }
+    /// <summary>Installs dependencies (e.g. "npm ci"). Skipped when the dependency cache for the same lockfile is restored.</summary>
+    public string? InstallCommand { get; set; }
+    public int InstallTimeoutSeconds { get; set; } = 900;
+    public int BuildTimeoutSeconds { get; set; } = 600;
+    /// <summary>Files whose content keys the dependency cache (lockfiles).</summary>
+    public string[] CacheKeyFiles { get; set; } = [];
+    /// <summary>Folders kept in the dependency cache (relative to <see cref="WorkDir"/>), e.g. node_modules.</summary>
+    public string[] CachePaths { get; set; } = [];
+    /// <summary>"socket": the app listens on the path in PORT. "tcp": PORT is a TCP port on 127.0.0.1 (most frameworks).</summary>
+    public string Listen { get; set; } = "socket";
+    public int ReadinessTimeoutSeconds { get; set; } = 120;
+    /// <summary>Environment for install, build and start. Placeholders: {{port}}, {{app}} (app URL), {{mock}} (mock server URL).</summary>
+    public Dictionary<string, string> Env { get; set; } = [];
+    /// <summary>Environment variable name → name of a portal secret, resolved when the session starts (never stored here).</summary>
+    public Dictionary<string, string> SecretEnv { get; set; } = [];
+    /// <summary>Mocked APIs and data, served by the Runbox mock server (written to .runbox/mocks.json).</summary>
+    public List<MockDef> Mocks { get; set; } = [];
+    /// <summary>What the setup found about the project (framework, why each mock exists, limits).</summary>
+    public string? Notes { get; set; }
+    public string? Runtime { get; set; }
+    /// <summary>Secret values for <see cref="SecretEnv"/>, filled in memory when a session starts and never stored.</summary>
+    public Dictionary<string, string> ResolvedSecrets { get; set; } = [];
+
     public RuntimeConfig With(Action<RuntimeConfig> f)
     {
         var c = JsonSerializer.Deserialize<RuntimeConfig>(JsonSerializer.Serialize(this))!;
         f(c);
         return c;
     }
+}
+
+/// <summary>One mocked endpoint: what it stands in for, the data it returns, and named alternatives (scenarios).</summary>
+public sealed class MockDef
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    /// <summary>What the mock replaces: "app-api" (the project's own backend) or an external host such as api.stripe.com.</summary>
+    public string Target { get; set; } = "app-api";
+    public string Method { get; set; } = "GET";
+    /// <summary>Path pattern: exact, with :param segments, or ending in * (prefix).</summary>
+    public string Path { get; set; } = "/";
+    public string? Description { get; set; }
+    /// <summary>Screens, files or features that call it.</summary>
+    public string[] UsedBy { get; set; } = [];
+    public int Status { get; set; } = 200;
+    public Dictionary<string, string> Headers { get; set; } = [];
+    /// <summary>Response body (JSON text or plain text).</summary>
+    public string Body { get; set; } = "";
+    public int DelayMs { get; set; }
+    public List<MockScenario> Scenarios { get; set; } = [];
+    /// <summary>Scenario served now (null: the default response above).</summary>
+    public string? Active { get; set; }
+}
+
+public sealed class MockScenario
+{
+    public string Name { get; set; } = "";
+    public string? Description { get; set; }
+    public int Status { get; set; } = 200;
+    public string Body { get; set; } = "";
 }
 
 public sealed record ExecResult(int ExitCode, bool TimedOut, string Stdout, string Stderr, long DurationMs);
@@ -62,6 +119,10 @@ public interface IRunner
     Task<HttpResponseMessage> SendToAppAsync(string workspace, HttpRequestMessage request, CancellationToken ct);
     Task<BrowserResult> BrowseAsync(string workspace, BrowserRequest request, CancellationToken ct);
     Task DestroyAsync(string workspace, CancellationToken ct);
+    /// <summary>Copies cached folders (e.g. node_modules) for <paramref name="key"/> into the workspace; false when not cached.</summary>
+    Task<bool> RestoreCacheAsync(string workspace, string key, string[] paths, CancellationToken ct);
+    /// <summary>Stores the workspace's folders under <paramref name="key"/> for later sessions of the same repository and lockfile.</summary>
+    Task SaveCacheAsync(string workspace, string key, string[] paths, CancellationToken ct);
     /// <summary>Removes every workspace (after the API restarts it no longer owns any).</summary>
     Task ResetAsync(CancellationToken ct);
 }
