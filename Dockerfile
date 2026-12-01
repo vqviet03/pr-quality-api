@@ -1,10 +1,14 @@
 # Three images from one build:
-#   --target api       API + web Portal + worker, no browser or Node (small; for the e2-micro VM, Runner__Mode=remote)
+#   --target api       API + worker, no Portal, browser or Node (small; for the e2-micro VM, Runner__Mode=remote).
+#                      The Portal is deployed on its own (Vercel, proxying /v1 to the API).
 #   --target runner    the runner service: Node, Chromium/Playwright and the sandbox tools (Cloud Run)
 #   (default) allinone API + Portal + worker + local runner in one container (single machine, local trial)
-# Web source: ./web if present in the build context, otherwise WEB_REPO@WEB_REF is cloned.
+# Web source (allinone only): ./web if present in the build context, otherwise WEB_REPO@WEB_REF is cloned
+# (pr-quality-web is private: clone it into ./web yourself first). Building api or runner never reads it.
 
-FROM mirror.gcr.io/library/node:22-bookworm-slim AS web
+FROM mirror.gcr.io/library/node:22-bookworm-slim AS node
+
+FROM node AS web
 ARG WEB_REPO=https://github.com/vqviet03/pr-quality-web.git
 ARG WEB_REF=main
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
@@ -22,8 +26,8 @@ RUN rm -rf web \
 
 # Node + Chromium (Playwright) + util-linux (setpriv, prlimit, unshare) for workspaces.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runner-base
-COPY --from=web /usr/local/bin/node /usr/local/bin/node
-COPY --from=web /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && apt-get update && apt-get install -y --no-install-recommends ca-certificates util-linux iproute2 \
  && npm i -g playwright@1.63.0 && npx playwright install --with-deps chromium \
@@ -44,14 +48,12 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS api
 COPY deploy/vm/healthcheck.sh /usr/local/bin/prq-healthcheck
 # Small heap for a 1 GB machine: workstation GC, conserve memory.
 ENV ASPNETCORE_URLS=http://+:8080 \
-    App__StaticRoot=/app/web \
     Runner__Mode=remote \
     DOTNET_gcServer=0 \
     DOTNET_GCConserveMemory=7 \
     DOTNET_TieredPGO=0
 WORKDIR /app
 COPY --from=build /out/api .
-COPY --from=web /web/apps/shell/dist ./web
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["bash", "/usr/local/bin/prq-healthcheck"]
 ENTRYPOINT ["dotnet", "PrQuality.Api.dll"]

@@ -11,3 +11,6 @@ appsettings.Local.json
 deploy/cloudrun/env.yaml
 env.yaml
 deploy/vm/.env
+
+# A checkout of pr-quality-web for building the allinone image locally
+/web/

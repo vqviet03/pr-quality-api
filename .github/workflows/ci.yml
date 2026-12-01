@@ -45,18 +45,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Web repository access
-        env: { TOKEN: "${{ secrets.WEB_REPO_TOKEN }}" }
-        run: |
-          # pr-quality-web is private: the default token of this repository cannot read it.
-          [ -n "$TOKEN" ] || { echo "::error::Secret WEB_REPO_TOKEN is missing: a fine-grained token with Contents read-only on vqviet03/pr-quality-web (see docs/deploy-vm.md)"; exit 1; }
-      # The Portal is built into the api image from ./web (the Dockerfile only clones when ./web is absent).
-      - uses: actions/checkout@v5
-        with:
-          repository: vqviet03/pr-quality-web
-          ref: main
-          path: web
-          token: ${{ secrets.WEB_REPO_TOKEN }}
       - uses: docker/setup-buildx-action@v3
       - name: Build api and runner images
         run: |

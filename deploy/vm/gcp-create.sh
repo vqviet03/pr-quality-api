@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Creates everything PR Quality needs on Google Cloud, sized for the free tier, and configures the GitHub repository.
 #
-#   e2-micro VM (API + Portal + worker + Caddy)  ──ID token──▶  Cloud Run service "prq-runner" (workspaces, Playwright)
+#   e2-micro VM (API + worker + Caddy)  ──ID token──▶  Cloud Run service "prq-runner" (workspaces, Playwright)
 #
 # - VM: e2-micro, 30 GB standard disk, static IP, its own service account (only allowed to call the runner).
 # - Runner: Cloud Run, scales to zero, no unauthenticated access, its own service account with no permissions.

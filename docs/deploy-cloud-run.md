@@ -30,10 +30,11 @@ Trình duyệt ──HTTPS──▶ Cloud Run service "prq" (1 instance, CPU lu�
 
 - Có Google Cloud project đã bật billing, đã cài `gcloud`, đã đăng nhập (`gcloud auth login`).
 - Có tài khoản Neon và GitHub.
-- Clone repo API (Dockerfile sẽ tự lấy repo web công khai `vqviet03/pr-quality-web`, nhánh `main`):
+- Clone repo API, rồi clone repo web vào thư mục `web/` bên trong (target `allinone` build Portal từ đó; repo web là private nên Dockerfile không tự clone được):
 
 ```bash
 git clone https://github.com/vqviet03/pr-quality-api && cd pr-quality-api
+git clone https://github.com/vqviet03/pr-quality-web web   # cần quyền đọc repo web
 ```
 
 Muốn build từ bản web trên máy hoặc từ một nhánh khác: chép repo web vào thư mục `web/` ngay trong repo API. Dockerfile sẽ ưu tiên `web/` nếu có.
