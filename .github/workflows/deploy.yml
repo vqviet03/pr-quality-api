@@ -97,7 +97,7 @@ jobs:
           # keep it busy; when nothing runs it stops and costs nothing.
           gcloud run deploy "$SERVICE" --region "$REGION" --image "${{ steps.runner_image.outputs.image }}" \
             --service-account "${{ vars.GCP_RUNNER_SA }}" --no-allow-unauthenticated \
-            --execution-environment gen2 --cpu 1 --memory 2Gi --concurrency 40 \
+            --execution-environment gen2 --cpu 1 --memory 4Gi --concurrency 40 \
             --min-instances 0 --max-instances 1 --timeout 3600 --cpu-boost \
             --set-env-vars "Runner__Service__AllowedCallers=${{ vars.GCP_VM_SA }},Runner__Id=cloud-run:$SERVICE" --quiet
           gcloud run services add-iam-policy-binding "$SERVICE" --region "$REGION" \
