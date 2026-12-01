@@ -5,7 +5,7 @@ using PrQuality.Shared;
 
 namespace PrQuality.Projects;
 
-public enum RepoAction { Read, Operate, ApproveScope, Publish, Configure }
+public enum RepoAction { Read, Operate, EditCode, Publish, Configure }
 
 public sealed record RepoAccess(Repository Repo, GitServer Server, GitIdentity? Identity, string? GitPermission, HashSet<string> AppPermissions)
 {
@@ -20,7 +20,8 @@ public sealed record RepoAccess(Repository Repo, GitServer Server, GitIdentity? 
         yield return "read";
         if (CanWriteGit && AppPermissions.Contains(Permissions.RunboxOpen)) yield return "runbox";
         if (CanWriteGit && AppPermissions.Contains(Permissions.ReviewTrigger)) yield return "trigger";
-        if (CanWriteGit && AppPermissions.Contains(Permissions.FixScope)) yield return "approve_scope";
+        // Editing a solution's code (by hand or with AI). A solution is always limited to its repository, so there is no scope step.
+        if (CanWriteGit && AppPermissions.Contains(Permissions.FixScope)) yield return "edit_code";
         if (CanWriteGit && AppPermissions.Contains(Permissions.FixPublish)) yield return "publish";
         if (GitPermission == "admin" && AppPermissions.Contains(Permissions.ProjectSettings)) yield return "configure";
     }
@@ -64,7 +65,7 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
         {
             RepoAction.Read => null,
             RepoAction.Operate => "runbox",
-            RepoAction.ApproveScope => "approve_scope",
+            RepoAction.EditCode => "edit_code",
             RepoAction.Publish => "publish",
             RepoAction.Configure => "configure",
             _ => "x",
@@ -74,7 +75,7 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
             {
                 RepoAction.Configure => "Cần quyền admin trên repository và quyền cấu hình dự án.",
                 RepoAction.Publish => "Cần quyền ghi Git hiện hành và quyền duyệt ghi Git.",
-                RepoAction.ApproveScope => "Cần quyền ghi Git và quyền duyệt phạm vi sửa.",
+                RepoAction.EditCode => "Cần quyền ghi Git và quyền sửa code.",
                 _ => "Cần quyền ghi Git và quyền mở Runbox.",
             });
         return a;
