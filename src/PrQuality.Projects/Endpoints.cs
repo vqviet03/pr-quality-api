@@ -73,7 +73,7 @@ public static class ProjectsEndpoints
             var caps = Json.Deserialize(server.CapabilitiesJson, new Dictionary<string, bool>());
             var secret = secrets.Get(server.WebhookSecretRef);
             if (caps.GetValueOrDefault("webhook") && secret is not null)
-                repo.WebhookInstalled = await host.EnsureWebhookAsync(server, gref, $"{config["App:PublicApiUrl"]?.TrimEnd('/')}/v1/webhooks/{server.Id}", secret, default);
+                repo.WebhookInstalled = await host.EnsureWebhookAsync(server, gref, $"{(config["App:WebhookBaseUrl"] ?? config["App:PublicApiUrl"])?.TrimEnd('/')}/v1/webhooks/{server.Id}", secret, default);
             db.Repos.Add(repo);
             db.Triggers.Add(new Trigger { Id = Guid.NewGuid(), RepoId = repo.Id, Name = "Mặc định" });
             db.Runtimes.Add(new RuntimeProfile { Id = Guid.NewGuid(), RepoId = repo.Id });

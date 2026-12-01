@@ -12,7 +12,8 @@
 | Khóa | Ý nghĩa |
 |---|---|
 | `ConnectionStrings:Postgres` / `:Identity`, `:Projects`, `:Review`, `:Execution` / `:<Module>` | Một DB chung; hoặc một DB cho mỗi nhóm module (4 project Neon); hoặc riêng từng module. Thứ tự tra: module → nhóm → `Postgres`. |
-| `App:FrontendUrl`, `App:PublicApiUrl`, `App:StaticRoot` | URL công khai, thư mục web build |
+| `App:FrontendUrl`, `App:PublicApiUrl`, `App:StaticRoot` | URL công khai (trình duyệt và callback OAuth), thư mục web build |
+| `App:WebhookBaseUrl` | Địa chỉ Git gửi webhook tới, ví dụ `https://api-cqe.eeslern.com` (mặc định = `App:PublicApiUrl`) |
 | `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
 | `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |

@@ -95,6 +95,20 @@ Script tự làm (chạy lại được, không tạo trùng):
 
 Sau đó tạo bản ghi **A** cho domain trỏ về IP mà script in ra. Chưa có domain thì tạm dùng `<IP>.sslip.io`.
 
+**Hai địa chỉ (tùy chọn):** web và API có thể có tên riêng, ví dụ `cqe.eeslern.com` cho web và `api-cqe.eeslern.com` cho API. Tạo bản ghi A cho cả hai, cùng trỏ về IP của VM, và đặt trong `PRQ_ENV_FILE`:
+
+```text
+PRQ_DOMAIN=cqe.eeslern.com
+PRQ_API_DOMAIN=api-cqe.eeslern.com
+App__PublicApiUrl=https://cqe.eeslern.com
+App__FrontendUrl=https://cqe.eeslern.com
+App__WebhookBaseUrl=https://api-cqe.eeslern.com
+```
+
+- **Trình duyệt chỉ dùng địa chỉ web.** Caddy chuyển `/v1` vào API ngay trên VM. Nhờ vậy cookie đăng nhập, luồng realtime và preview Runbox cùng một nguồn, và callback OAuth vẫn là `https://cqe.eeslern.com/v1/auth/github/callback`.
+- **Địa chỉ API** chỉ trả `/v1/*` và `/healthz`. Webhook mà app cài lên GitHub dùng địa chỉ này.
+- **Ẩn IP:** cả hai bản ghi A đều trả IP của VM, nên ai tra DNS cũng thấy. Muốn ẩn IP, chuyển DNS của domain sang Cloudflare và bật proxy (biểu tượng đám mây màu cam) cho cả hai bản ghi. Sau đó giới hạn firewall cổng 80/443 chỉ cho dải IP của Cloudflare.
+
 ## 4. Cấu hình trên GitHub
 
 `pr-quality-api` → **Settings → Secrets and variables → Actions**:

@@ -29,11 +29,13 @@ wait_healthy() {
 }
 
 check_public() {
-  local domain
-  domain=$(grep -E '^PRQ_DOMAIN=' .env | cut -d= -f2- || true)
-  [ -n "$domain" ] || return 0
-  if curl -fs --max-time 15 "https://$domain/healthz" >/dev/null; then echo "Public check OK: https://$domain"
-  else echo "::warning::https://$domain/healthz is not reachable yet (DNS or certificate?)"; fi
+  local key domain
+  for key in PRQ_DOMAIN PRQ_API_DOMAIN; do
+    domain=$(grep -E "^$key=" .env | cut -d= -f2- || true)
+    [ -n "$domain" ] || continue
+    if curl -fs --max-time 15 "https://$domain/healthz" >/dev/null; then echo "Public check OK: https://$domain"
+    else echo "::warning::https://$domain/healthz is not reachable yet (DNS or certificate?)"; fi
+  done
 }
 
 if [ "${1:-}" = "--restart" ]; then

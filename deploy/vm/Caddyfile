@@ -1,7 +1,23 @@
+# Web address (PRQ_DOMAIN): the Portal, with the API under /v1 on the same origin, so session cookies, server-sent
+# events and the Runbox preview stay first-party. Browsers only ever talk to this host.
 {$PRQ_DOMAIN} {
 	encode zstd gzip
 	reverse_proxy app:8080 {
 		# Server-sent events (Runbox, notifications) must not be buffered.
 		flush_interval -1
+	}
+}
+
+# API address (PRQ_API_DOMAIN, optional): Git webhooks and direct API clients. Only /v1 and the health check.
+{$PRQ_API_DOMAIN} {
+	encode zstd gzip
+	@api path /v1/* /healthz
+	handle @api {
+		reverse_proxy app:8080 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond "Not found" 404
 	}
 }
