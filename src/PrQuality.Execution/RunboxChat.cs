@@ -13,7 +13,8 @@ public sealed class RunboxChatPayload { public Guid SessionId { get; set; } publ
 /// then a proposed change (code, test, mock, fixture or request) is stored and announced on the activity channel.
 /// The HTTP request that sent the message has already returned.
 /// </summary>
-public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, RunboxEvents events, IRunner runner, AgentRunner agents, IClock clock, ILogger<RunboxChatHandler> log) : IJobHandler
+public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, RunboxEvents events, IRunner runner, AgentRunner agents, IClock clock,
+    PrQuality.Projects.ProjectsDbContext projects, PrQuality.Projects.Code.RepoCode code, ILogger<RunboxChatHandler> log) : IJobHandler
 {
     public const string JobKind = "runbox.chat";
     public const string Marker = "<<<PROPOSAL>>>";
@@ -31,16 +32,25 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
         if (s is null || s.Status == "Ended") return new JobOutcome.Done(new { skipped = "session_ended" });
 
         var files = new Dictionary<string, string>();
+        var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == s.RepoId, ctx.CancellationToken);
+        PrQuality.Projects.Code.RepoTools? tools = null;
         if (live.Sessions.GetValueOrDefault(p.SessionId) is { } st)
+        {
             files = await runner.ListFilesAsync(st.Workspace, "", "", 200, ctx.CancellationToken);
+            // The tools read the session's own workspace (with its applied changes), never another repository on the runner.
+            tools = code.Tools(repo, new WorkspaceRepoFiles(runner, st.Workspace, s.Code));
+        }
+        const int toolCalls = 8;
 
         var stream = new MarkerStream(Marker, t => events.AppendAsync(p.SessionId, Channels.Chat, "chat.agent_delta", new { replyTo = p.MessageId, text = t }));
         AgentResult result;
         try
         {
-            result = await agents.RunAsync(s.OrgId, s.RepoId, AgentRole.FixProposer, SystemPrompt,
-                $"Instruction: {p.Text}\nFiles: {string.Join(", ", files.Keys)}", new FixAgentContext(files, p.Text, null, null), files.Keys,
-                ctx.CancellationToken, stream.WriteAsync);
+            result = await agents.RunAsync(s.OrgId, s.RepoId, AgentRole.FixProposer, SystemPrompt + (tools is null ? "" : PrQuality.Projects.Code.RepoTools.Hint(toolCalls)),
+                $"Instruction: {p.Text}" + (tools is null ? $"\nFiles: {string.Join(", ", files.Keys)}" : ""), new FixAgentContext(files, p.Text, null, null), [],
+                ctx.CancellationToken, stream.WriteAsync,
+                tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ctx.CancellationToken), PrQuality.Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls));
+            if (tools is not null) await code.RecordReadsAsync(result.RunId, tools.Reads, ctx.CancellationToken);
             await stream.FlushAsync();
         }
         catch (Exception ex) when (ex is TransientAiException or AppException)
@@ -52,7 +62,7 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
 
         var (reply, proposal, read) = Parse(result.Text);
         if (!stream.Any && reply.Length > 0) await events.AppendAsync(p.SessionId, Channels.Chat, "chat.agent_delta", new { replyTo = p.MessageId, text = reply });
-        foreach (var f in read.Distinct()) await events.AppendAsync(p.SessionId, Channels.Activity, "agent.read_file", new { path = f, status = "done" });
+        foreach (var f in read.Concat(tools?.Reads.Select(r => r.Split(':')[0]) ?? []).Distinct()) await events.AppendAsync(p.SessionId, Channels.Activity, "agent.read_file", new { path = f, status = "done" });
         RunboxChange? change = null;
         if (proposal is { } pr)
         {
@@ -82,4 +92,12 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
     }
 
     private sealed record ProposalTail(AgentProposal? Proposal, List<string>? FilesRead);
+}
+
+/// <summary>Files of one Runbox session's workspace. Listing uses the repository's code index.</summary>
+public sealed class WorkspaceRepoFiles(IRunner runner, string workspace, string label) : PrQuality.Projects.Code.IRepoFiles
+{
+    public string Label => label;
+    public async Task<string?> ReadAsync(string path, CancellationToken ct) => (await runner.ReadFilesAsync(workspace, [path], ct)).GetValueOrDefault(path);
+    public Task<IReadOnlyList<string>?> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<string>?>(null);
 }

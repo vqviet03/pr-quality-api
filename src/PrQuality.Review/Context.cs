@@ -56,20 +56,7 @@ public static partial class ReviewContext
         $"### {s.Path}:{s.Start}-{s.End} ({s.Kind}: {s.Reason})\n```\n{s.Text}```"));
 
     /// <summary>Compact repository summary from the latest project map, used as the cached prompt prefix.</summary>
-    public static string Summary(Repository repo, MapContent? map)
-    {
-        var sb = new StringBuilder($"Repository {repo.FullName} (default branch {repo.DefaultBranch}).\n");
-        if (map is null) return sb.ToString();
-        if (map.EntryPoints.Count > 0) sb.AppendLine("Entry points: " + string.Join(", ", map.EntryPoints.Take(15)));
-        foreach (var s in map.Sections)
-        {
-            sb.AppendLine($"## {s.Title}: {s.Summary}");
-            foreach (var i in s.Items.Take(12))
-                sb.AppendLine($"- {i.Title}: {i.Description}" + (i.Sources.Count > 0 ? $" [{string.Join(", ", i.Sources.Take(3).Select(x => x.Path))}]" : ""));
-        }
-        var text = sb.ToString();
-        return text.Length > 12_000 ? text[..12_000] : text;
-    }
+    public static string Summary(Repository repo, MapContent? map) => RepoCode.Summary(repo, map);
 }
 
 /// <summary>
@@ -173,53 +160,11 @@ public sealed class ReviewContextBuilder(ProjectsDbContext projects)
     }
 }
 
-/// <summary>Tools the reviewer may call to read more code itself, within the organization's limit. Read-only, this commit only.</summary>
-public sealed class ReviewTools(ProjectsDbContext projects, Repository repo, GitServer server, IGitHost host, GitRepoRef gref, string headSha, IReadOnlyList<PrFile> files)
+/// <summary>The reviewer's tools: the shared repository tools at the pull request's head, with the pull request's own files.</summary>
+public static class ReviewTools
 {
-    private const int MaxLines = 150;
-    public List<string> Reads { get; } = [];
+    public static IReadOnlyList<AgentTool> Definitions => RepoTools.Definitions;
 
-    public static readonly IReadOnlyList<AgentTool> Definitions =
-    [
-        new("read_file", "Read lines of a file of this repository at the pull request's head commit. Returns numbered lines (at most 150).",
-            new Dictionary<string, object>
-            {
-                ["path"] = new { type = "string", description = "Path from the repository root" },
-                ["start_line"] = new { type = "integer", description = "First line (1-based)" },
-                ["end_line"] = new { type = "integer", description = "Last line (inclusive)" },
-            }, ["path"]),
-        new("find_symbol", "Find where a function, method, class or type is declared in this repository (and in the pull request). Returns path:line ranges.",
-            new Dictionary<string, object> { ["name"] = new { type = "string", description = "Exact name" } }, ["name"]),
-    ];
-
-    public async Task<string> RunAsync(string tool, JsonElement input, CancellationToken ct)
-    {
-        switch (tool)
-        {
-            case "read_file":
-            {
-                var path = input.TryGetProperty("path", out var p) ? p.GetString()?.Trim().TrimStart('/') : null;
-                if (string.IsNullOrEmpty(path) || path.Contains("..")) return "Error: give a path from the repository root.";
-                var content = files.FirstOrDefault(f => f.Path == path)?.Content ?? await host.GetFileAsync(server, gref, headSha, path, ct);
-                if (content is null) return $"Error: {path} does not exist at this commit.";
-                var start = input.TryGetProperty("start_line", out var s) && s.TryGetInt32(out var si) ? Math.Max(1, si) : 1;
-                var end = input.TryGetProperty("end_line", out var e) && e.TryGetInt32(out var ei) ? ei : start + MaxLines - 1;
-                end = Math.Min(end, start + MaxLines - 1);
-                Reads.Add($"{path}:{start}-{end}@{headSha[..7]}");
-                var total = content.Count(c => c == '\n') + 1;
-                return $"{path} (lines {start}-{Math.Min(end, total)} of {total})\n" + ReviewContext.Numbered(content, start, end);
-            }
-            case "find_symbol":
-            {
-                var name = input.TryGetProperty("name", out var n) ? n.GetString()?.Trim() : null;
-                if (string.IsNullOrEmpty(name)) return "Error: give a name.";
-                var prPaths = files.Select(f => f.Path).ToHashSet();
-                var inRepo = await projects.CodeSymbols.AsNoTracking().Where(x => x.RepoId == repo.Id && x.Name == name && !prPaths.Contains(x.Path)).Take(20).ToListAsync(ct);
-                var inPr = files.SelectMany(f => CodeFiles.Symbols(f.Content).Where(x => x.Name == name).Select(x => $"{f.Path}:{x.Line}-{x.EndLine} ({x.Kind}, changed in this pull request)"));
-                var lines = inRepo.Select(x => $"{x.Path}:{x.Line}-{x.EndLine} ({x.Kind})").Concat(inPr).ToList();
-                return lines.Count == 0 ? $"No declaration named {name} found." : string.Join("\n", lines);
-            }
-            default: return $"Error: unknown tool {tool}.";
-        }
-    }
+    public static RepoTools Create(ProjectsDbContext projects, Repository repo, GitServer server, IGitHost host, GitRepoRef gref, string headSha, IReadOnlyList<PrFile> files) =>
+        new(projects, repo.Id, new GitRepoFiles(host, server, gref, headSha, files.ToDictionary(f => f.Path, f => f.Content)));
 }

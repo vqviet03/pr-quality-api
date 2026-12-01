@@ -72,7 +72,7 @@ public sealed class ToolLoopTests
         Assert.Equal("tu_1", result["tool_use_id"]!.GetValue<string>());
         // Every turn keeps the same cached prefix and tool list; only the last forbids calling tools.
         Assert.All(bodies, x => Assert.Equal("summary", x["system"]![0]!["text"]!.GetValue<string>()));
-        Assert.All(bodies, x => Assert.Equal(2, x["tools"]!.AsArray().Count));
+        Assert.All(bodies, x => Assert.Equal(5, x["tools"]!.AsArray().Count));
         Assert.Equal(["auto", "auto", "none"], bodies.Select(x => x["tool_choice"]!["type"]!.GetValue<string>()));
     }
 }

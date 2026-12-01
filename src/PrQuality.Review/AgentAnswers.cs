@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using PrQuality.AI;
 using PrQuality.Execution;
 using PrQuality.Projects;
+using PrQuality.Projects.Code;
 using PrQuality.Shared;
 using PrQuality.Shared.Jobs;
 using PrQuality.Shared.Realtime;
@@ -23,7 +24,7 @@ public sealed class AgentAnswerPayload
 /// tabs as it is written (text deltas keyed by the reply id); the finished answer, its sources and kind are then saved.
 /// </summary>
 public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext projects, ExecutionDbContext execution, AgentRunner agents, ChangeFeed feed,
-    ILogger<AgentAnswerHandler> log) : IJobHandler
+    RepoCode code, ILogger<AgentAnswerHandler> log) : IJobHandler
 {
     public const string JobKind = "agent.answer";
     public const string Marker = "<<<DETAILS>>>";
@@ -37,11 +38,12 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
         var p = ctx.Payload<AgentAnswerPayload>();
         var msg = await db.Messages.FirstOrDefaultAsync(m => m.Id == p.MessageId, ctx.CancellationToken);
         if (msg is null || msg.Status != "answering") return new JobOutcome.Done(null);
-        var (system, user, context, sources) = p.FindingId is { } fid ? await ForFinding(fid, p.Question, ctx.CancellationToken) : await ForProjects(p.RepoIds, p.Question, ctx.CancellationToken);
+        var (system, user, context, sources, options, reads) = p.FindingId is { } fid ? await ForFinding(fid, p.Question, ctx.CancellationToken) : await ForProjects(p.RepoIds, p.Question, ctx.CancellationToken);
         var stream = new MarkerStream(Marker, t => { feed.Publish(new TextDelta(msg.UserId, msg.Id.ToString(), t)); return Task.CompletedTask; });
         try
         {
-            var res = await agents.RunAsync(msg.OrgId, msg.RepoId, AgentRole.Explainer, system + Format, user, context, sources, ctx.CancellationToken, stream.WriteAsync);
+            var res = await agents.RunAsync(msg.OrgId, msg.RepoId, AgentRole.Explainer, system + Format, user, context, sources, ctx.CancellationToken, stream.WriteAsync, options);
+            await code.RecordReadsAsync(res.RunId, reads(), ctx.CancellationToken);
             await stream.FlushAsync();
             var (prose, json) = MarkerStream.Split(res.Text, Marker);
             var details = json is null ? null : AgentRunner.ParseJson<Details?>(json, null);
@@ -65,20 +67,28 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
 
     private sealed record Details(string? Kind, List<SourceRef>? Sources, bool RequestChange);
 
-    private async Task<(string, string, object, IEnumerable<string>)> ForFinding(Guid id, string question, CancellationToken ct)
+    private const int ToolCalls = 6;
+
+    private async Task<(string, string, object, IEnumerable<string>, AgentCallOptions?, Func<IEnumerable<string>>)> ForFinding(Guid id, string question, CancellationToken ct)
     {
         var f = await db.Findings.AsNoTracking().FirstAsync(x => x.Id == id, ct);
+        var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == f.RepoId, ct);
+        var tools = await code.ToolsAsync(repo, f.CommitSha, null, ct);
+        // The flagged lines go in the prompt; anything else the model reads itself with the tools.
+        var snippet = f.FilePath is { } fp && f.Line is { } fl && await tools.RunAsync("read_file", System.Text.Json.JsonSerializer.SerializeToElement(new { path = fp, start_line = Math.Max(1, fl - 15), end_line = fl + 15 }), ct) is { } t && !t.StartsWith("Error") ? t : null;
         var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
         var runIds = ev.Where(e => e.RunId is not null).Select(e => e.RunId!.Value).ToList();
         var lines = await execution.Logs.AsNoTracking().Where(l => runIds.Contains(l.RunId) && (l.Level == "error" || l.Level == "warn")).OrderBy(l => l.Id).Take(20)
             .Select(l => $"[{l.Source}/{l.Level}] {l.Text}").ToListAsync(ct);
         var sources = Json.Deserialize(f.SourcesJson, new List<SourceRef>());
-        return ("Explain the finding using only the report, code and logs provided. Cite sources. Separate conclusions from hypotheses.",
-            $"Finding {f.Code}: {f.Title}\n{f.Summary}\nCondition: {f.Condition}\nImpact: {f.Impact}\nLogs:\n{string.Join("\n", lines)}\nQuestion: {question}",
-            new ExplainContext(question, f.Title, f.Summary, f.Condition, f.Impact, f.Verification, sources, lines, []), sources.Select(s => $"{s.Path}:{s.Line}"));
+        return ("Explain the finding using the report, the repository's code and logs. Cite sources. Separate conclusions from hypotheses." + RepoTools.Hint(ToolCalls),
+            $"Finding {f.Code}: {f.Title}\n{f.Summary}\nCondition: {f.Condition}\nImpact: {f.Impact}\nLocation: {f.FilePath}:{f.Line} at {f.CommitSha[..Math.Min(7, f.CommitSha.Length)]}\n" +
+            (snippet is null ? "" : $"Code:\n{snippet}\n") + $"Logs:\n{string.Join("\n", lines)}\nQuestion: {question}",
+            new ExplainContext(question, f.Title, f.Summary, f.Condition, f.Impact, f.Verification, sources, lines, []), sources.Select(s => $"{s.Path}:{s.Line}"),
+            new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, ToolCalls), () => tools.Reads);
     }
 
-    private async Task<(string, string, object, IEnumerable<string>)> ForProjects(List<Guid> ids, string question, CancellationToken ct)
+    private async Task<(string, string, object, IEnumerable<string>, AgentCallOptions?, Func<IEnumerable<string>>)> ForProjects(List<Guid> ids, string question, CancellationToken ct)
     {
         var knowledge = new List<(string, string, List<SourceRef>)>();
         foreach (var m in await projects.Maps.AsNoTracking().Where(m => ids.Contains(m.RepoId) && m.Status == "Ready").OrderByDescending(m => m.CompletedAt).ToListAsync(ct))
@@ -90,8 +100,19 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
         }
         foreach (var f in await db.Findings.AsNoTracking().Where(f => ids.Contains(f.RepoId)).OrderByDescending(f => f.CreatedAt).Take(100).ToListAsync(ct))
             knowledge.Add(($"Phát hiện {f.Code} · {f.Title}", f.Summary, Json.Deserialize(f.SourcesJson, new List<SourceRef>())));
-        return ("Answer questions about the user's projects using only the provided knowledge. Cite sources; mark inferences as hypothesis.",
+        // Code tools over exactly the repositories the asker could read when asking.
+        var repos = await projects.Repos.AsNoTracking().Where(r => ids.Contains(r.Id)).Take(10).ToListAsync(ct);
+        var perRepo = new Dictionary<string, RepoTools>();
+        foreach (var r in repos) perRepo[r.FullName] = await code.ToolsAsync(r, null, null, ct);
+        var multi = new MultiRepoTools(perRepo);
+        AgentCallOptions? options = repos.Count switch
+        {
+            0 => null,
+            1 => new AgentCallOptions(await code.SummaryAsync(repos[0], ct), RepoTools.Definitions, perRepo.Values.First().RunAsync, ToolCalls),
+            _ => new AgentCallOptions(null, multi.Definitions, multi.RunAsync, ToolCalls),
+        };
+        return ("Answer questions about the user's projects using the provided knowledge and the repositories' code. Cite sources; mark inferences as hypothesis." + (options is null ? "" : RepoTools.Hint(ToolCalls)),
             $"Knowledge:\n{string.Join("\n", knowledge.Take(80).Select(k => $"- {k.Item1}: {k.Item2} [{string.Join(", ", k.Item3.Select(s => $"{s.Path}:{s.Line}"))}]"))}\nQuestion: {question}",
-            new ExplainContext(question, null, null, null, null, null, [], [], knowledge), ids.Select(i => $"repo:{i}"));
+            new ExplainContext(question, null, null, null, null, null, [], [], knowledge), ids.Select(i => $"repo:{i}"), options, () => multi.Reads);
     }
 }

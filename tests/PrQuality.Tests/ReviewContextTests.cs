@@ -58,7 +58,7 @@ public sealed class ReviewContextTests(ApiFactory f) : IClassFixture<ApiFactory>
         var server = await sp.GetRequiredService<AccessDbContext>().GitServers.AsNoTracking().FirstAsync(s => s.Id == repo.GitServerId);
         var host = sp.GetServices<IGitHost>().First(h => h.Kind == server.Kind);
         var pr = await projects.Pulls.AsNoTracking().FirstAsync(p => p.RepoId == repo.Id);
-        var tools = new ReviewTools(projects, repo, server, host, new GitRepoRef(repo.Owner, repo.Name), pr.HeadSha, []);
+        var tools = ReviewTools.Create(projects, repo, server, host, new GitRepoRef(repo.Owner, repo.Name), pr.HeadSha, []);
         JsonElement Args(object o) => JsonSerializer.SerializeToElement(o);
 
         var read = await tools.RunAsync("read_file", Args(new { path = "server.js", start_line = 1, end_line = 3 }), default);
@@ -68,6 +68,14 @@ public sealed class ReviewContextTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.StartsWith("Error", await tools.RunAsync("read_file", Args(new { path = "nope.js" }), default));
         Assert.Contains("lib/validate.js:1-", await tools.RunAsync("find_symbol", Args(new { name = "validateQuestion" }), default));
         Assert.Equal(["server.js:1-3@" + pr.HeadSha[..7]], tools.Reads);
+        // A range already returned is not sent again (saves tokens).
+        Assert.Contains("already returned", await tools.RunAsync("read_file", Args(new { path = "server.js", start_line = 1, end_line = 3 }), default));
+        // Git and Runbox internals and absolute paths are out of reach.
+        foreach (var bad in new[] { ".git/config", "/etc/passwd", ".runbox/mocks.json", "a/../../x", "C:/x" })
+            Assert.StartsWith("Error", await tools.RunAsync("read_file", Args(new { path = bad }), default));
+        Assert.Contains("server.js", await tools.RunAsync("list_files", Args(new { path_prefix = "" }), default));
+        Assert.Contains("server.js:1:", await tools.RunAsync("search_code", Args(new { query = "require('http')" }), default));
+        Assert.Contains("validateQuestion", await tools.RunAsync("find_references", Args(new { name = "validateQuestion" }), default));
     }
 
     [Fact]
@@ -86,12 +94,12 @@ public sealed class ReviewContextTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal("ephemeral", system[0].GetProperty("cache_control").GetProperty("type").GetString());
         Assert.False(system[1].TryGetProperty("cache_control", out _));
         Assert.Equal("ephemeral", body.GetProperty("cache_control").GetProperty("type").GetString());
-        Assert.Equal(["read_file", "find_symbol"], body.GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()!));
+        Assert.Equal(["list_files", "read_file", "find_symbol", "find_references", "search_code"], body.GetProperty("tools").EnumerateArray().Select(t => t.GetProperty("name").GetString()!));
         Assert.Equal("auto", body.GetProperty("tool_choice").GetProperty("type").GetString());
 
         using var spentDoc = JsonDocument.Parse(JsonSerializer.Serialize(AnthropicModelProvider.BuildParams(req, [new UserMessageParam { Content = "diff" }], allowTools: false)));
         var spent = spentDoc.RootElement.GetProperty("RawBodyData");
         Assert.Equal("none", spent.GetProperty("tool_choice").GetProperty("type").GetString());
-        Assert.Equal(2, spent.GetProperty("tools").GetArrayLength());   // same tools, so the cached prefix still matches
+        Assert.Equal(5, spent.GetProperty("tools").GetArrayLength());   // same tools, so the cached prefix still matches
     }
 }
