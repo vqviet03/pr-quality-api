@@ -15,7 +15,39 @@ using PrQuality.Shared.Platform;
 namespace PrQuality.Execution;
 
 /// <summary>Result of one start attempt: which step failed and the last lines of its output.</summary>
-public sealed record BootResult(bool Ok, string Step, string Message, string LogTail, bool UsedCache);
+public sealed record BootResult(bool Ok, string Step, string Message, string LogTail, bool UsedCache)
+{
+    /// <summary>The runner or npm itself failed (memory, disk, network), not the repository's code or its profile: the AI cannot fix it.</summary>
+    public string? Infrastructure { get; init; }
+}
+
+/// <summary>Recognises failures of the machine a command ran on rather than of the repository: the model cannot repair those.</summary>
+public static class InfraFailure
+{
+    private static readonly (string Pattern, string Reason)[] Signs =
+    [
+        ("Exit handler never called", "npm dừng đột ngột (thường do thiếu bộ nhớ hoặc mất kết nối tới registry)"),
+        ("JavaScript heap out of memory", "Node hết bộ nhớ"),
+        ("Cannot allocate memory", "Runner hết bộ nhớ"),
+        ("ENOMEM", "Runner hết bộ nhớ"),
+        ("ENOSPC", "Runner hết dung lượng đĩa"),
+        ("EMFILE", "Runner hết số file được mở"),
+        ("ECONNRESET", "Kết nối tới registry bị ngắt"),
+        ("ETIMEDOUT", "Kết nối tới registry quá thời gian"),
+        ("EAI_AGAIN", "Runner không phân giải được tên miền registry"),
+        ("socket hang up", "Kết nối tới registry bị ngắt"),
+        ("network aborted", "Kết nối tới registry bị ngắt"),
+    ];
+
+    /// <summary>The reason when the output (or an exit code 137/139, i.e. killed for memory) shows a machine failure, otherwise null.</summary>
+    public static string? Detect(int exitCode, string output)
+    {
+        if (exitCode is 137 or 139) return "Tiến trình bị hệ điều hành dừng (thường do thiếu bộ nhớ)";
+        foreach (var (pattern, reason) in Signs)
+            if (output.Contains(pattern, StringComparison.Ordinal)) return reason;
+        return null;
+    }
+}
 
 /// <summary>What the environment agent decided about a failed start.</summary>
 public sealed class EnvDiagnosis
@@ -82,6 +114,23 @@ public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
     public const string MocksFile = ".runbox/mocks.json";
     public const string HitsFile = ".runbox/mock-hits.jsonl";
 
+    /// <summary>Adds the end of npm's own debug log to the output: it says what failed (a killed child process, a dropped socket).</summary>
+    private async Task KeepNpmLogAsync(string ws, RuntimeConfig rc, Action<string> keep, CancellationToken ct)
+    {
+        try
+        {
+            var r = await runner.ExecAsync(ws, "f=$(ls -t \"$HOME\"/.npm/_logs/*.log 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 40 \"$f\"; true", rc.With(c => c.CommandTimeoutSeconds = 30), null, ct);
+            foreach (var line in r.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)) keep("[npm-log] " + line.TrimEnd());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "No npm log for {Ws}", ws); }
+    }
+
+    private async Task CleanNpmCacheAsync(string ws, RuntimeConfig rc, CancellationToken ct)
+    {
+        try { await runner.ExecAsync(ws, "rm -rf \"$HOME/.npm/_cacache\" \"$HOME/.npm/_npx\"", rc.With(c => c.CommandTimeoutSeconds = 60), null, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "Could not clean the npm cache of {Ws}", ws); }
+    }
+
     public async Task<BootResult> BootAsync(string ws, RuntimeConfig rc, Func<string, string, string, Task> onOutput, CancellationToken ct)
     {
         var tail = new Queue<string>();
@@ -111,8 +160,22 @@ public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
             }
             if (!usedCache)
             {
-                var r = await runner.ExecAsync(ws, install, rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600)), Out("install"), ct);
-                if (r.ExitCode != 0) return new(false, "install", r.TimedOut ? "Cài đặt thư viện quá thời gian" : $"Cài đặt thư viện thất bại (mã {r.ExitCode})", Tail(), false);
+                var installRc = rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600));
+                var r = await runner.ExecAsync(ws, install, installRc, Out("install"), ct);
+                string? infra = null;
+                // A failure of the machine (memory, network) is retried once as it is; asking the model about it never helps.
+                if (r.ExitCode != 0 && !r.TimedOut && InfraFailure.Detect(r.ExitCode, r.Stdout + r.Stderr) is { } first)
+                {
+                    Keep($"[install] {first}; thử lại một lần");
+                    await onOutput("install", "stderr", $"{first}. Đang thử lại một lần (không cần AI).");
+                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                    r = await runner.ExecAsync(ws, install, installRc, Out("install"), ct);
+                }
+                if (r.ExitCode != 0 && !r.TimedOut) infra = InfraFailure.Detect(r.ExitCode, r.Stdout + r.Stderr);
+                if (r.ExitCode != 0) await KeepNpmLogAsync(ws, rc, Keep, ct);
+                // npm's download cache is only useful to this one install; in a RAM-backed workspace it is memory we need for the app.
+                await CleanNpmCacheAsync(ws, rc, ct);
+                if (r.ExitCode != 0) return new BootResult(false, "install", r.TimedOut ? "Cài đặt thư viện quá thời gian" : $"Cài đặt thư viện thất bại (mã {r.ExitCode})", Tail(), false) { Infrastructure = infra };
                 if (key is not null)
                 {
                     try { await runner.SaveCacheAsync(ws, key, rc.CachePaths.Select(Dir).ToArray(), ct); }
@@ -390,6 +453,15 @@ public sealed class RunboxEnvRunner(RunboxBooter booter, RunboxEnvironments envs
                 await envs.RecordAsync(repo.Id, attempt == 0 ? "start" : "repaired", true, "ready", attempt == 0 ? "Khởi động thành công" : "Khởi động thành công sau khi AI sửa môi trường",
                     null, by, "ready", last.LogTail, null, ct);
                 return new(true, rc, last, diagnosis);
+            }
+            if (last.Infrastructure is { } infra)
+            {
+                // The machine failed, not the repository or its profile: no model call, no profile change, one clear message.
+                var message = $"Runner gặp lỗi khi cài thư viện: {infra}. Không phải lỗi của repository nên không cần AI sửa. Hãy thử lại; nếu vẫn lỗi, tăng bộ nhớ của runner.";
+                diagnosis = new EnvDiagnosis { Kind = "infrastructure", Summary = message, Explanation = last.Message };
+                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, message, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
+                await onEvent("env.unresolved", new { message, step = last.Step });
+                return new(false, rc, last, diagnosis);
             }
             await onEvent("env.diagnosing", new { message = "AI đang chẩn đoán lỗi khởi động", step = last.Step, error = last.Message });
             try { diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id, new EnvDoctorContext(RunboxProfiles.Public(rc), last, RunboxEnvironments.DoctorFiles(files, rc, last.LogTail)), ct); }

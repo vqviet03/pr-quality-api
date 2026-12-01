@@ -149,6 +149,44 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task A_failing_machine_is_retried_once_and_reported_without_asking_the_model()
+    {
+        var (_, prId) = await Flows.Reviewed(f);
+        var repoId = await RepoIdAsync(prId);
+        using var scope = f.Services.CreateScope();
+        var sp = scope.ServiceProvider;
+        var repo = await sp.GetRequiredService<ProjectsDbContext>().Repos.AsNoTracking().FirstAsync(r => r.Id == repoId);
+        await sp.GetRequiredService<RunboxEnvironments>().GetAsync(repo, default);
+        var runner = sp.GetRequiredService<IRunner>();
+        var ai = sp.GetRequiredService<PrQuality.AI.AiDbContext>();
+        var before = await ai.AgentRuns.CountAsync(r => r.Role == "runbox_env");
+        await runner.PrepareAsync("envtest-infra", new Dictionary<string, string> { ["package.json"] = "{}" }, default);
+        // Every attempt dies the way npm does when its machine runs out of memory; each attempt leaves a mark.
+        var rc = new RuntimeConfig { StartCommand = "node server.js", InstallCommand = "echo x >> attempts.txt; echo 'npm error Exit handler never called!' >&2; exit 1" };
+        var seen = new List<string>();
+        var outcome = await sp.GetRequiredService<RunboxEnvRunner>().RunAsync(repo, "envtest-infra", rc, new Dictionary<string, string>(), null,
+            (type, _) => { seen.Add(type); return Task.CompletedTask; }, (_, _, _) => Task.CompletedTask, 3, default);
+        var attempts = (await runner.ReadFilesAsync("envtest-infra", ["attempts.txt"], default))["attempts.txt"];
+        await runner.DestroyAsync("envtest-infra", default);
+
+        Assert.False(outcome.Ok);
+        Assert.Equal("infrastructure", outcome.Diagnosis!.Kind);
+        Assert.Equal(2, attempts!.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);   // the install and its one retry
+        Assert.Contains("env.unresolved", seen);
+        Assert.DoesNotContain("env.diagnosing", seen);
+        Assert.Equal(before, await ai.AgentRuns.CountAsync(r => r.Role == "runbox_env"));   // no model call
+    }
+
+    [Theory]
+    [InlineData(1, "npm error Exit handler never called!", true)]
+    [InlineData(137, "", true)]
+    [InlineData(1, "npm error code ECONNRESET", true)]
+    [InlineData(1, "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/nope", false)]
+    [InlineData(1, "SyntaxError: Unexpected token", false)]
+    public void Machine_failures_are_told_apart_from_repository_failures(int exitCode, string output, bool infrastructure) =>
+        Assert.Equal(infrastructure, InfraFailure.Detect(exitCode, output) is not null);
+
+    [Fact]
     public async Task Tcp_apps_reach_their_mocks_and_dependency_installs_are_reused()
     {
         using var scope = f.Services.CreateScope();

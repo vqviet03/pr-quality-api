@@ -68,6 +68,12 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     private static partial System.Text.RegularExpressions.Regex EnvName();
     private static readonly HashSet<string> ReservedEnv = new(StringComparer.OrdinalIgnoreCase) { "PATH", "HOME", "PORT", "PRQ_RUNBOX", "LD_PRELOAD", "LD_LIBRARY_PATH" };
 
+    private static readonly (string, string)[] NpmDefaults =
+    [
+        ("npm_config_audit", "false"), ("npm_config_fund", "false"), ("npm_config_update_notifier", "false"), ("npm_config_progress", "false"),
+        ("npm_config_prefer_offline", "true"), ("npm_config_maxsockets", "8"), ("npm_config_fetch_retries", "5"), ("npm_config_fetch_retry_mintimeout", "2000"),
+    ];
+
     private string CacheRoot => Path.Combine(Root, ".cache");
 
     private string Dir(string id) => Path.Combine(Root, Workspaces.Check(id));
@@ -160,6 +166,10 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         psi.Environment["PATH"] = SandboxPath;
         psi.Environment["HOME"] = dir;
         psi.Environment["NODE_ENV"] = "test";
+        // npm defaults for a small, shared machine (the profile's own environment below may override them): no audit, funding or
+        // update checks (network calls and memory for nothing), fewer parallel sockets (less memory, fewer dropped connections),
+        // and more retries for a registry that resets a connection.
+        foreach (var (k, v) in NpmDefaults) psi.Environment[k] = v;
         // Profile environment first, so the runner's own variables below always win.
         var tcp = rc.Listen == "tcp";
         foreach (var (k, v) in rc.Env.Concat(rc.ResolvedSecrets))
@@ -360,12 +370,25 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         return true;
     }
 
+    /// <summary>Size of a folder in MB (0 when it does not exist).</summary>
+    private static long DirectoryMb(string path)
+    {
+        if (!Directory.Exists(path)) return 0;
+        long bytes = 0;
+        foreach (var f in new DirectoryInfo(path).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+            bytes += f.Length;
+        return bytes / (1024 * 1024);
+    }
+
     public async Task SaveCacheAsync(string id, string key, string[] paths, CancellationToken ct)
     {
         var dir = Existing(id);
         Directory.CreateDirectory(CacheRoot);
         var target = Path.Combine(CacheRoot, CacheKey(key));
         var tmp = target + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+        // The runner's disk may be memory (Cloud Run): do not keep a copy of a very large dependency tree.
+        var maxMb = config.GetValue("Runner:CacheMaxMb", 300);
+        if (maxMb > 0 && paths.Select(Workspaces.SafeRelative).Sum(rel => DirectoryMb(Path.Combine(dir, rel))) > maxMb) return;
         try
         {
             foreach (var rel in paths.Select(Workspaces.SafeRelative))
@@ -380,7 +403,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         }
         finally { try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch (IOException) { } }
         // Keep the most recently used entries only (disk on the runner is limited).
-        var keep = config.GetValue("Runner:CacheEntries", 6);
+        var keep = config.GetValue("Runner:CacheEntries", 2);
         foreach (var old in new DirectoryInfo(CacheRoot).GetDirectories().OrderByDescending(d => d.LastWriteTimeUtc).Skip(keep))
             try { old.Delete(true); } catch (IOException) { }
     }
