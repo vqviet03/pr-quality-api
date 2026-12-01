@@ -43,6 +43,7 @@ public static class RunnerService
     private sealed record WriteBody(List<FileWrite> Files);
     public sealed record FileWrite(string Path, string? Content);
     private sealed record ReadBody(List<string> Paths);
+    private sealed record CacheBody(string Key, string[] Paths);
     private sealed record ListBody(string Prefix, string Suffix, int Max);
     private sealed record ExecBody(string Command, RuntimeConfig Config);
     private sealed record AppBody(RuntimeConfig Config);
@@ -119,7 +120,8 @@ public static class RunnerService
         // Reverse proxy to the workspace's app (preview, HTTP tool, HTTP scenarios).
         g.Map("/workspaces/{id}/app-http/{**path}", async (string id, string? path, HttpContext http, LocalSandboxRunner r) =>
         {
-            using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), (path ?? "") + http.Request.QueryString);
+            // The app root has an empty path; keep a leading slash so the request always has a URI.
+            using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), "/" + (path ?? "") + http.Request.QueryString);
             if (http.Request.ContentLength > 0 || http.Request.Headers.TransferEncoding.Count > 0)
             {
                 var ms = new MemoryStream();
@@ -140,6 +142,13 @@ public static class RunnerService
             return Results.Empty;
         });
 
+        g.MapPost("/workspaces/{id}/cache/restore", async (string id, CacheBody body, LocalSandboxRunner r, CancellationToken ct) =>
+            Results.Json(new { restored = await r.RestoreCacheAsync(id, body.Key, body.Paths, ct) }, Json));
+        g.MapPost("/workspaces/{id}/cache/save", async (string id, CacheBody body, LocalSandboxRunner r, CancellationToken ct) =>
+        {
+            await r.SaveCacheAsync(id, body.Key, body.Paths, ct);
+            return Results.NoContent();
+        });
         g.MapDelete("/workspaces/{id}", async (string id, LocalSandboxRunner r, CancellationToken ct) =>
         {
             await r.DestroyAsync(id, ct);

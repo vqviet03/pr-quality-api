@@ -25,7 +25,9 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     public static readonly AgentRole Explainer = new("explainer", "explainer/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_report", "read_source", "read_logs"], 3000, 6, TimeSpan.FromMinutes(2));
     public static readonly AgentRole FixProposer = new("fix_proposer", "fixer/v1", [DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_source", "write_workspace", "run_tests"], 8000, 20, TimeSpan.FromMinutes(5));
     public static readonly AgentRole ProjectMapper = new("project_mapper", "mapper/v1", [DataClass.Source], ["read_tree", "read_source"], 6000, 30, TimeSpan.FromMinutes(5));
-    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper];
+    /// <summary>Sets up and repairs Runbox environments (commands, environment, mocks) and lists the places to check for a pull request.</summary>
+    public static readonly AgentRole RunboxEnv = new("runbox_env", "runbox-env/v1", [DataClass.Source, DataClass.Logs, DataClass.PrText], ["read_source", "read_logs", "write_profile"], 8000, 6, TimeSpan.FromMinutes(5));
+    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv];
 }
 
 public sealed class AiProvider
