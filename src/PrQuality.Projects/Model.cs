@@ -59,6 +59,42 @@ public sealed class RuntimeProfile
     public bool Enabled { get; set; } = true;
 }
 
+/// <summary>A role in one repository: a named set of <see cref="RepoActions"/>. Built-in roles can be edited but not deleted.</summary>
+public sealed class RepoRole
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public string Name { get; set; } = "";
+    public string? Description { get; set; }
+    public string ActionsJson { get; set; } = "[]";
+    /// <summary>viewer | developer | approver | admin for built-in roles; null for custom ones.</summary>
+    public string? Builtin { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+/// <summary>A group of organization members in one repository, to give a role to several people at once.</summary>
+public sealed class RepoGroup
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public string Name { get; set; } = "";
+    public string MembersJson { get; set; } = "[]";
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+/// <summary>Gives a role to a user or a group in one repository.</summary>
+public sealed class RepoRoleAssignment
+{
+    public Guid Id { get; set; }
+    public Guid RepoId { get; set; }
+    public Guid RoleId { get; set; }
+    /// <summary>user | group</summary>
+    public string SubjectKind { get; set; } = "user";
+    public Guid SubjectId { get; set; }
+    public Guid CreatedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
 public sealed class PullRequest
 {
     public Guid Id { get; set; }
@@ -164,6 +200,9 @@ public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : M
     public DbSet<Code.CodeFingerprint> CodeFingerprints => Set<Code.CodeFingerprint>();
     public DbSet<Code.CodeSymbol> CodeSymbols => Set<Code.CodeSymbol>();
     public DbSet<Code.CodeRef> CodeRefs => Set<Code.CodeRef>();
+    public DbSet<RepoRole> RepoRoles => Set<RepoRole>();
+    public DbSet<RepoGroup> RepoGroups => Set<RepoGroup>();
+    public DbSet<RepoRoleAssignment> RoleAssignments => Set<RepoRoleAssignment>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -171,6 +210,9 @@ public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : M
         b.Entity<Trigger>(e => e.ToTable("triggers"));
         b.Entity<CheckScenario>(e => e.ToTable("check_scenarios"));
         b.Entity<RuntimeProfile>(e => e.ToTable("runtime_profiles"));
+        b.Entity<RepoRole>(e => { e.ToTable("repo_roles"); e.HasIndex(x => new { x.RepoId, x.Name }).IsUnique(); });
+        b.Entity<RepoGroup>(e => { e.ToTable("repo_groups"); e.HasIndex(x => new { x.RepoId, x.Name }).IsUnique(); });
+        b.Entity<RepoRoleAssignment>(e => { e.ToTable("repo_role_assignments"); e.HasIndex(x => new { x.RepoId, x.SubjectKind, x.SubjectId, x.RoleId }).IsUnique(); });
         b.Entity<PullRequest>(e => { e.ToTable("pull_requests"); e.HasIndex(x => new { x.RepoId, x.Number }).IsUnique(); e.HasIndex(x => new { x.OrgId, x.UpdatedAt }); });
         b.Entity<PrRevision>(e => { e.ToTable("pr_revisions"); e.HasIndex(x => x.PrId); });
         b.Entity<WebhookDelivery>(e => { e.ToTable("webhook_deliveries"); e.HasKey(x => new { x.GitServerId, x.DeliveryId }); });

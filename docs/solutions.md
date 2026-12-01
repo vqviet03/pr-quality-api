@@ -58,3 +58,17 @@ scan entry), the default branch is scanned for potential issues without a pull r
 - **Run review again** re-runs the review of the current commit (and tracks the pull request again).
 - **Stop tracking** removes a pull request from the tracked list: new commits are no longer reviewed automatically and it
   is hidden from the list (filter "Untracked" shows it). Data is kept; **Track again** undoes it.
+
+## Repository access (roles)
+
+Each repository's Git admins manage access on the project page, tab **Access** (`/v1/repos/{id}/access-control`).
+
+- **Actions**: read, comment, ask AI (`ai_chat`), run review (`trigger`), Runbox, AI edits code (`ai_edit`: request other
+  options, Runbox chat), edit code by hand, accept solutions, write to Git (`publish`), configure, manage access.
+- **Roles**: four built-in roles (Viewer, Developer, Approver, Admin) whose actions can be changed but which cannot be
+  deleted, plus custom roles.
+- **Groups**: named sets of organization members per repository; a role can be given to a person or a group.
+- **No role given** (directly or through a group): the defaults of the person's Git permission apply, as before.
+- **Ceiling**: a role never exceeds the Git permission. Git read: read, comment and ask AI only; configure and manage
+  access need Git admin. Git admins can always manage access, so nobody is locked out.
+- Every change is audited (`repo_role.*`, `repo_group.*`, `repo_roles.assigned`).

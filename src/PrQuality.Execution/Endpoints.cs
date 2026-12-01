@@ -270,6 +270,8 @@ public static class ExecutionEndpoints
         {
             var s = await Owned(db, user, id);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
+            // The Runbox chat asks the AI to change code.
+            await auth.RequireAsync(s.RepoId, RepoAction.AiEdit);
             if (string.IsNullOrWhiteSpace(req.Text) || req.Text.Length > 4000) throw AppException.BadRequest("invalid_message", "Tin nhắn trống hoặc quá dài.");
             var msgId = Guid.NewGuid();
             await events.AppendAsync(id, Channels.Chat, "chat.user", new { id = msgId, text = req.Text, author = user.DisplayName });

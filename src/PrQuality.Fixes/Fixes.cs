@@ -315,7 +315,7 @@ public static class FixesEndpoints
         g.MapPost("/findings/{id:guid}/solutions", async (Guid id, NewSolutionRequest req, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, FixService svc, ICurrentUser user, IAuditSink audit) =>
         {
             var f = await review.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
-            var (pr, a) = await ReviewEndpoints.LoadPr(f.PrId, projects, auth, RepoAction.Operate);
+            var (pr, a) = await ReviewEndpoints.LoadPr(f.PrId, projects, auth, RepoAction.AiEdit);
             var s = await svc.StartProposalAsync(f, a.Repo, pr, string.IsNullOrWhiteSpace(req.Instruction) ? "Đề xuất phương án khác" : req.Instruction, user.UserId, default);
             await audit.WriteAsync("solution.proposed", "solution", s.Id.ToString(), new { s.Label, f.Code }, a.Repo.Id);
             return Results.Json(new { data = new { s.Id, s.Label, s.Status } }, statusCode: StatusCodes.Status202Accepted);
@@ -357,7 +357,7 @@ public static class FixesEndpoints
         // Discussion: anyone who can read the repository can follow and take part.
         g.MapPost("/solutions/{id:guid}/comments", async (Guid id, CommentRequest req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock) =>
         {
-            var (s, _, _, _) = await Load(id, db, review, projects, auth);
+            var (s, _, _, _) = await Load(id, db, review, projects, auth, RepoAction.Comment);
             var body = req.Body?.Trim() ?? "";
             if (body.Length == 0 || body.Length > 4000) throw AppException.BadRequest("invalid_comment", "Bình luận trống hoặc quá dài (tối đa 4000 ký tự).");
             var c = new SolutionComment { Id = Guid.NewGuid(), SolutionId = s.Id, UserId = user.UserId, AuthorName = user.DisplayName, Kind = "comment", Body = body, CreatedAt = clock.UtcNow };
@@ -369,7 +369,7 @@ public static class FixesEndpoints
         // A developer takes the AI suggestion (or another option) forward; only accepted options can be written to Git.
         g.MapPost("/solutions/{id:guid}/accept", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
-            var (s, f, _, a) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, f, _, a) = await Load(id, db, review, projects, auth, RepoAction.Accept);
             if (s.Status is "Proposing" or "ProposalFailed") throw AppException.Conflict("not_ready", "Giải pháp chưa sẵn sàng để chấp nhận.");
             if (s.AcceptedBy is null)
             {
