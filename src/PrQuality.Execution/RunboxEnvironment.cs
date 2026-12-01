@@ -515,6 +515,7 @@ public sealed class AccessDbContextAccessor(PrQuality.Access.AccessDbContext acc
 
     public async Task<List<string>> PullFilesAsync(Repository repo, int number, IEnumerable<PrQuality.Projects.Git.IGitHost> hosts, CancellationToken ct)
     {
+        if (number <= 0) return []; // the repository scan entry has no pull request on Git
         var server = await access.GitServers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == repo.GitServerId, ct);
         var host = server is null ? null : hosts.FirstOrDefault(h => h.Kind == server.Kind);
         if (server is null || host is null) return [];

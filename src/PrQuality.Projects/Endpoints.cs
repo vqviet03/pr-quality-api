@@ -53,7 +53,7 @@ public static class ProjectsEndpoints
         });
 
         g.MapPost("", async (ConnectRepoRequest req, ICurrentUser user, AccessDbContext access, AccessPolicy policy, ProjectsDbContext db, IEnumerable<IGitHost> hosts,
-            IClock clock, IAuditSink audit, ISecretStore secrets, IConfiguration config, Code.CodeIndexService codeIndex) =>
+            IClock clock, IAuditSink audit, ISecretStore secrets, IConfiguration config, Code.CodeIndexService codeIndex, JobQueue jobs) =>
         {
             await policy.RequireAsync(Permissions.ProjectConnect);
             var server = await access.GitServers.FirstOrDefaultAsync(s => s.Id == req.ServerId) ?? throw AppException.BadRequest("unknown_server", "Máy chủ không tồn tại.");
@@ -81,6 +81,8 @@ public static class ProjectsEndpoints
             await audit.WriteAsync("repository.connected", "repository", repo.Id.ToString(), new { repo.FullName, server = server.Name }, repo.Id);
             // Index the default branch now, so the first review does not wait for it.
             if (await host.GetBranchHeadAsync(server, gref, repo.DefaultBranch, default) is { } head) await codeIndex.EnsureAsync(repo, head, default);
+            // Scan the whole repository once for potential issues (and propose solutions), without waiting for a pull request.
+            if (config.GetValue("RepoScan:OnConnect", true)) await RepoScan.QueueAsync(jobs, repo, user.DisplayName, default);
             return Ok(new { repo.Id });
         });
 
@@ -168,8 +170,14 @@ public static class ProjectsEndpoints
         g.MapPost("/{id:guid}/sync", async (Guid id, RepoAuthorizer auth, ProjectsDbContext db, PrSyncService sync, IClock clock) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
-            var pulls = await auth.HostFor(a.Server).ListOpenPullsAsync(a.Server, a.Ref, default);
+            var host = auth.HostFor(a.Server);
+            var pulls = await host.ListOpenPullsAsync(a.Server, a.Ref, default);
             foreach (var p in pulls) await sync.UpsertAsync(a.Repo, p, true, default);
+            // Pull requests closed or merged while no webhook arrived: refresh their Git state.
+            var open = pulls.Select(p => p.Number).ToHashSet();
+            var gone = await db.Pulls.AsNoTracking().Where(p => p.RepoId == id && p.Kind == "pull" && p.State == "open").Select(p => p.Number).ToListAsync();
+            foreach (var n in gone.Where(n => !open.Contains(n)).Take(50))
+                if (await host.GetPullAsync(a.Server, a.Ref, n, default) is { } info) await sync.UpsertAsync(a.Repo, info, false, default);
             var r = await db.Repos.FirstAsync(x => x.Id == id);
             r.LastSyncAt = clock.UtcNow;
             await db.SaveChangesAsync();
@@ -315,4 +323,15 @@ public static class ProjectsRegistration
         }
         return s;
     }
+}
+
+public sealed class RepoScanPayload { public Guid RepoId { get; set; } public string Actor { get; set; } = ""; }
+
+/// <summary>The full-repository scan job (handled by the review module).</summary>
+public static class RepoScan
+{
+    public const string JobKind = "repo.scan";
+
+    public static Task QueueAsync(JobQueue jobs, Repository repo, string actor, CancellationToken ct) =>
+        jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = actor }, $"repo-scan:{repo.Id}:{DateTimeOffset.UtcNow:yyyyMMddHHmm}", $"repo-scan:{repo.Id}", maxAttempts: 3, ct: ct);
 }

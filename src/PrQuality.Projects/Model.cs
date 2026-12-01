@@ -74,8 +74,13 @@ public sealed class PullRequest
     public string BaseBranch { get; set; } = "";
     public string HeadSha { get; set; } = "";
     public string BaseSha { get; set; } = "";
+    /// <summary>open | closed | merged, as on the Git server.</summary>
     public string State { get; set; } = "open";
     public bool Draft { get; set; }
+    /// <summary>pull: a pull request on Git. repo_scan: the whole default branch, scanned when the project is added (Number 0).</summary>
+    public string Kind { get; set; } = "pull";
+    /// <summary>False once someone removes the pull request from the tracked list: no automatic reviews until it is added again.</summary>
+    public bool Tracked { get; set; } = true;
     public string LabelsJson { get; set; } = "[]";
     public string HtmlUrl { get; set; } = "";
     public int DescVersion { get; set; } = 1;
