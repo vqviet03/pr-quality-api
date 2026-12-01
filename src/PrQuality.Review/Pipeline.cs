@@ -138,6 +138,13 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         if (run is null) return clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(1) ? new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(1), "awaiting_record") : new JobOutcome.Fail("review run missing");
         var pr = await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == run.PrId, ct);
         if (run.Status is "Stale" or "Cancelled" || ctx.Job.CancelRequested) return new JobOutcome.Cancelled();
+        // Queued (or waiting) before the pull request was merged or closed: do not pay for a review of it now. A manual run still goes ahead.
+        if (run.Trigger != "manual" && pr.State != "open")
+        {
+            run.Status = "Cancelled"; run.StatusDetail = $"PR đã {(pr.State == "merged" ? "merge" : "đóng")} trước khi review chạy; chỉ review lại khi bấm chạy thủ công.";
+            await db.SaveChangesAsync(ct);
+            return new JobOutcome.Cancelled();
+        }
         if (pr.HeadSha != run.HeadSha) { run.Status = "Stale"; run.StatusDetail = "PR đã đổi commit trước khi review chạy."; await db.SaveChangesAsync(ct); return new JobOutcome.Done(new { stale = true }); }
         var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == run.RepoId, ct);
         var server = await access.GitServers.AsNoTracking().FirstAsync(s => s.Id == repo.GitServerId, ct);

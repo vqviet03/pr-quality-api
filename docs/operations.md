@@ -26,6 +26,7 @@
 | `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng), `auto` (chọn `linux` nếu được), `none` (chỉ dev) |
 | `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
+| (PR đã merge/đóng) | Không tự review lại, kể cả khi có thay đổi hoặc job đang chờ; chỉ nút chạy thủ công mới chạy review. |
 | `Review:DebounceSeconds` | Review tự động (webhook) chờ chừng này giây yên tĩnh trước khi chạy (60); push liên tiếp chỉ review commit cuối. Chạy thủ công thì chạy ngay. 0 là tắt. |
 | `Code:WaitPollSeconds` | Chu kỳ kiểm tra chỉ mục code khi review đầu tiên đang chờ (20 giây) |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
