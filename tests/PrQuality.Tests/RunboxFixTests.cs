@@ -100,7 +100,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public async Task Fix_needs_scope_check_and_publish_approval_blocks_on_branch_change_and_writes_once()
+    public async Task Ai_suggestion_is_a_shared_thread_accepted_then_verified_and_published_once_with_edited_git_texts()
     {
         var (owner, prId) = await Flows.Reviewed(f);
         var reader = await f.LoginAsync("an-pham");
@@ -114,12 +114,36 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal("A", sol.GetProperty("label").GetString());
         Assert.True(sol.GetProperty("recommended").GetBoolean());
 
-        Assert.Equal("scope_not_approved", await (await owner.Post($"/v1/solutions/{solId}/verify")).ErrorCode());
-        Assert.Equal("action_denied", await (await reader.Post($"/v1/solutions/{solId}/scope-approval", new { paths = new[] { "public/**" }, maxIterations = 2 })).ErrorCode());
-        var hash = (await owner.GetData($"/v1/solutions/{solId}")).GetProperty("drafts")[0].GetProperty("patchHash").GetString();
-        Assert.Equal("action_locked", await (await owner.Post($"/v1/solutions/{solId}/publish-approval", new { action = "commit", patchHash = hash })).ErrorCode());
+        // The PR diff marks the flagged code blocks and explains each one.
+        var diff = await owner.GetData($"/v1/pulls/{prId}/diff");
+        var notes = diff.GetProperty("files").EnumerateArray().SelectMany(x => x.GetProperty("annotations").EnumerateArray()).ToList();
+        Assert.Contains(notes, n => n.GetProperty("findingId").GetString() == high.GetProperty("id").GetString() || n.GetProperty("message").GetString()!.Length > 0);
+        Assert.All(notes, n => Assert.True(n.GetProperty("endLine").GetInt32() >= n.GetProperty("line").GetInt32()));
 
-        await (await owner.Post($"/v1/solutions/{solId}/scope-approval", new { paths = new[] { "public/**" }, maxIterations = 2 })).Data();
+        // Nobody asked for option A: it is an AI suggestion, visible to every reader of the repository with its code.
+        Assert.Equal("ai", sol.GetProperty("author").GetProperty("kind").GetString());
+        Assert.True(sol.GetProperty("draft").GetProperty("files").GetArrayLength() > 0);
+        var hash = (await owner.GetData($"/v1/solutions/{solId}")).GetProperty("drafts")[0].GetProperty("patchHash").GetString();
+        // Not accepted yet: nothing can be written to Git.
+        Assert.Equal("action_locked", await (await owner.Post($"/v1/solutions/{solId}/publish-approval", new { action = "commit", patchHash = hash })).ErrorCode());
+        // A read-only developer can follow and discuss, but not accept or edit code.
+        await (await reader.Post($"/v1/solutions/{solId}/comments", new { body = "Có ảnh hưởng tới màn hình hẹp không?" })).Data();
+        Assert.Equal("action_denied", await (await reader.Post($"/v1/solutions/{solId}/accept")).ErrorCode());
+        Assert.Equal("action_denied", await (await reader.Post($"/v1/solutions/{solId}/drafts", new { changes = new[] { new { path = "x.js", after = "1" } } })).ErrorCode());
+        Assert.Contains((await reader.GetData($"/v1/pulls/{prId}/solutions")).EnumerateArray(), x => x.GetProperty("id").GetString() == solId && x.GetProperty("comments").GetInt32() == 1);
+
+        await (await owner.Post($"/v1/solutions/{solId}/accept")).Data();
+        var accepted = await owner.GetData($"/v1/solutions/{solId}");
+        Assert.Equal("Minh Trần", accepted.GetProperty("solution").GetProperty("accepted").GetProperty("name").GetString());
+        Assert.Contains(accepted.GetProperty("thread").EnumerateArray(), c => c.GetProperty("kind").GetString() == "event");
+        // A solution never leaves its repository.
+        Assert.Equal("invalid_path", await (await owner.Post($"/v1/solutions/{solId}/drafts", new { changes = new[] { new { path = "../other/x.js", after = "1" } } })).ErrorCode());
+        Assert.Equal("invalid_path", await (await owner.Post($"/v1/solutions/{solId}/drafts", new { changes = new[] { new { path = ".git/config", after = "1" } } })).ErrorCode());
+        Assert.Equal("invalid_branch", await (await owner.Put($"/v1/solutions/{solId}/git", new { branch = "../main" })).ErrorCode());
+        // Git texts: AI or template defaults, editable.
+        Assert.False(string.IsNullOrEmpty(accepted.GetProperty("git").GetProperty("commitMessage").GetString()));
+        await (await owner.Put($"/v1/solutions/{solId}/git", new { branch = "fix/toolbar-wrap", commitMessage = "fix(ui): wrap the toolbar on narrow screens", prTitle = "Wrap toolbar", prBody = "Body" })).Data();
+        Assert.Equal("fix/toolbar-wrap", (await owner.GetData($"/v1/solutions/{solId}")).GetProperty("git").GetProperty("branch").GetString());
         await (await owner.Post($"/v1/solutions/{solId}/verify")).Data();
         var verified = await Http.Eventually(() => owner.GetData($"/v1/solutions/{solId}"), s => s.GetProperty("solution").GetProperty("status").GetString() is "Verified" or "VerifyFailed", 150);
         Assert.Equal("Verified", verified.GetProperty("solution").GetProperty("status").GetString());
@@ -148,11 +172,25 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         {
             var git = scope.ServiceProvider.GetRequiredService<PrQuality.Projects.Git.FakeGitDbContext>();
             var sha = first.GetProperty("resultSha").GetString();
-            Assert.Equal("minh-tran", (await git.Commits.AsNoTracking().FirstAsync(c => c.Sha == sha)).Author);
+            var commit = await git.Commits.AsNoTracking().FirstAsync(c => c.Sha == sha);
+            Assert.Equal("minh-tran", commit.Author);
+            Assert.StartsWith("fix(ui): wrap the toolbar on narrow screens", commit.Message);
         }
         Assert.Equal(first.GetProperty("resultSha").GetString(), second.GetProperty("resultSha").GetString());
         Assert.True(second.GetProperty("reused").GetBoolean());
         var audit = await owner.GetData("/v1/admin/audit?action=git.write");
         Assert.Equal(1, audit.GetProperty("total").GetInt32());
     }
+
+    [Theory]
+    [InlineData("fix/toolbar-wrap", true)]
+    [InlineData("prq/fix-f-01-a-1a2b3c", true)]
+    [InlineData("../main", false)]
+    [InlineData("/abs", false)]
+    [InlineData("a..b", false)]
+    [InlineData("x.lock", false)]
+    [InlineData("-x", false)]
+    [InlineData("a b", false)]
+    [InlineData("a@{1}", false)]
+    public void Branch_names_are_checked_before_any_git_write(string name, bool ok) => Assert.Equal(ok, PrQuality.Fixes.GitDefaults.ValidBranch(name));
 }

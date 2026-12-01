@@ -165,6 +165,7 @@ public static class Http
     }
 
     public static Task<HttpResponseMessage> Post(this HttpClient c, string url, object? body = null) => c.PostAsJsonAsync(url, body ?? new { });
+    public static Task<HttpResponseMessage> Put(this HttpClient c, string url, object? body = null) => c.PutAsJsonAsync(url, body ?? new { });
     public static async Task<JsonElement> GetData(this HttpClient c, string url) => await (await c.GetAsync(url)).Data();
 
     public static async Task<T> Eventually<T>(Func<Task<T>> probe, Func<T, bool> done, int seconds = 90)

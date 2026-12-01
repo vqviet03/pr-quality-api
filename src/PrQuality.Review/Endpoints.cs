@@ -41,6 +41,12 @@ public static class ReviewEndpoints
         return (pr, a);
     }
 
+    private static object Annotation(Finding x) => new
+    {
+        findingId = x.Id, x.Code, x.Title, x.Severity, x.Category, x.Verification, line = x.Line ?? 1, endLine = Math.Max(x.EndLine ?? x.Line ?? 1, x.Line ?? 1),
+        message = string.Join("\n", new[] { x.Summary, x.Condition is null ? null : $"Điều kiện: {x.Condition}", x.Impact is null ? null : $"Tác động: {x.Impact}" }.Where(t => !string.IsNullOrWhiteSpace(t))),
+    };
+
     private static async Task<ReviewRun?> LatestRun(ReviewDbContext db, Guid prId, Guid? runId = null) =>
         runId is { } id ? await db.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id && r.PrId == prId)
             : await db.Runs.AsNoTracking().Where(r => r.PrId == prId).OrderByDescending(r => r.CreatedAt).FirstOrDefaultAsync();
@@ -245,11 +251,24 @@ public static class ReviewEndpoints
             return Ok(new { runs = runs.Select(r => RunDto(r, pr)), revisions, triggers });
         });
 
-        g.MapGet("/pulls/{id:guid}/diff", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth) =>
+        // The diff with the code blocks the AI flagged: each annotation spans lines of the new file and explains the problem.
+        g.MapGet("/pulls/{id:guid}/diff", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
         {
             var (pr, a) = await LoadPr(id, projects, auth);
             var files = await auth.HostFor(a.Server).GetPullFilesAsync(a.Server, a.Ref, pr.Number, default);
-            return Ok(new { pr.HeadSha, pr.BaseSha, files = files.Select(f => new { f.Path, f.Status, f.Additions, f.Deletions, f.Patch, language = Lang(f.Path), webUrl = GitLinks.File(a.Server, a.Ref, pr.HeadSha, f.Path) }) });
+            var run = await DisplayRun(db, id);
+            var findings = run is null ? [] : await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == run.Id && f.FilePath != null).ToListAsync();
+            return Ok(new
+            {
+                pr.HeadSha, pr.BaseSha, annotatedSha = run?.HeadSha,
+                files = files.Select(f => new
+                {
+                    f.Path, f.Status, f.Additions, f.Deletions, f.Patch, language = Lang(f.Path), webUrl = GitLinks.File(a.Server, a.Ref, pr.HeadSha, f.Path),
+                    annotations = findings.Where(x => x.FilePath == f.Path).OrderBy(x => x.Line).Select(Annotation),
+                }),
+                // Findings on files outside the diff (callers, duplicates) are listed apart.
+                elsewhere = findings.Where(x => files.All(f => f.Path != x.FilePath)).Select(x => new { path = x.FilePath, annotation = Annotation(x) }),
+            });
         });
 
         g.MapPatch("/findings/{id:guid}", async (Guid id, FindingStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit) =>
