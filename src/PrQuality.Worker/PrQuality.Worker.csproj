@@ -8,5 +8,6 @@
     <ProjectReference Include="../PrQuality.Execution/PrQuality.Execution.csproj" />
     <ProjectReference Include="../PrQuality.Review/PrQuality.Review.csproj" />
     <ProjectReference Include="../PrQuality.Fixes/PrQuality.Fixes.csproj" />
+    <ProjectReference Include="../PrQuality.Costs/PrQuality.Costs.csproj" />
   </ItemGroup>
 </Project>

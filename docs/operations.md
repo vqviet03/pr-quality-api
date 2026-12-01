@@ -37,6 +37,8 @@ Mọi request thay đổi dữ liệu dưới `/v1/` đều được ghi nhật 
 
 ## Theo dõi
 
+Chi phí của các tài khoản dịch vụ (Anthropic, Vercel, Neon, Google Cloud, GitHub) xem ở Quản trị → Chi phí; chi tiết ở `docs/costs.md`.
+
 - `/admin/health` (ADM-07): DB từng module, hàng đợi (đang chờ, đang chạy, thất bại 24h, tuổi job lâu nhất), AI (lượt, lỗi, p95), Runbox, máy chủ Git, dung lượng artifact; thử lại job thất bại.
 - Khi AI hoặc runner gián đoạn: dashboard và báo cáo đã lưu vẫn đọc được; job giữ trạng thái (`WaitingCi`, `WaitingQuota`, retry), không mất dữ liệu.
 - Hạn mức AI/runner theo tháng (ADM-04); vượt hạn mức → review chờ ("Chờ hạn mức AI").

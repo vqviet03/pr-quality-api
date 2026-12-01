@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Diagnostics;
 using PrQuality.Access;
+using PrQuality.Costs;
 using PrQuality.AI;
 using PrQuality.Execution;
 using PrQuality.Fixes;
@@ -28,7 +29,7 @@ public static class Hosting
         s.AddOpenApi();
         s.AddProblemDetails();
         s.AddPrqDataProtection(c);
-        s.AddShared(c).AddAi(c).AddUsage(c).AddAccess(c).AddProjects(c).AddExecution(c).AddReview(c).AddFixes(c);
+        s.AddShared(c).AddAi(c).AddUsage(c).AddCosts(c).AddAccess(c).AddProjects(c).AddExecution(c).AddReview(c).AddFixes(c);
         s.AddHostedService<ArtifactJanitor>();
         if (c.GetValue("Worker:Enabled", true)) s.AddHostedService<JobWorker>();
         s.AddHealthChecks();
@@ -165,6 +166,7 @@ public static class Hosting
         app.MapReview();
         app.MapFixes();
         app.MapAdmin();
+        app.MapCosts();
         if (config.GetValue("FakeGit:Enabled", false)) app.MapFakeGit();
         var web = config["App:StaticRoot"];
         if (!string.IsNullOrEmpty(web) && Directory.Exists(web))

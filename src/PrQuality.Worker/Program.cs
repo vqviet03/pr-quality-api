@@ -1,4 +1,5 @@
 using PrQuality.Access;
+using PrQuality.Costs;
 using PrQuality.AI;
 using PrQuality.Execution;
 using PrQuality.Fixes;
@@ -14,6 +15,6 @@ using PrQuality.Usage;
 var builder = Host.CreateApplicationBuilder(args);
 var c = builder.Configuration;
 builder.Services.AddPrqDataProtection(c);
-builder.Services.AddShared(c).AddAi(c).AddUsage(c).AddAccess(c).AddProjects(c).AddExecution(c).AddReview(c).AddFixes(c);
+builder.Services.AddShared(c).AddAi(c).AddUsage(c).AddCosts(c).AddAccess(c).AddProjects(c).AddExecution(c).AddReview(c).AddFixes(c);
 builder.Services.AddHostedService<JobWorker>();
 builder.Build().Run();

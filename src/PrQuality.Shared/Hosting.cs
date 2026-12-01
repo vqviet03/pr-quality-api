@@ -16,7 +16,7 @@ public static class SharedRegistration
     /// </summary>
     public static readonly IReadOnlyDictionary<string, string> ModuleGroups = new Dictionary<string, string>
     {
-        ["Access"] = "Identity", ["Usage"] = "Identity",
+        ["Access"] = "Identity", ["Usage"] = "Identity", ["Costs"] = "Identity",
         ["Projects"] = "Projects", ["AI"] = "Projects", ["FakeGit"] = "Projects",
         ["Review"] = "Review", ["Fixes"] = "Review",
         ["Execution"] = "Execution", ["Jobs"] = "Execution", ["Platform"] = "Execution",
