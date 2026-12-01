@@ -154,6 +154,7 @@ public static class ReviewEndpoints
             if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
             if (pr.Kind == "repo_scan")
             {
+                if (!a.Actions().Contains("configure")) throw AppException.Forbidden("action_denied", "Chỉ người có quyền admin trên repository mới quét dự án.");
                 await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default);
                 await audit.WriteAsync("repo.scan_requested", "repository", a.Repo.Id.ToString(), new { }, pr.RepoId);
                 return Ok(new { outcome = "queued", Reason = "repo_scan", JobId = (Guid?)null });
@@ -188,7 +189,7 @@ public static class ReviewEndpoints
         g.MapPost("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
-            if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
+            if (!a.Actions().Contains("configure")) throw AppException.Forbidden("action_denied", "Chỉ người có quyền admin trên repository mới quét dự án.");
             await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default);
             await audit.WriteAsync("repo.scan_requested", "repository", id.ToString(), new { }, id);
             return Results.Json(new { data = new { queued = true } }, statusCode: StatusCodes.Status202Accepted);

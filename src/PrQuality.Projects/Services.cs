@@ -43,6 +43,7 @@ public sealed class PrSyncService(ProjectsDbContext db, IClock clock, IEnumerabl
         var descHash = Hashing.Sha256Hex(info.Title + "\n" + info.Body);
         var created = pr is null;
         string? oldSha = pr?.HeadSha;
+        var wasMerged = pr?.State == "merged";
         var commitChanged = !created && pr!.HeadSha != info.HeadSha;
         var descChanged = !created && pr!.DescHash != descHash;
         pr ??= new PullRequest { Id = Guid.NewGuid(), RepoId = repo.Id, OrgId = repo.OrgId, Number = info.Number, DescVersion = 1 };
@@ -51,6 +52,8 @@ public sealed class PrSyncService(ProjectsDbContext db, IClock clock, IEnumerabl
         pr.HeadBranch = info.HeadBranch; pr.BaseBranch = info.BaseBranch; pr.HeadSha = info.HeadSha; pr.BaseSha = info.BaseSha;
         pr.State = info.State; pr.Draft = info.Draft; pr.LabelsJson = Json.Serialize(info.Labels); pr.HtmlUrl = info.HtmlUrl;
         pr.CreatedAt = info.CreatedAt; pr.UpdatedAt = info.UpdatedAt; pr.SyncedAt = clock.UtcNow;
+        // A pull request that has just been merged (or is first seen already merged) leaves the tracked list; running it by hand puts it back.
+        if (info.State == "merged" && !wasMerged) pr.Tracked = false;
         if (descChanged) pr.DescVersion++;
         pr.DescHash = descHash;
         if (created || commitChanged || descChanged)
