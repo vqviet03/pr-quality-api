@@ -66,12 +66,14 @@ public static class ReviewEndpoints
     {
         var g = app.MapGroup("/v1");
 
-        g.MapGet("/pulls", async (Guid? repoId, string? q, string? state, string? author, string? severity, string? review, string? sort, string? dir, int? page, int? pageSize,
+        g.MapGet("/pulls", async (Guid? repoId, string? q, string? state, string? author, string? severity, string? review, string? sort, string? dir, int? page, int? pageSize, string? tracking,
             RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db) =>
         {
             var readable = (await auth.ReadableAsync()).ToDictionary(a => a.Repo.Id);
             var ids = readable.Keys.Where(k => repoId is null || k == repoId).ToList();
             var query = projects.Pulls.AsNoTracking().Where(p => ids.Contains(p.RepoId));
+            // Removed from the tracked list: hidden unless asked for.
+            query = tracking switch { "untracked" => query.Where(p => !p.Tracked), "all" => query, _ => query.Where(p => p.Tracked) };
             if (!string.IsNullOrWhiteSpace(state) && state != "all") query = query.Where(p => p.State == state);
             if (!string.IsNullOrWhiteSpace(author)) query = query.Where(p => p.AuthorLogin == author);
             if (!string.IsNullOrWhiteSpace(q))
@@ -96,7 +98,7 @@ public static class ReviewEndpoints
                 return new
                 {
                     p.Id, p.Number, p.Title, repo = a.Repo.FullName, repoId = p.RepoId, author = new { login = p.AuthorLogin, name = p.AuthorName }, p.CreatedAt, p.UpdatedAt,
-                    p.HeadBranch, p.BaseBranch, p.HeadSha, p.State, p.Draft, p.HtmlUrl,
+                    p.HeadBranch, p.BaseBranch, p.HeadSha, p.State, p.Draft, p.HtmlUrl, p.Kind, p.Tracked,
                     review = lr is null ? null : new { lr.Id, lr.Status, lr.HeadSha, stale = lr.HeadSha != p.HeadSha || lr.Status == "Stale", lr.CompletedAt },
                     findings = sev, findingsTotal = sev.Values.Sum(), access = a.State,
                 };
@@ -128,7 +130,7 @@ public static class ReviewEndpoints
                 pr = new
                 {
                     pr.Id, pr.Number, pr.Title, pr.Body, author = new { login = pr.AuthorLogin, name = pr.AuthorName }, pr.CreatedAt, pr.UpdatedAt, pr.HeadBranch, pr.BaseBranch,
-                    pr.HeadSha, pr.BaseSha, pr.State, pr.Draft, pr.DescVersion, labels = Json.Deserialize(pr.LabelsJson, Array.Empty<string>()), pr.HtmlUrl,
+                    pr.HeadSha, pr.BaseSha, pr.State, pr.Draft, pr.DescVersion, labels = Json.Deserialize(pr.LabelsJson, Array.Empty<string>()), pr.HtmlUrl, pr.Kind, pr.Tracked,
                 },
                 repo = ProjectsEndpoints.RepoDto(a),
                 access = new { state = a.State, actions = a.Actions() },
@@ -145,15 +147,51 @@ public static class ReviewEndpoints
             });
         });
 
-        g.MapPost("/pulls/{id:guid}/review", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, WebhookProcessor processor, ICurrentUser user, IAuditSink audit) =>
+        // Manual re-run: a pull request is reviewed again (and tracked again); the repository scan entry scans the repository again.
+        g.MapPost("/pulls/{id:guid}/review", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, WebhookProcessor processor, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
         {
             var (pr, a) = await LoadPr(id, projects, auth);
             if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
+            if (pr.Kind == "repo_scan")
+            {
+                await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default);
+                await audit.WriteAsync("repo.scan_requested", "repository", a.Repo.Id.ToString(), new { }, pr.RepoId);
+                return Ok(new { outcome = "queued", Reason = "repo_scan", JobId = (Guid?)null });
+            }
+            if (!pr.Tracked) await projects.Pulls.Where(p => p.Id == id).ExecuteUpdateAsync(u => u.SetProperty(p => p.Tracked, true));
             var files = (await auth.HostFor(a.Server).GetPullFilesAsync(a.Server, a.Ref, pr.Number, default)).Select(f => f.Path).ToArray();
             var outcome = await processor.EvaluateAndQueueAsync(a.Repo, pr, "manual", user.DisplayName, files, null, null, default);
             await audit.WriteAsync("review.triggered", "pull_request", id.ToString(), new { pr.Number, outcome }, pr.RepoId);
             var run = await projects.TriggerRuns.AsNoTracking().Where(t => t.PrId == id).OrderByDescending(t => t.CreatedAt).FirstAsync();
-            return Ok(new { outcome, run.Reason, run.JobId });
+            return Ok(new { outcome, run.Reason, JobId = (Guid?)run.JobId });
+        });
+
+        // Remove a pull request from the tracked list (no automatic reviews; data kept) or add it back.
+        g.MapDelete("/pulls/{id:guid}/tracking", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit) =>
+        {
+            var (pr, a) = await LoadPr(id, projects, auth);
+            if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
+            await projects.Pulls.Where(p => p.Id == id).ExecuteUpdateAsync(u => u.SetProperty(p => p.Tracked, false));
+            await audit.WriteAsync("pull_request.untracked", "pull_request", id.ToString(), new { pr.Number }, pr.RepoId);
+            return Ok(new { tracked = false });
+        });
+        g.MapPost("/pulls/{id:guid}/tracking", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit) =>
+        {
+            var (pr, a) = await LoadPr(id, projects, auth);
+            if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
+            await projects.Pulls.Where(p => p.Id == id).ExecuteUpdateAsync(u => u.SetProperty(p => p.Tracked, true));
+            await audit.WriteAsync("pull_request.tracked", "pull_request", id.ToString(), new { pr.Number }, pr.RepoId);
+            return Ok(new { tracked = true });
+        });
+
+        // Scan the whole repository again (also done once when the project is added).
+        g.MapPost("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
+        {
+            var a = await auth.RequireAsync(id, RepoAction.Read);
+            if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
+            await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default);
+            await audit.WriteAsync("repo.scan_requested", "repository", id.ToString(), new { }, id);
+            return Results.Json(new { data = new { queued = true } }, statusCode: StatusCodes.Status202Accepted);
         });
 
         g.MapGet("/pulls/{id:guid}/requirements", async (Guid id, Guid? runId, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
@@ -255,7 +293,8 @@ public static class ReviewEndpoints
         g.MapGet("/pulls/{id:guid}/diff", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
         {
             var (pr, a) = await LoadPr(id, projects, auth);
-            var files = await auth.HostFor(a.Server).GetPullFilesAsync(a.Server, a.Ref, pr.Number, default);
+            // The repository scan has no diff: every flagged block is listed apart.
+            var files = pr.Kind == "repo_scan" ? [] : await auth.HostFor(a.Server).GetPullFilesAsync(a.Server, a.Ref, pr.Number, default);
             var run = await DisplayRun(db, id);
             var findings = run is null ? [] : await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == run.Id && f.FilePath != null).ToListAsync();
             return Ok(new
@@ -426,6 +465,7 @@ public static class ReviewRegistration
         s.AddScoped<IPrChangeListener, ReviewPrListener>();
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
         s.AddScoped<IJobHandler, ReviewHandler>();
+        s.AddScoped<IJobHandler, RepoScanHandler>();
         s.AddScoped<DuplicateFinder>();
         s.AddScoped<ReviewContextBuilder>();
         s.AddScoped<IJobHandler, AgentAnswerHandler>();

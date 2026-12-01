@@ -258,8 +258,10 @@ public static class FixesEndpoints
         return
         [
             new { action = "new_branch_pr", label = "Tạo nhánh mới và PR", available = common is null && caps.GetValueOrDefault("draftPullRequests", true), reason = common ?? (caps.GetValueOrDefault("draftPullRequests", true) ? null : "Máy chủ Git không hỗ trợ tạo PR.") },
-            new { action = "commit", label = "Thêm commit vào nhánh hiện tại", available = common is null && policy.Exists, reason = common ?? (policy.Exists ? null : "Nhánh nguồn không còn tồn tại.") },
-            new { action = "amend", label = "Amend commit cuối", available = common is null && amendAllowed && policy.AllowForcePush && !policy.Protected,
+            // A repository-scan solution never commits straight to the default branch: it goes through a new branch and PR.
+            new { action = "commit", label = "Thêm commit vào nhánh hiện tại", available = common is null && policy.Exists && pr.Kind != "repo_scan",
+                reason = common ?? (pr.Kind == "repo_scan" ? "Không ghi thẳng vào nhánh mặc định: tạo nhánh mới và PR." : policy.Exists ? null : "Nhánh nguồn không còn tồn tại.") },
+            new { action = "amend", label = "Amend commit cuối", available = common is null && amendAllowed && policy.AllowForcePush && !policy.Protected && pr.Kind != "repo_scan",
                 reason = common ?? (!amendAllowed ? "Tổ chức chưa cho phép cập nhật lịch sử nhánh." : policy.Protected && !policy.AllowForcePush ? "Nhánh được bảo vệ, không cho force push." : null) },
         ];
     }
@@ -622,6 +624,22 @@ public sealed record FromRunboxRequest(Guid SessionId);
 public sealed record PublishApprovalRequest(string Action, string PatchHash, GitTexts? Git = null);
 public sealed record PublishRequest(Guid ApprovalId);
 
+/// <summary>After a repository scan, the AI proposes solutions for the most severe findings (bounded, to keep tokens low).</summary>
+public sealed class ScanSolutionProposer(FixService svc, FixesDbContext db, IConfiguration config) : IScanFindingsListener
+{
+    private static readonly string[] Order = ["critical", "high", "medium", "low"];
+
+    public async Task OnScanFindingsAsync(PullRequest scan, Repository repo, IReadOnlyList<Finding> findings, CancellationToken ct)
+    {
+        var max = Math.Clamp(config.GetValue("RepoScan:MaxProposals", 5), 0, 15);
+        foreach (var f in findings.Where(f => Order.Contains(f.Severity) && f.FilePath is not null).OrderBy(f => Array.IndexOf(Order, f.Severity)).Take(max))
+        {
+            if (await db.Solutions.AnyAsync(s => s.FindingId == f.Id, ct)) continue;
+            await svc.StartProposalAsync(f, repo, scan, null, Guid.Empty, ct);
+        }
+    }
+}
+
 public static class FixesRegistration
 {
     public static IServiceCollection AddFixes(this IServiceCollection s, IConfiguration config)
@@ -631,6 +649,7 @@ public static class FixesRegistration
         s.AddScoped<FixService>();
         s.AddScoped<IJobHandler, FixProposeHandler>();
         s.AddScoped<IRunCompletionListener, FixRunListener>();
+        s.AddScoped<IScanFindingsListener, ScanSolutionProposer>();
         return s;
     }
 }

@@ -152,6 +152,8 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
             var after = root.TryGetProperty("after", out var af) ? af.GetString() : null;
             if (pushedRef != $"refs/heads/{repo.DefaultBranch}" || string.IsNullOrEmpty(after) || after.All(c => c == '0')) return "ignored";
             await codeIndex.EnsureAsync(repo, after, ct);
+            // The repository scan entry follows the default branch, so its solutions are checked against the current commit.
+            await db.Pulls.Where(p => p.RepoId == repo.Id && p.Kind == "repo_scan").ExecuteUpdateAsync(u => u.SetProperty(p => p.HeadSha, after).SetProperty(p => p.BaseSha, after), ct);
             return "code_index_queued";
         }
         if (evt != "pull_request") return "ignored";
@@ -164,6 +166,7 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
         var synced = await sync.UpsertAsync(repo, info, cancelOld, ct);
         var mapped = action switch { "opened" or "reopened" or "ready_for_review" => "opened", "synchronize" => "synchronize", "edited" => "edited", "labeled" => "labeled", _ => null };
         if (mapped is null || info.State != "open") return "synced";
+        if (!synced.Pr.Tracked) return "untracked";
         if (mapped == "edited" && !synced.DescriptionChanged) return "synced";
         string? label = root.TryGetProperty("label", out var lb) ? lb.GetProperty("name").GetString() : null;
         var sender = root.TryGetProperty("sender", out var snd) ? snd.GetProperty("login").GetString() ?? "" : "";

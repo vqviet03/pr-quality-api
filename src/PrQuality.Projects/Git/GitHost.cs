@@ -68,4 +68,5 @@ public static class GitLinks
     public static string File(GitServer s, GitRepoRef r, string sha, string path, int? line = null, int? endLine = null) =>
         $"{Base(s, r)}/blob/{sha}/{path}" + (line is null ? "" : $"#L{line}" + (endLine is > 0 && endLine != line ? $"-L{endLine}" : ""));
     public static string Commit(GitServer s, GitRepoRef r, string sha) => $"{Base(s, r)}/commit/{sha}";
+    public static string Tree(GitServer s, GitRepoRef r, string branch) => $"{Base(s, r)}/tree/{branch}";
 }

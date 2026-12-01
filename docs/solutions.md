@@ -36,3 +36,25 @@ repository sees it, its code and its discussion.
 
 `GET /v1/pulls/{id}/diff` returns, per file, the code blocks the latest review flagged (`line`..`endLine` of the new
 file) with an explanation (summary, condition, impact). Findings in files outside the diff are listed apart.
+
+## Full repository scan
+
+When a project is added (and on request: project page **Scan the whole repository**, or **Scan repository again** on the
+scan entry), the default branch is scanned for potential issues without a pull request.
+
+- Results live on the repository's scan entry (`kind = repo_scan`, number 0, shown as "Full repository scan" in the PR
+  list). Findings are numbered `S-01`…; findings, solutions, discussion and Runbox work as for a pull request.
+- Tokens stay bounded: the repository summary is the cached prefix, the prompt lists file paths only (200 largest source
+  files), and the model reads code with at most `RepoScan:ToolCalls` (default 12) tool calls. At most 15 findings.
+- The AI proposes solutions for the most severe findings (`RepoScan:MaxProposals`, default 5; info findings are skipped).
+- A scan solution never commits straight to the default branch: only **new branch and PR** is offered.
+- The scan entry follows pushes to the default branch, so drafts made on an older commit ask to be checked again.
+- `RepoScan:OnConnect` (default true) turns the scan on connect off.
+
+## Pull requests: Git state and tracking
+
+- Each pull request shows its Git state (open, closed, merged). **Sync PRs** also refreshes pull requests closed or
+  merged while no webhook arrived.
+- **Run review again** re-runs the review of the current commit (and tracks the pull request again).
+- **Stop tracking** removes a pull request from the tracked list: new commits are no longer reviewed automatically and it
+  is hidden from the list (filter "Untracked" shows it). Data is kept; **Track again** undoes it.
