@@ -2,19 +2,19 @@
 
 Hệ thống chia làm hai phần, mỗi phần nằm gọn trong gói miễn phí của Google Cloud:
 
-- **VM e2-micro** (1 GB RAM) chạy liên tục: API, Portal web, worker và Caddy (HTTPS tự động). Image nhẹ, không có trình duyệt hay Node.
+- **VM e2-micro** (1 GB RAM) chạy liên tục: API, worker và Caddy (HTTPS tự động). Image nhẹ, không có Portal, trình duyệt hay Node.
+- **Portal web** nằm trên **Vercel**, tự deploy khi merge vào `pr-quality-web` và chuyển tiếp `/v1` sang API (xem mục "Web trên Vercel").
 - **Cloud Run `prq-runner`** chỉ chạy khi có việc: build, test, Playwright, Runbox. Không có việc thì tắt về 0 và không tốn tiền.
 
 Database là **Neon** (4 project Free). GitHub Actions build cả hai image; VM không phải build gì.
 
 ```text
-merge PR vào main (pr-quality-api)  ─┐
-merge PR vào main (pr-quality-web)  ─┼─▶ GitHub Actions "deploy": test → build 2 image
+merge PR vào main (pr-quality-api)  ─┬─▶ GitHub Actions "deploy": test → build 2 image
 chạy tay (Run workflow)             ─┘     │ Workload Identity (không lưu khóa Google)   │ SSH (khóa riêng, host key cố định)
                                            ▼                                             ▼
                               Artifact Registry → Cloud Run prq-runner        VM: nạp image → thay container → healthy? nếu không: rollback
 
-Trình duyệt ─HTTPS─▶ Caddy ─▶ API (VM) ─TLS─▶ Neon (dữ liệu, hàng đợi job, khóa mã hóa)
+Trình duyệt ─HTTPS─▶ Vercel (Portal; /v1 chuyển tiếp) ─▶ Caddy ─▶ API (VM) ─TLS─▶ Neon (dữ liệu, hàng đợi job, khóa mã hóa)
                                └─ ID token của VM ─▶ prq-runner (Cloud Run): workspace, lệnh, app thử, Playwright
 ```
 
@@ -109,7 +109,7 @@ App__WebhookBaseUrl=https://api-cqe.eeslern.com
 - **Địa chỉ API** chỉ trả `/v1/*` và `/healthz`. Webhook mà app cài lên GitHub dùng địa chỉ này.
 - **Ẩn IP:** cả hai bản ghi A đều trả IP của VM, nên ai tra DNS cũng thấy. Muốn ẩn IP, chuyển DNS của domain sang Cloudflare và bật proxy (biểu tượng đám mây màu cam) cho cả hai bản ghi. Sau đó giới hạn firewall cổng 80/443 chỉ cho dải IP của Cloudflare.
 
-**Web trên Vercel (tùy chọn):** VM chỉ chạy API, còn Portal nằm trên Vercel. Repo `pr-quality-web` có sẵn `vercel.json`: Vercel build Portal và chuyển tiếp `/v1/*` sang `https://api-cqe.eeslern.com`.
+**Web trên Vercel (bắt buộc với image `api`):** image `api` không còn chứa Portal, nên Portal phải nằm trên Vercel và VM chỉ chạy API. (Muốn mọi thứ trên một máy thì dùng target `allinone`.) Repo `pr-quality-web` có sẵn `vercel.json`: Vercel build Portal và chuyển tiếp `/v1/*` sang `https://api-cqe.eeslern.com`.
 - **DNS:** `cqe` là **CNAME** tới `cname.vercel-dns.com` (hoặc theo giá trị Vercel hiển thị khi thêm domain). `api-cqe` là **A** tới IP của VM.
 - **`PRQ_ENV_FILE`:** bỏ dòng `PRQ_DOMAIN`. Giữ `PRQ_API_DOMAIN=api-cqe.eeslern.com`, `App__PublicApiUrl=https://cqe.eeslern.com`, `App__FrontendUrl=https://cqe.eeslern.com` và `App__WebhookBaseUrl=https://api-cqe.eeslern.com`.
 - **Callback OAuth** vẫn là `https://cqe.eeslern.com/v1/auth/github/callback`. Vercel chuyển nó vào API. Với trình duyệt, cookie đăng nhập và luồng realtime vẫn cùng một nguồn.
@@ -127,18 +127,14 @@ App__WebhookBaseUrl=https://api-cqe.eeslern.com
 | Secret | `PRQ_ENV_FILE` | Toàn bộ nội dung cấu hình: chép [`deploy/vm/env.example`](../deploy/vm/env.example), điền domain, 4 chuỗi Neon, GitHub OAuth, Anthropic key, `Bootstrap__*` |
 | Variable | `DEPLOY_ENABLED` | `true`: bật bước deploy. Khi chưa có biến này, workflow chỉ chạy test. |
 
-`pr-quality-web` → **Settings → Secrets and variables → Actions**:
-
-| Loại | Tên | Giá trị |
-|---|---|---|
-| Secret | `DEPLOY_DISPATCH_TOKEN` | Fine-grained token chỉ cho repo `pr-quality-api`, quyền **Contents: Read and write** (để gửi `repository_dispatch`). Không đặt thì merge web sẽ không tự deploy; deploy API sau đó vẫn lấy web mới nhất. |
+Repo `pr-quality-web` không cần secret nào cho việc này: Vercel tự deploy Portal khi merge vào `main` của nó.
 
 Không cần đặt địa chỉ hay khóa của runner: workflow tự lấy URL Cloud Run và ghi vào cấu hình của VM. VM xác thực bằng service account của chính nó. Khóa AI, OAuth secret và webhook secret cũng có thể nhập sau trong **Portal → Quản trị → Bí mật**; giá trị trong Portal được ưu tiên.
 
 ## 5. Deploy
 
 - **Lần đầu:** Actions → **deploy** → **Run workflow**. Lần đầu mất khoảng 15 phút (image runner có Chromium). Các lần sau nhanh hơn nhờ cache.
-- **Từ đó về sau:** merge PR vào `main` của `pr-quality-api` hoặc `pr-quality-web` là tự deploy. Các lần deploy không chạy chồng lên nhau.
+- **Từ đó về sau:** merge PR vào `main` của `pr-quality-api` là tự deploy API và runner; merge vào `pr-quality-web` thì Vercel tự deploy Portal. Các lần deploy không chạy chồng lên nhau.
 
 Mỗi lần deploy:
 1. Chạy toàn bộ test tích hợp, gồm cả cấu hình "DB tách + runner từ xa" giống production. Test đỏ thì dừng.

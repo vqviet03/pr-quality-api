@@ -1,7 +1,6 @@
-# Web address (PRQ_DOMAIN): the Portal, with the API under /v1 on the same origin, so session cookies, server-sent
-# events and the Runbox preview stay first-party. Browsers only ever talk to this host.
-# When the Portal is hosted elsewhere (Vercel, proxying /v1 to PRQ_API_DOMAIN), leave PRQ_DOMAIN out: this site then
-# answers only as web.localhost and never asks for a public certificate.
+# Web address (PRQ_DOMAIN): only for an image that serves the Portal itself (allinone). The api image has no Portal:
+# it is on Vercel, proxying /v1 to PRQ_API_DOMAIN, so leave PRQ_DOMAIN out and this site answers only as web.localhost
+# and never asks for a public certificate.
 {$PRQ_DOMAIN} {
 	encode zstd gzip
 	reverse_proxy app:8080 {

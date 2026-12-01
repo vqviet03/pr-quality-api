@@ -1,6 +1,6 @@
 name: deploy
-# Production deploy: every push to main (merged PR), every web release (repository_dispatch from pr-quality-web)
-# and manual runs. Tests must pass first; deploys never overlap.
+# Production deploy: every push to main (merged PR) and manual runs. Tests must pass first; deploys never overlap.
+# The Portal (pr-quality-web) is deployed by Vercel on its own and is not part of these images.
 #
 #   1. Build both images here (the e2-micro VM builds nothing).
 #   2. Runner image → Artifact Registry → Cloud Run "prq-runner" (Workload Identity Federation, no Google key in GitHub).
@@ -8,8 +8,6 @@ name: deploy
 on:
   push:
     branches: [main]
-  repository_dispatch:
-    types: [web-updated]
   workflow_dispatch:
 
 permissions:
@@ -60,15 +58,10 @@ jobs:
           [ -z "$missing" ] || { echo "::error::Missing secrets/variables:$missing (run deploy/vm/gcp-create.sh, see docs/deploy-vm.md)"; exit 1; }
 
       - uses: actions/checkout@v5
-      - uses: actions/checkout@v5
-        with:
-          repository: vqviet03/pr-quality-web
-          ref: main
-          path: web
 
       - name: Release id
         id: rel
-        run: echo "id=$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}-$(git -C web rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "id=$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
 
