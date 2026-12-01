@@ -303,6 +303,7 @@ public static class ProjectsRegistration
         s.AddScoped<MapService>();
         s.AddScoped<IJobHandler, MapIndexHandler>();
         s.AddScoped<Code.CodeIndexService>();
+        s.AddScoped<Code.RepoCode>();
         s.AddScoped<IJobHandler, Code.CodeIndexHandler>();
         s.AddScoped<IFixtureResponder, ProjectMapperFixture>();
         if (config.GetValue("FakeGit:Enabled", false))

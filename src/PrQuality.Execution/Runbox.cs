@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
@@ -56,7 +57,11 @@ public sealed record HttpExchangeRequest(string Method, string Path, Dictionary<
 
 public sealed record AgentProposal(string Kind, string Title, List<FileChange>? Changes, HttpExchangeRequest? Request);
 public sealed record AgentReply(string Reply, AgentProposal? Proposal, List<string> FilesRead);
-public sealed record FixAgentContext(Dictionary<string, string> Files, string Instruction, string? FindingTitle, string? FindingPath);
+public sealed record FixAgentContext(Dictionary<string, string> Files, string Instruction, string? FindingTitle, string? FindingPath)
+{
+    /// <summary>Raw content of a repository file (the fixture uses it after finding the file with the tools).</summary>
+    public Func<string, Task<string?>>? Load { get; init; }
+}
 
 /// <summary>Deterministic fix/test/mock proposer for dev; the Claude provider answers the same JSON contract.</summary>
 public sealed class FixProposerFixture : IFixtureResponder
@@ -113,6 +118,13 @@ public sealed class FixProposerFixture : IFixtureResponder
         else if (Regex.IsMatch(text, "sửa|wrap|tràn|fix|390|che|cắt|xuống dòng"))
         {
             var (path, content) = ctx.Files.FirstOrDefault(f => f.Key.EndsWith(".css") && Regex.IsMatch(f.Value, @"\.toolbar\s*\{[^}]*display:\s*flex"));
+            // Like a model would: search the repository with the tools, then read the file it found.
+            if (path is null && r.OnTool is not null && ctx.Load is not null)
+            {
+                var hits = r.OnTool("search_code", JsonSerializer.SerializeToElement(new { query = ".toolbar {" }), default).GetAwaiter().GetResult();
+                foreach (var hit in hits.Split('\n').Select(l => l.Split(':')[0]).Where(x => x.EndsWith(".css")).Distinct())
+                    if (ctx.Load(hit).GetAwaiter().GetResult() is { } c && Regex.IsMatch(c, @"\.toolbar\s*\{[^}]*display:\s*flex")) { (path, content) = (hit, c); break; }
+            }
             read.AddRange(ctx.Files.Keys.Where(k => k.EndsWith(".css")));
             if (path is null) { reply = "Không tìm thấy quy tắc CSS của toolbar trong workspace nên chưa đề xuất thay đổi. Hãy chỉ rõ file cần sửa."; }
             else if (Regex.IsMatch(content, @"\.toolbar\s*\{[^}]*flex-wrap"))

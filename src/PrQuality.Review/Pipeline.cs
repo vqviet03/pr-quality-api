@@ -5,6 +5,7 @@ using PrQuality.Access;
 using PrQuality.AI;
 using PrQuality.Execution;
 using PrQuality.Projects;
+using PrQuality.Projects.Code;
 using PrQuality.Projects.Git;
 using PrQuality.Shared;
 using PrQuality.Shared.Jobs;
@@ -255,7 +256,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         var context = await contextBuilder.BuildAsync(repo, server, host, gref, prFiles, dup.Similar, settings.ReviewContextTokens, ct);
         var map = await projects.Maps.AsNoTracking().Where(m => m.RepoId == repo.Id && m.Status == "Ready").OrderByDescending(m => m.CompletedAt).FirstOrDefaultAsync(ct);
         var summary = ReviewContext.Summary(repo, map is null ? null : Json.Deserialize<Projects.MapContent?>(map.ContentJson, null));
-        var tools = new ReviewTools(projects, repo, server, host, gref, run.HeadSha, prFiles);
+        var tools = ReviewTools.Create(projects, repo, server, host, gref, run.HeadSha, prFiles);
 
         var reqs = await db.Requirements.Where(r => r.ReviewRunId == run.Id && r.Kind == "requirement").OrderBy(r => r.Order).ToListAsync(ct);
         var prompt = $"Criteria:\n{string.Join("\n", reqs.Select(r => $"{r.Code}: {r.Text}"))}\n\nDiff:\n{LineDiff.UnifiedPatch(files.Select(f => new FileChange(f.Path, f.Before, f.After)))}" +
@@ -265,7 +266,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             "Look beyond the diff: duplicated logic, broken callers, missing tests and conventions of this repository.\n\n" + summary;
         var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.Reviewer,
             "Review the diff against each criterion at this exact commit. Cite path:line for every claim. Return JSON {summary, verdicts:[{code,status:passed|failed|unverified|needs_clarification,rationale,sources:[{path,line}]}], findings:[{title,summary,severity,category,path,line,requirementCode,condition,impact,verification}]}. Only mark passed when the diff proves it; runtime behaviour needs evidence." +
-            (settings.ReviewToolCalls > 0 ? $" If you need code that is not shown, call read_file or find_symbol (at most {settings.ReviewToolCalls} calls in total), then answer." : ""),
+            (settings.ReviewToolCalls > 0 ? RepoTools.Hint(settings.ReviewToolCalls) : ""),
             prompt, new ReviewerContext(reqs.Select(r => (r.Code, r.Text)).ToList(), files),
             files.Select(f => $"{f.Path}@{run.HeadSha[..7]}").Concat(context.Select(c => $"{c.Path}:{c.Start}-{c.End}@{c.Sha[..Math.Min(7, c.Sha.Length)]}")), ct,
             options: new AgentCallOptions(prefix, settings.ReviewToolCalls > 0 ? ReviewTools.Definitions : null, tools.RunAsync, settings.ReviewToolCalls));
