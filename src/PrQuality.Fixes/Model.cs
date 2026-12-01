@@ -21,7 +21,30 @@ public sealed class Solution
     public string Status { get; set; } = "Proposed";
     public string BaseSha { get; set; } = "";
     public int CurrentVersion { get; set; }
+    /// <summary>Who asked for this option; <see cref="Guid.Empty"/> for an AI suggestion nobody asked for.</summary>
     public Guid CreatedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    /// <summary>Set when a developer accepts the option; only accepted options can be written to Git.</summary>
+    public Guid? AcceptedBy { get; set; }
+    public DateTimeOffset? AcceptedAt { get; set; }
+    /// <summary>Git texts proposed by the AI and editable before writing: <see cref="GitTexts"/>.</summary>
+    public string GitJson { get; set; } = "{}";
+}
+
+/// <summary>What is written to Git: new branch name (for a new PR), commit message, PR title and body.</summary>
+public sealed record GitTexts(string? Branch, string? CommitMessage, string? PrTitle, string? PrBody);
+
+/// <summary>Discussion on a solution, visible to everyone who can read the repository. Events (accepted, written…) are kept here too.</summary>
+public sealed class SolutionComment
+{
+    public Guid Id { get; set; }
+    public Guid SolutionId { get; set; }
+    /// <summary>null for system events and AI notes.</summary>
+    public Guid? UserId { get; set; }
+    public string AuthorName { get; set; } = "";
+    /// <summary>comment | event</summary>
+    public string Kind { get; set; } = "comment";
+    public string Body { get; set; } = "";
     public DateTimeOffset CreatedAt { get; set; }
 }
 
@@ -59,7 +82,9 @@ public sealed class PublishApproval
     public Guid Id { get; set; }
     public Guid SolutionId { get; set; }
     public Guid RepoId { get; set; }
-    public string Action { get; set; } = "commit"; // commit | amend | draft_pr
+    public string Action { get; set; } = "commit"; // commit | amend | new_branch_pr
+    /// <summary>The Git texts approved with this write (<see cref="GitTexts"/>).</summary>
+    public string TextsJson { get; set; } = "{}";
     public string BaseSha { get; set; } = "";
     public string TargetBranch { get; set; } = "";
     public string PatchHash { get; set; } = "";
@@ -98,11 +123,13 @@ public sealed class FixesDbContext(DbContextOptions<FixesDbContext> o) : ModuleD
     public DbSet<ScopeApproval> ScopeApprovals => Set<ScopeApproval>();
     public DbSet<PublishApproval> PublishApprovals => Set<PublishApproval>();
     public DbSet<GitOperation> Operations => Set<GitOperation>();
+    public DbSet<SolutionComment> Comments => Set<SolutionComment>();
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<Solution>(e => { e.ToTable("solutions"); e.HasIndex(x => new { x.FindingId, x.Label }).IsUnique(); e.Property(x => x.Rationale).HasMaxLength(4000); e.Property(x => x.Instruction).HasMaxLength(4000); });
         b.Entity<Draft>(e => { e.ToTable("drafts"); e.HasIndex(x => new { x.SolutionId, x.Version }).IsUnique(); });
         b.Entity<ScopeApproval>(e => e.ToTable("scope_approvals"));
+        b.Entity<SolutionComment>(e => { e.ToTable("solution_comments"); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });
         b.Entity<PublishApproval>(e => e.ToTable("publish_approvals"));
         b.Entity<GitOperation>(e => { e.ToTable("git_operations"); e.HasIndex(x => x.ApprovalId).IsUnique(); e.Property(x => x.ResultUrl).HasMaxLength(2000); e.Property(x => x.Error).HasMaxLength(2000); });
         base.OnModelCreating(b);
