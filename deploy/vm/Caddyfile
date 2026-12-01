@@ -1,5 +1,7 @@
 # Web address (PRQ_DOMAIN): the Portal, with the API under /v1 on the same origin, so session cookies, server-sent
 # events and the Runbox preview stay first-party. Browsers only ever talk to this host.
+# When the Portal is hosted elsewhere (Vercel, proxying /v1 to PRQ_API_DOMAIN), leave PRQ_DOMAIN out: this site then
+# answers only as web.localhost and never asks for a public certificate.
 {$PRQ_DOMAIN} {
 	encode zstd gzip
 	reverse_proxy app:8080 {
@@ -8,7 +10,7 @@
 	}
 }
 
-# API address (PRQ_API_DOMAIN, optional): Git webhooks and direct API clients. Only /v1 and the health check.
+# API address (PRQ_API_DOMAIN): Git webhooks, direct API clients and the Vercel proxy. Only /v1 and the health check.
 {$PRQ_API_DOMAIN} {
 	encode zstd gzip
 	@api path /v1/* /healthz
