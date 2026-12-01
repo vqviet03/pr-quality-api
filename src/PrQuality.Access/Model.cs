@@ -138,8 +138,8 @@ public static class Permissions
         ProjectConnect = "project.connect", ProjectSettings = "project.settings", ReviewTrigger = "review.trigger",
         FixScope = "fix.approve_scope", FixPublish = "fix.approve_publish", RunboxOpen = "runbox.open",
         ProvidersManage = "providers.manage", UsageView = "usage.view", AuditView = "audit.view", RetentionManage = "retention.manage", OpsHealth = "ops.health",
-        SecretsManage = "secrets.manage";
-    public static readonly string[] All = [OrgAdmin, MembersManage, RolesManage, GitServers, ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, ProvidersManage, UsageView, AuditView, RetentionManage, OpsHealth, SecretsManage];
+        SecretsManage = "secrets.manage", CostsManage = "costs.manage";
+    public static readonly string[] All = [OrgAdmin, MembersManage, RolesManage, GitServers, ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, ProvidersManage, UsageView, AuditView, RetentionManage, OpsHealth, SecretsManage, CostsManage];
 
     public static readonly Dictionary<string, string[]> Defaults = new()
     {
