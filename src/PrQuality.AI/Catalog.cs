@@ -12,7 +12,7 @@ public sealed record ModelPrice(decimal Input, decimal Output, decimal CacheRead
 public sealed record ModelInfo(string Id, string Label, string Tier, ModelPrice Price, string Kind = "anthropic");
 
 /// <summary>A one-click choice of models per agent role.</summary>
-public sealed record ModelPreset(string Id, string DefaultModel, Dictionary<string, string> TaskModels);
+public sealed record ModelPreset(string Id, string DefaultModel, Dictionary<string, string> TaskModels, string Kind = "anthropic");
 
 /// <summary>Token usage of one model call. Input excludes cached tokens (as the Anthropic API reports it).</summary>
 public sealed record TokenUsage(long Input, long Output, long CacheWrite = 0, long CacheRead = 0)
@@ -37,7 +37,19 @@ public static class ModelCatalog
         new(Sonnet, "Claude Sonnet 5.5", "balanced", new ModelPrice(2m, 10m, 0.10m)),
         new(Opus, "Claude Opus 5.5", "quality", new ModelPrice(4m, 20m, 0.20m)),
         new(Fable, "Claude Fable 5.2", "top", new ModelPrice(8m, 40m, 0.20m)),
+        // Google Gemini Developer API, standard tier, prices as listed on 2026-12-01 (output includes thinking tokens; cached
+        // input is the implicit-cache price). Gemini 3.8 Flash is on an introductory price until 2026-12-31 ($1.50/$7.50 after).
+        new(GeminiFlashLite25, "Gemini 2.5 Flash-Lite", "economy", new ModelPrice(0.10m, 0.40m, 0.01m), "gemini"),
+        new(GeminiFlashLite, "Gemini 3.1 Flash-Lite", "economy", new ModelPrice(0.25m, 1.50m, 0.025m), "gemini"),
+        new(GeminiFlash, "Gemini 3.8 Flash", "balanced", new ModelPrice(0.75m, 3.75m, 0.075m), "gemini"),
+        new(GeminiHydrogen, "Gemini 4 Hydrogen", "balanced", new ModelPrice(1.50m, 7.50m, 0.075m), "gemini"),
+        new(GeminiPro, "Gemini 3.1 Pro (preview)", "quality", new ModelPrice(2m, 12m, 0.20m) { LongPromptThreshold = 200_000, LongInput = 4m, LongOutput = 18m }, "gemini"),
+        new(GeminiNeon, "Gemini 4 Neon", "quality", new ModelPrice(3m, 15m, 0.15m), "gemini"),
+        new(GeminiArgon, "Gemini 4 Argon", "top", new ModelPrice(4m, 20m, 0.20m), "gemini"),
     ];
+
+    public const string GeminiFlashLite25 = "gemini-2.5-flash-lite", GeminiFlashLite = "gemini-3.1-flash-lite", GeminiFlash = "gemini-3.8-flash",
+        GeminiHydrogen = "gemini-4-hydrogen", GeminiPro = "gemini-3.1-pro-preview", GeminiNeon = "gemini-4-neon", GeminiArgon = "gemini-4-argon";
 
     public static ModelInfo? Find(string? model) => Models.FirstOrDefault(m => m.Id == model);
 
@@ -49,6 +61,9 @@ public static class ModelCatalog
         new("economy", Haiku, AgentRole.All.ToDictionary(r => r.Name, _ => Haiku)),
         new("balanced", Haiku, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? Sonnet : Haiku)),
         new("quality", Sonnet, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? Opus : Sonnet)),
+        new("economy", GeminiFlashLite, AgentRole.All.ToDictionary(r => r.Name, _ => GeminiFlashLite), "gemini"),
+        new("balanced", GeminiFlashLite, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? GeminiFlash : GeminiFlashLite), "gemini"),
+        new("quality", GeminiFlash, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? GeminiPro : GeminiFlash), "gemini"),
     ];
 
     /// <summary>
