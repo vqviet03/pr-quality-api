@@ -115,18 +115,85 @@ public sealed record EnvDoctorContext(RuntimeConfig Profile, BootResult Failure,
 public sealed record EnvGuideContext(RuntimeConfig Profile, string PrTitle, string PrBody, List<string> ChangedFiles, Dictionary<string, string> ChangedContent);
 
 /// <summary>Starts a workspace's app from its profile: mocks file, dependency install (cached per lockfile), build, start, readiness.</summary>
-public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
+public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<RunboxBooter> log)
 {
     public const string MocksFile = ".runbox/mocks.json";
     public const string HitsFile = ".runbox/mock-hits.jsonl";
 
+    /// <summary>
+    /// Reads the runner's memory use and npm's latest activity (last line of its debug log, written as it goes).
+    /// cgroup v2 first (a container's own use and limit), /proc/meminfo otherwise.
+    /// </summary>
+    private const string ProbeScript = """
+        u=""; l=""
+        if [ -r /sys/fs/cgroup/memory.current ]; then u=$(cat /sys/fs/cgroup/memory.current); l=$(cat /sys/fs/cgroup/memory.max 2>/dev/null); fi
+        if [ -r /proc/meminfo ]; then
+          t=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); a=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+          if [ -z "$u" ] && [ -n "$t" ] && [ -n "$a" ]; then u=$(( (t - a) * 1024 )); fi
+          case "$l" in ''|max) [ -n "$t" ] && l=$(( t * 1024 ));; esac
+        fi
+        echo "mem $u $l"
+        f=$(ls -t "$HOME"/.npm/_logs/*-debug-0.log 2>/dev/null | head -1)
+        [ -n "$f" ] && echo "npm $(tail -n 1 "$f")"
+        true
+        """;
+
+    /// <summary>One progress line: time so far, the runner's memory and what npm is doing (when known).</summary>
+    public static string ProgressLine(string label, TimeSpan elapsed, string probe)
+    {
+        var line = $"{label}… {(int)elapsed.TotalSeconds} giây";
+        foreach (var raw in probe.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var p = raw.Trim().Split(' ', 3);
+            if (p[0] == "mem" && p.Length >= 3 && long.TryParse(p[1], out var used) && long.TryParse(p[2], out var limit) && limit > 0)
+                line += string.Create(System.Globalization.CultureInfo.InvariantCulture, $" · RAM runner {used / 1073741824.0:0.0}/{limit / 1073741824.0:0.0} GiB ({Math.Round(used * 100.0 / limit):0}%)");
+            else if (p[0] == "npm" && raw.Length > 4)
+            {
+                var activity = Regex.Replace(raw.Trim()[4..], @"^\d+\s+", "");
+                line += " · npm: " + (activity.Length > 160 ? activity[..160] + "…" : activity);
+            }
+        }
+        return line;
+    }
+
+    /// <summary>
+    /// Runs a long step and, every Runbox:ProgressSeconds while it runs, reports how long it has taken, the runner's memory and
+    /// npm's latest activity: a quiet install shows where it is, and a failure shows whether memory or the network ran out.
+    /// </summary>
+    private async Task<T> WithProgressAsync<T>(string ws, RuntimeConfig rc, string step, string label, Func<string, string, string, Task> onOutput,
+        Func<Task<T>> work, CancellationToken ct)
+    {
+        var every = TimeSpan.FromSeconds(Math.Max(1, config.GetValue("Runbox:ProgressSeconds", 15)));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var ticker = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try { await Task.Delay(every, cts.Token); } catch (OperationCanceledException) { return; }
+                var probe = "";
+                try { probe = (await runner.ExecAsync(ws, ProbeScript, rc.With(c => c.CommandTimeoutSeconds = 10), null, cts.Token)).Stdout; }
+                catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "Progress probe failed for {Ws}", ws); }
+                catch (OperationCanceledException) { return; }
+                if (cts.IsCancellationRequested) return;
+                try { await onOutput(step, "stdout", ProgressLine(label, started.Elapsed, probe)); } catch (Exception ex) { log.LogDebug(ex, "Progress line not recorded"); }
+            }
+        });
+        try { return await work(); }
+        finally { cts.Cancel(); try { await ticker; } catch { } }
+    }
+
     /// <summary>Adds the end of npm's own debug log to the output: it says what failed (a killed child process, a dropped socket).</summary>
-    private async Task KeepNpmLogAsync(string ws, RuntimeConfig rc, Action<string> keep, CancellationToken ct)
+    private async Task KeepNpmLogAsync(string ws, RuntimeConfig rc, Action<string> keep, Func<string, string, string, Task> onOutput, CancellationToken ct)
     {
         try
         {
-            var r = await runner.ExecAsync(ws, "f=$(ls -t \"$HOME\"/.npm/_logs/*.log 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 40 \"$f\"; true", rc.With(c => c.CommandTimeoutSeconds = 30), null, ct);
-            foreach (var line in r.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)) keep("[npm-log] " + line.TrimEnd());
+            var r = await runner.ExecAsync(ws, "f=$(ls -t \"$HOME\"/.npm/_logs/*.log 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 30 \"$f\"; true", rc.With(c => c.CommandTimeoutSeconds = 30), null, ct);
+            foreach (var line in r.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                keep("[npm-log] " + line.TrimEnd());
+                await onOutput("npm-log", "stderr", line.TrimEnd());
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "No npm log for {Ws}", ws); }
     }
@@ -167,7 +234,7 @@ public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
             if (!usedCache)
             {
                 var installRc = rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600));
-                var r = await runner.ExecAsync(ws, install, installRc, Out("install"), ct);
+                var r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
                 string? infra = null;
                 // A failure of the machine (memory, network) is retried once as it is; asking the model about it never helps.
                 if (r.ExitCode != 0 && !r.TimedOut && InfraFailure.Transient(r.ExitCode, r.Stdout + r.Stderr) is { } first)
@@ -175,10 +242,10 @@ public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
                     Keep($"[install] {first}; thử lại một lần");
                     await onOutput("install", "stderr", $"{first}. Đang thử lại một lần (không cần AI).");
                     await Task.Delay(TimeSpan.FromSeconds(3), ct);
-                    r = await runner.ExecAsync(ws, install, installRc, Out("install"), ct);
+                    r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện (lần 2)", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
                 }
                 if (r.ExitCode != 0 && !r.TimedOut) infra = InfraFailure.Detect(r.ExitCode, r.Stdout + r.Stderr);
-                if (r.ExitCode != 0) await KeepNpmLogAsync(ws, rc, Keep, ct);
+                if (r.ExitCode != 0) await KeepNpmLogAsync(ws, rc, Keep, onOutput, ct);
                 // npm's download cache is only useful to this one install; in a RAM-backed workspace it is memory we need for the app.
                 await CleanNpmCacheAsync(ws, rc, ct);
                 if (r.ExitCode != 0) return new BootResult(false, "install", r.TimedOut ? "Cài đặt thư viện quá thời gian" : $"Cài đặt thư viện thất bại (mã {r.ExitCode})", Tail(), false) { Infrastructure = infra };
@@ -191,12 +258,12 @@ public sealed class RunboxBooter(IRunner runner, ILogger<RunboxBooter> log)
         }
         if (rc.BuildCommand is { Length: > 0 } build)
         {
-            var b = await runner.ExecAsync(ws, build, rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.BuildTimeoutSeconds, 30, 3600)), Out("build"), ct);
+            var b = await WithProgressAsync(ws, rc, "build", "Đang build", onOutput, () => runner.ExecAsync(ws, build, rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.BuildTimeoutSeconds, 30, 3600)), Out("build"), ct), ct);
             if (b.ExitCode != 0) return new(false, "build", b.TimedOut ? "Build quá thời gian" : $"Build thất bại (mã {b.ExitCode})", Tail(), usedCache);
         }
         await runner.StartAppAsync(ws, rc, (s, l) => Out("app")(s, l), ct);
         var timeout = TimeSpan.FromSeconds(Math.Clamp(rc.ReadinessTimeoutSeconds, 10, 900));
-        if (!await runner.WaitReadyAsync(ws, rc.ReadinessPath, timeout, ct))
+        if (!await WithProgressAsync(ws, rc, "app", "Đang chờ ứng dụng sẵn sàng", onOutput, () => runner.WaitReadyAsync(ws, rc.ReadinessPath, timeout, ct), ct))
             return new(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây", Tail(), usedCache);
         return new(true, "ready", "Readiness đạt", Tail(), usedCache);
     }
