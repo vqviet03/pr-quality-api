@@ -23,6 +23,8 @@ public sealed class Solution
     public int CurrentVersion { get; set; }
     /// <summary>Who asked for this option; <see cref="Guid.Empty"/> for an AI suggestion nobody asked for.</summary>
     public Guid CreatedBy { get; set; }
+    /// <summary>When the current proposal started (creation or retry); an older "Proposing" one was interrupted.</summary>
+    public DateTimeOffset? ProposingSince { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     /// <summary>Set when a developer accepts the option; only accepted options can be written to Git.</summary>
     public Guid? AcceptedBy { get; set; }

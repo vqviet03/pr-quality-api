@@ -187,14 +187,14 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
     public static async Task EndStaleProposalsAsync(FixesDbContext db, Guid findingId, DateTimeOffset now)
     {
         var cutoff = now.AddMinutes(-15);
-        await db.Solutions.Where(x => x.FindingId == findingId && x.Status == "Proposing" && x.CreatedAt < cutoff)
+        await db.Solutions.Where(x => x.FindingId == findingId && x.Status == "Proposing" && (x.ProposingSince ?? x.CreatedAt) < cutoff)
             .ExecuteUpdateAsync(u => u.SetProperty(x => x.Status, "ProposalFailed").SetProperty(x => x.Rationale, "Đề xuất bị gián đoạn. Bấm thử lại."));
     }
 
     /// <summary>Runs the proposal of a failed option again.</summary>
     public async Task RetryAsync(Solution s, CancellationToken ct)
     {
-        s.Status = "Proposing"; s.Rationale = "";
+        s.Status = "Proposing"; s.Rationale = ""; s.ProposingSince = clock.UtcNow;   // a retry starts a new 15-minute window
         await db.SaveChangesAsync(ct);
         await jobs.EnqueueAsync(s.OrgId, FixProposeHandler.JobKind, new FixProposePayload { SolutionId = s.Id }, $"fix-propose:{s.Id}:{clock.UtcNow:yyyyMMddHHmmss}", $"fix:{s.Id}", maxAttempts: 2, ct: ct);
     }
