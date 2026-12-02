@@ -72,13 +72,13 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         var (state, rc, reason) = await verification.EnvironmentAsync(repo, run.HeadSha, null, ct);
         if (state == FindingVerification.State.Pending && clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(config.GetValue("Review:EnvironmentWaitMinutes", 20)))
         {
-            run.VerificationDetail = reason;
+            run.VerificationDetail = reason; run.Verifying = true;
             await db.SaveChangesAsync(ct);
             return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(30), "waiting_environment");
         }
         if (state != FindingVerification.State.Ready)
         {
-            run.VerificationDetail = $"Chưa chạy thử được: {reason}";
+            run.VerificationDetail = $"Chưa chạy thử được: {reason}"; run.Verifying = false;
             await db.SaveChangesAsync(ct);
             return new JobOutcome.Done(new { skipped = "environment" });
         }
@@ -100,13 +100,13 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId));
         if (generated.Count == 0)
         {
-            run.VerificationDetail = "Không có phát hiện nào chạy thử được.";
+            run.VerificationDetail = "Không có phát hiện nào chạy thử được."; run.Verifying = false;
             await db.SaveChangesAsync(ct);
             return new JobOutcome.Done(new { generated = 0 });
         }
         var vr = await runs.CreateAsync(repo, entry, run.HeadSha, run.HeadSha[..7], [], "scan", run.Id, null, null, ct, generated: generated);
         run.VerificationRunId = vr.Id;
-        run.VerificationDetail = $"Đang chạy thử {generated.Count} kịch bản trên dữ liệu mock";
+        run.VerificationDetail = $"Đang chạy thử {generated.Count} kịch bản trên dữ liệu mock"; run.Verifying = true;
         await db.SaveChangesAsync(ct);
         log.LogInformation("Scan {Run}: {Count} checks queued", run.Id, generated.Count);
         return new JobOutcome.Done(new { generated = generated.Count, verificationRun = vr.Id });

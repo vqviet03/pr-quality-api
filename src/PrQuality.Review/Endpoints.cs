@@ -217,7 +217,7 @@ public static class ReviewEndpoints
                 settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
                 options = ScanOptions.For(a.Repo, null), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
                 nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
-                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, r.VerificationDetail, r.VerificationRunId }),
+                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, r.VerificationDetail, r.VerificationRunId, r.Verifying }),
                 estimate = await EstimateAsync(a.Repo, projects, db, ScanOptions.For(a.Repo, null)),
                 defaultMaxCostUsd = config.GetValue("RepoScan:MaxCostUsd", 1.0m),
                 findings = SeverityOrder.ToDictionary(x => x, x => counts.GetValueOrDefault(x)),

@@ -39,6 +39,8 @@ public sealed class ReviewRun
     public int? FilesUnchanged { get; set; }
     /// <summary>Scan: running the app to check its findings (waiting for the environment, running, the outcome).</summary>
     public string? VerificationDetail { get; set; }
+    /// <summary>Scan: the app check is still going (waiting for the environment or running).</summary>
+    public bool Verifying { get; set; }
     public string? PublishMarker { get; set; }
     public bool PublishFellBack { get; set; }
     public DateTimeOffset CreatedAt { get; set; }

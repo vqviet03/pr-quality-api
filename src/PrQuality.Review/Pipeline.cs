@@ -156,6 +156,7 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
                 review.VerificationDetail = run.Status is "Succeeded" or "Failed" || results.Count > 0
                     ? $"Đã chạy thử trên dữ liệu mock: {mine.Count(r => r!.Status == "failed")} phát hiện tái hiện được, {mine.Count(r => r!.Status == "passed")} không thấy lỗi, {screens.Count} màn hình đã chụp."
                     : $"Chạy thử không xong ({run.Status}).";
+                review.Verifying = false;
             }
         }
         await db.SaveChangesAsync(ct);
