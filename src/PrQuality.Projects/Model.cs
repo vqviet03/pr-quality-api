@@ -19,6 +19,12 @@ public sealed class Repository
     public Guid ConnectedBy { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? LastSyncAt { get; set; }
+    /// <summary>Full repository scan: manual (only when someone presses the button) | daily | weekly.</summary>
+    public string ScanSchedule { get; set; } = "manual";
+    /// <summary>Hour (0-23) in <see cref="ScanTimeZone"/>; weekday 0 = Sunday … 6 = Saturday for weekly scans.</summary>
+    public int ScanHour { get; set; } = 2;
+    public int ScanWeekday { get; set; } = 1;
+    public string ScanTimeZone { get; set; } = "Asia/Ho_Chi_Minh";
     public string FullName => $"{Owner}/{Name}";
 }
 

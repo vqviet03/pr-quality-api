@@ -323,7 +323,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             db.Findings.Add(new Finding
             {
                 Id = Guid.NewGuid(), ReviewRunId = run.Id, PrId = pr.Id, RepoId = repo.Id, Code = $"F-{n:00}", Title = f.Title, Summary = f.Summary, Condition = f.Condition, Impact = f.Impact,
-                Severity = f.Severity, Verification = f.Verification, FilePath = f.Path, Line = f.Line, EndLine = f.EndLine is { } el && f.Line is { } ln && el >= ln && el - ln < 200 ? el : f.Line, CommitSha = run.HeadSha, RequirementId = req?.Id, Category = f.Category,
+                Severity = f.Severity is "critical" or "high" or "medium" or "low" or "info" ? f.Severity : "medium", Verification = f.Verification is "verified" ? "verified" : "hypothesis", FilePath = f.Path, Line = f.Line, EndLine = f.EndLine is { } el && f.Line is { } ln && el >= ln && el - ln < 200 ? el : f.Line, CommitSha = run.HeadSha, RequirementId = req?.Id, Category = f.Category,
                 SourcesJson = Json.Serialize(f.Path is null ? [] : new[] { new SourceRef(f.Path, f.Line ?? 1, f.EndLine, run.HeadSha) }),
                 EvidenceJson = Json.Serialize(f.Path is null ? Array.Empty<EvidenceRef>() : [new EvidenceRef("source", null, null, $"{f.Path}:{f.Line}", "observed", [], run.HeadSha[..7])]),
                 Fingerprint = Hashing.Sha256Hex($"{f.Title}|{f.Path}"), CreatedAt = clock.UtcNow,

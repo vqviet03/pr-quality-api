@@ -19,11 +19,12 @@ public sealed class ScanTrackingTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal("action_denied", await (await dev.Post($"/v1/repos/{Api.DemoSeed.RepoId}/scan")).ErrorCode());
         await (await owner.Post($"/v1/repos/{Api.DemoSeed.RepoId}/scan")).Data();
 
-        var scan = await Http.Eventually(async () => (await owner.GetData("/v1/pulls?state=all")).GetProperty("items").EnumerateArray()
-            .FirstOrDefault(p => p.GetProperty("kind").GetString() == "repo_scan" && p.GetProperty("review").ValueKind == JsonValueKind.Object && p.GetProperty("review").GetProperty("status").GetString() == "Completed"),
-            p => p.ValueKind == JsonValueKind.Object, 120);
-        Assert.Equal(0, scan.GetProperty("number").GetInt32());
-        var scanId = scan.GetProperty("id").GetString();
+        var status = await Http.Eventually(() => owner.GetData($"/v1/repos/{Api.DemoSeed.RepoId}/scan"),
+            v => v.GetProperty("runs").EnumerateArray().Any(r => r.GetProperty("status").GetString() == "Completed"), 120);
+        var scanId = status.GetProperty("scanId").GetString();
+        // Not a pull request: kept out of the PR list.
+        Assert.DoesNotContain((await owner.GetData("/v1/pulls")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == scanId);
+        Assert.Equal(0, (await owner.GetData($"/v1/pulls/{scanId}")).GetProperty("pr").GetProperty("number").GetInt32());
         var findings = (await owner.GetData($"/v1/pulls/{scanId}/findings")).GetProperty("items").EnumerateArray().ToList();
         Assert.NotEmpty(findings);
         Assert.All(findings, x => Assert.StartsWith("S-", x.GetProperty("code").GetString()));
@@ -48,7 +49,9 @@ public sealed class ScanTrackingTests(ApiFactory f) : IClassFixture<ApiFactory>
         var reader = await f.LoginAsync("an-pham");
         Assert.Equal("action_denied", await (await reader.DeleteAsync($"/v1/pulls/{prId}/tracking")).ErrorCode());
         await (await owner.DeleteAsync($"/v1/pulls/{prId}/tracking")).Data();
-        Assert.DoesNotContain((await owner.GetData("/v1/pulls")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
+        // Not tracked only means no automatic reviews: it stays in the list, and the tracked filter leaves it out.
+        Assert.Contains((await owner.GetData("/v1/pulls")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
+        Assert.DoesNotContain((await owner.GetData("/v1/pulls?tracking=tracked")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
         Assert.Contains((await owner.GetData("/v1/pulls?tracking=untracked")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
         // Still readable by link, with its state on Git.
         var detail = await owner.GetData($"/v1/pulls/{prId}");
@@ -70,10 +73,42 @@ public sealed class ScanTrackingTests(ApiFactory f) : IClassFixture<ApiFactory>
         var info = new Projects.Git.GitPullInfo(pr.Number, pr.Title, pr.Body, pr.AuthorGitId, pr.AuthorLogin, pr.AuthorName, pr.HeadBranch, pr.BaseBranch, pr.HeadSha, pr.BaseSha,
             "merged", false, pr.CreatedAt, pr.UpdatedAt, pr.HtmlUrl, []);
         await sync.UpsertAsync(repo, info, false, default);
-        Assert.DoesNotContain((await owner.GetData("/v1/pulls")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
+        // Not tracked only means no automatic reviews: it stays in the list, and the tracked filter leaves it out.
+        Assert.Contains((await owner.GetData("/v1/pulls")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
+        Assert.DoesNotContain((await owner.GetData("/v1/pulls?tracking=tracked")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
         // Syncing it again does not drop it from the list once a person has put it back.
         await (await owner.Post($"/v1/pulls/{prId}/review")).Data();
         await sync.UpsertAsync(repo, info, false, default);
         Assert.Contains((await owner.GetData("/v1/pulls")).GetProperty("items").EnumerateArray(), p => p.GetProperty("id").GetString() == prId);
+    }
+
+    [Fact]
+    public async Task Repository_admins_schedule_scans_others_can_only_see_them()
+    {
+        var (owner, _) = await Flows.Reviewed(f);
+        var dev = await f.LoginAsync("linh-nguyen");
+        var url = $"/v1/repos/{Api.DemoSeed.RepoId}";
+        Assert.Equal("manual", (await owner.GetData($"{url}/scan")).GetProperty("settings").GetProperty("schedule").GetString());
+        Assert.Equal("action_denied", await (await dev.Put($"{url}/scan-settings", new { schedule = "daily", hour = 2, weekday = 1 })).ErrorCode());
+        Assert.Equal("invalid_schedule", await (await owner.Put($"{url}/scan-settings", new { schedule = "hourly", hour = 2, weekday = 1 })).ErrorCode());
+        var next = (await (await owner.Put($"{url}/scan-settings", new { schedule = "weekly", hour = 3, weekday = 1, timeZone = "Asia/Ho_Chi_Minh" })).Data()).GetProperty("nextRunAt").GetDateTimeOffset();
+        var local = next.ToOffset(TimeSpan.FromHours(7));
+        Assert.Equal(DayOfWeek.Monday, local.DayOfWeek);
+        Assert.Equal(3, local.Hour);
+        var view = await dev.GetData($"{url}/scan");
+        Assert.False(view.GetProperty("canScan").GetBoolean());
+        Assert.Equal("weekly", view.GetProperty("settings").GetProperty("schedule").GetString());
+        await (await owner.Put($"{url}/scan-settings", new { schedule = "manual", hour = 3, weekday = 1 })).Data();
+        Assert.Equal(JsonValueKind.Null, (await owner.GetData($"{url}/scan")).GetProperty("nextRunAt").ValueKind);
+    }
+
+    [Fact]
+    public void Next_scheduled_scan_is_computed_in_the_repository_time_zone()
+    {
+        var repo = new PrQuality.Projects.Repository { ScanSchedule = "daily", ScanHour = 2, ScanTimeZone = "Asia/Ho_Chi_Minh" };
+        var now = new DateTimeOffset(2026, 12, 2, 1, 0, 0, TimeSpan.Zero);  // 08:00 in Vietnam
+        Assert.Equal(new DateTimeOffset(2026, 12, 2, 19, 0, 0, TimeSpan.Zero), PrQuality.Projects.RepoScan.NextRun(repo, now)); // 02:00 next day local
+        repo.ScanSchedule = "manual";
+        Assert.Null(PrQuality.Projects.RepoScan.NextRun(repo, now));
     }
 }

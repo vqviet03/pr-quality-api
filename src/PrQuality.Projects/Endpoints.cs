@@ -325,13 +325,49 @@ public static class ProjectsRegistration
     }
 }
 
-public sealed class RepoScanPayload { public Guid RepoId { get; set; } public string Actor { get; set; } = ""; }
+public sealed class RepoScanPayload
+{
+    public Guid RepoId { get; set; }
+    public string Actor { get; set; } = "";
+    /// <summary>Set for a scan the schedule queued: the time it was planned for (skipped if the schedule changed since).</summary>
+    public DateTimeOffset? ScheduledFor { get; set; }
+}
 
-/// <summary>The full-repository scan job (handled by the review module).</summary>
+/// <summary>The full-repository scan job (handled by the review module) and its schedule.</summary>
 public static class RepoScan
 {
     public const string JobKind = "repo.scan";
+    public static readonly string[] Schedules = ["manual", "daily", "weekly"];
 
     public static Task QueueAsync(JobQueue jobs, Repository repo, string actor, CancellationToken ct) =>
         jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = actor }, $"repo-scan:{repo.Id}:{DateTimeOffset.UtcNow:yyyyMMddHHmm}", $"repo-scan:{repo.Id}", maxAttempts: 3, ct: ct);
+
+    public static TimeZoneInfo Zone(string id)
+    {
+        try { return TimeZoneInfo.FindSystemTimeZoneById(id); } catch (Exception) { return TimeZoneInfo.Utc; }
+    }
+
+    /// <summary>The next scheduled scan strictly after <paramref name="after"/>, or null for manual scans.</summary>
+    public static DateTimeOffset? NextRun(Repository repo, DateTimeOffset after)
+    {
+        if (repo.ScanSchedule is not ("daily" or "weekly")) return null;
+        var zone = Zone(repo.ScanTimeZone);
+        var local = TimeZoneInfo.ConvertTime(after, zone);
+        var day = local.Date;
+        for (var i = 0; i < 9; i++, day = day.AddDays(1))
+        {
+            if (repo.ScanSchedule == "weekly" && (int)day.DayOfWeek != repo.ScanWeekday) continue;
+            var at = new DateTimeOffset(day.AddHours(repo.ScanHour), zone.GetUtcOffset(day.AddHours(repo.ScanHour)));
+            if (at > after) return at.ToUniversalTime();
+        }
+        return null;
+    }
+
+    /// <summary>Queues the next scheduled scan (once per slot); nothing for manual scans.</summary>
+    public static async Task ScheduleNextAsync(JobQueue jobs, Repository repo, DateTimeOffset now, CancellationToken ct)
+    {
+        if (NextRun(repo, now) is not { } at) return;
+        await jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = "Lịch quét", ScheduledFor = at },
+            $"repo-scan-schedule:{repo.Id}:{at:yyyyMMddHHmm}", $"repo-scan:{repo.Id}", runAfter: at, maxAttempts: 3, ct: ct);
+    }
 }

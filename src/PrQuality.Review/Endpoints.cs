@@ -71,9 +71,10 @@ public static class ReviewEndpoints
         {
             var readable = (await auth.ReadableAsync()).ToDictionary(a => a.Repo.Id);
             var ids = readable.Keys.Where(k => repoId is null || k == repoId).ToList();
-            var query = projects.Pulls.AsNoTracking().Where(p => ids.Contains(p.RepoId));
-            // Removed from the tracked list: hidden unless asked for.
-            query = tracking switch { "untracked" => query.Where(p => !p.Tracked), "all" => query, _ => query.Where(p => p.Tracked) };
+            // Repository scans live on the project's Scan tab, not in the pull request list.
+            var query = projects.Pulls.AsNoTracking().Where(p => ids.Contains(p.RepoId) && p.Kind == "pull");
+            // Tracking only decides automatic reviews; every pull request stays listed unless a tracking filter is chosen.
+            query = tracking switch { "untracked" => query.Where(p => !p.Tracked), "tracked" => query.Where(p => p.Tracked), _ => query };
             if (!string.IsNullOrWhiteSpace(state) && state != "all") query = query.Where(p => p.State == state);
             if (!string.IsNullOrWhiteSpace(author)) query = query.Where(p => p.AuthorLogin == author);
             if (!string.IsNullOrWhiteSpace(q))
@@ -186,6 +187,40 @@ public static class ReviewEndpoints
         });
 
         // Scan the whole repository again (also done once when the project is added).
+        // Full repository scan: last run, findings, next scheduled run and the schedule (repository admins change it).
+        g.MapGet("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db, IClock clock) =>
+        {
+            var a = await auth.RequireAsync(id, RepoAction.Read);
+            var scan = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.RepoId == id && p.Kind == "repo_scan");
+            var runs = scan is null ? [] : await db.Runs.AsNoTracking().Where(r => r.PrId == scan.Id).OrderByDescending(r => r.CreatedAt).Take(10).ToListAsync();
+            var shown = runs.FirstOrDefault(r => r.Status == "Completed");
+            var counts = shown is null ? [] : await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == shown.Id).GroupBy(f => f.Severity).Select(g => new { g.Key, n = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.n);
+            return Ok(new
+            {
+                scanId = scan?.Id, canScan = a.Actions().Contains(RepoActions.Configure),
+                settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
+                nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
+                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt }),
+                findings = SeverityOrder.ToDictionary(x => x, x => counts.GetValueOrDefault(x)),
+            });
+        });
+
+        g.MapPut("/repos/{id:guid}/scan-settings", async (Guid id, ScanSettingsRequest req, RepoAuthorizer auth, ProjectsDbContext projects, JobQueue jobs, IClock clock, IAuditSink audit) =>
+        {
+            await auth.RequireAsync(id, RepoAction.Configure);
+            if (!RepoScan.Schedules.Contains(req.Schedule)) throw AppException.BadRequest("invalid_schedule", "Lịch quét không hợp lệ.");
+            if (req.Hour is < 0 or > 23 || req.Weekday is < 0 or > 6) throw AppException.BadRequest("invalid_time", "Giờ hoặc thứ không hợp lệ.");
+            var zone = string.IsNullOrWhiteSpace(req.TimeZone) ? "Asia/Ho_Chi_Minh" : req.TimeZone.Trim();
+            if (RepoScan.Zone(zone) == TimeZoneInfo.Utc && zone is not ("UTC" or "Etc/UTC")) throw AppException.BadRequest("invalid_time_zone", "Múi giờ không hợp lệ.");
+            var repo = await projects.Repos.FirstAsync(r => r.Id == id);
+            var before = new { repo.ScanSchedule, repo.ScanHour, repo.ScanWeekday, repo.ScanTimeZone };
+            repo.ScanSchedule = req.Schedule; repo.ScanHour = req.Hour; repo.ScanWeekday = req.Weekday; repo.ScanTimeZone = zone;
+            await projects.SaveChangesAsync();
+            await RepoScan.ScheduleNextAsync(jobs, repo, clock.UtcNow, default);
+            await audit.WriteAsync("repo.scan_schedule_changed", "repository", id.ToString(), new { before, after = req }, id);
+            return Ok(new { nextRunAt = RepoScan.NextRun(repo, clock.UtcNow) });
+        });
+
         g.MapPost("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
@@ -478,3 +513,5 @@ public static class ReviewRegistration
         return s;
     }
 }
+
+public sealed record ScanSettingsRequest(string Schedule, int Hour, int Weekday, string? TimeZone);

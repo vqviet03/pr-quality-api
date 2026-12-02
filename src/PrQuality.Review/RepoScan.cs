@@ -22,7 +22,7 @@ public interface IScanFindingsListener { Task OnScanFindingsAsync(PullRequest sc
 /// and the model reads code itself with a limited number of tool calls.
 /// </summary>
 public sealed class RepoScanHandler(ReviewDbContext db, ProjectsDbContext projects, RepoCode code, AgentRunner agents, AiDbContext ai, CodeIndexService codeIndex,
-    IEnumerable<IScanFindingsListener> listeners, IConfiguration config, IClock clock, ILogger<RepoScanHandler> log) : IJobHandler
+    IEnumerable<IScanFindingsListener> listeners, IConfiguration config, IClock clock, JobQueue jobs, ILogger<RepoScanHandler> log) : IJobHandler
 {
     public string Kind => RepoScan.JobKind;
     private const int ListedFiles = 200, ContextFiles = 30;
@@ -33,6 +33,10 @@ public sealed class RepoScanHandler(ReviewDbContext db, ProjectsDbContext projec
         var p = ctx.Payload<RepoScanPayload>();
         var repo = await projects.Repos.AsNoTracking().FirstOrDefaultAsync(r => r.Id == p.RepoId, ct);
         if (repo is null || !repo.Enabled) return new JobOutcome.Done(new { skipped = "repo_missing" });
+        // A scan the schedule queued earlier no longer applies when the schedule changed since.
+        if (p.ScheduledFor is { } planned && RepoScan.NextRun(repo, planned.AddMinutes(-1)) != planned)
+            return new JobOutcome.Done(new { skipped = "schedule_changed" });
+        if (p.ScheduledFor is not null && ctx.Job.Attempt == 1) await RepoScan.ScheduleNextAsync(jobs, repo, clock.UtcNow, ct);
         var (server, host, gref) = await code.GitAsync(repo, ct);
         var head = await host.GetBranchHeadAsync(server, gref, repo.DefaultBranch, ct);
         if (head is null) return new JobOutcome.Done(new { skipped = "no_default_branch" });
@@ -130,7 +134,7 @@ public sealed class RepoScanHandler(ReviewDbContext db, ProjectsDbContext projec
             var finding = new Finding
             {
                 Id = Guid.NewGuid(), ReviewRunId = run.Id, PrId = scan.Id, RepoId = repo.Id, Code = $"S-{created.Count + 1:00}", Title = f.Title, Summary = f.Summary, Condition = f.Condition,
-                Impact = f.Impact, Severity = f.Severity, Verification = f.Verification, FilePath = f.Path, Line = f.Path is null ? null : line,
+                Impact = f.Impact, Severity = f.Severity is "critical" or "high" or "medium" or "low" or "info" ? f.Severity : "medium", Verification = f.Verification is "verified" ? "verified" : "hypothesis", FilePath = f.Path, Line = f.Path is null ? null : line,
                 EndLine = f.Path is null ? null : f.EndLine is { } el && el >= line && el - line < 200 ? el : line, CommitSha = head, Category = f.Category,
                 SourcesJson = Json.Serialize(f.Path is null ? [] : new[] { new SourceRef(f.Path, line, f.EndLine, head) }),
                 EvidenceJson = Json.Serialize(f.Path is null ? Array.Empty<EvidenceRef>() : [new EvidenceRef("source", null, null, $"{f.Path}:{line}", "observed", [], head[..7])]),
