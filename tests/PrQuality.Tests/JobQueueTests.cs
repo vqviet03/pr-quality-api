@@ -33,4 +33,19 @@ public sealed class JobQueueTests(NoWorkerFactory f) : IClassFixture<NoWorkerFac
         Assert.Equal("Succeeded", final.Status);
         Assert.Contains("B", final.ResultJson);
     }
+
+    [Fact]
+    public async Task A_worker_lane_claims_only_its_own_kinds()
+    {
+        using var scope = f.Services.CreateScope();
+        var q = scope.ServiceProvider.GetRequiredService<JobQueue>();
+        var kind = "test.slow." + Guid.NewGuid().ToString("N")[..8];
+        var (job, _) = await q.EnqueueAsync(DemoSeed.OrgId, kind, new { }, "test:" + Guid.NewGuid());
+        // The general lane skips it however often it asks; the slow lane takes it.
+        for (var i = 0; i < 5; i++) Assert.NotEqual(job.Id, (await q.ClaimAsync("fast", TimeSpan.FromMinutes(1), default, except: [kind]))?.Id);
+        Job? claimed = null;
+        for (var i = 0; i < 5 && claimed?.Id != job.Id; i++) claimed = await q.ClaimAsync("slow", TimeSpan.FromMinutes(1), default, only: [kind]);
+        Assert.Equal(job.Id, claimed!.Id);
+        Assert.Equal("slow", claimed.LeaseOwner);
+    }
 }

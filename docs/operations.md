@@ -16,7 +16,7 @@
 | `App:WebhookBaseUrl` | Địa chỉ Git gửi webhook tới, ví dụ `https://api-cqe.eeslern.com` (mặc định = `App:PublicApiUrl`) |
 | `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
-| `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
+| `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg`, `Worker:SlowKinds`, `Worker:SlowParallelism` | Worker. Job chạy app (`SlowKinds`, mặc định `run.verify`, `runbox.setup`) có `SlowParallelism` luồng riêng (mặc định 2), nên review, quét và trả lời không phải chờ chúng. |
 | `Worker:IdlePollSeconds`, `Runbox:IdleCheckMinutes`, `Storage:JanitorMinutes` | Khoảng kiểm tra DB khi rảnh (mặc định 60 giây / 30 phút / 360 phút). Đặt `Worker:IdlePollSeconds` lớn (3600) khi API và worker chung một tiến trình để DB serverless (Neon) được ngủ. |
 | `AI:AnthropicBaseUrl` | Gọi Claude qua gateway/proxy của công ty (mặc định API Anthropic). Mức ngữ cảnh review và số lần AI tự đọc thêm chỉnh trên Portal. |
 | `Code:MaxFiles`, `Code:WaitMinutes` | Chỉ mục code: số file tối đa mỗi repository (5000; chỉ file code, bỏ `node_modules`, `dist`, file sinh tự động, file > 200 KB); thời gian review đầu tiên chờ chỉ mục (5 phút). Lần lập chỉ mục đầu tải từng file qua API Git (một lần gọi mỗi file); sau đó mỗi push chỉ tải file đổi. |
