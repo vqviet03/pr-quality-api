@@ -28,6 +28,8 @@ public sealed class JobQueueTests(NoWorkerFactory f) : IClassFixture<NoWorkerFac
 
         Assert.False(await q.CompleteAsync(job.Id, tokenA, new { from = "A" }, default));
         Assert.False(await q.CheckpointAsync(job.Id, tokenA, new { step = "A" }, default));
+        await q.MarkCancelledAsync(job.Id, tokenA, default);
+        Assert.Equal(JobStatus.Running, (await q.GetAsync(job.Id, default))!.Status);
         Assert.True(await q.CompleteAsync(job.Id, claimedByB.LeaseToken!.Value, new { from = "B" }, default));
         var final = await db.Jobs.AsNoTracking().FirstAsync(j => j.Id == job.Id);
         Assert.Equal("Succeeded", final.Status);

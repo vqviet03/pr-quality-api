@@ -547,9 +547,9 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
                     foreach (var file in await host.GetPullFilesAsync(server, gref, run.PrNumber, ct)) diffLines[file.Path] = DiffLines.Right(file.Patch);
                 bool OnDiff(Finding f) => f.FilePath is not null && f.Line is { } l && diffLines.TryGetValue(f.FilePath, out var set) && set.Contains(l);
                 var inline = fresh.Where(OnDiff).Select(f => new GitInlineComment(f.FilePath!, f.Line!.Value,
-                    $"**{f.Code} · {f.Title}** ({f.Severity}) · commit `{run.HeadSha[..7]}`\n{f.Summary}\n\nChi tiết: {Link(f)}\n\n<!-- {ReviewThreadSync.Marker(f.PrId, f.Code)} -->")).ToList();
+                    $"**{f.Code} · {f.Title}** ({f.Severity}) · thay đổi PR đến `{run.HeadSha[..7]}`\n{f.Summary}\n\nChi tiết: {Link(f)}\n\n<!-- {ReviewThreadSync.Marker(f.PrId, f.Code)} -->")).ToList();
                 string Item(Finding f) => $"- [{f.Code} · {f.Title}]({Link(f)}) — {f.Severity}" + (f.FilePath is not null && !inline.Any(i => i.Path == f.FilePath && i.Line == f.Line) ? $" (`{f.FilePath}:{f.Line}`)" : "");
-                var body = $"**PR Quality** · commit `{run.HeadSha[..7]}` · mô tả v{run.DescVersion}\n\n{run.Summary}" +
+                var body = $"**PR Quality** · toàn bộ thay đổi của PR (đến `{run.HeadSha[..7]}`) · mô tả v{run.DescVersion}\n\n{run.Summary}" +
                            (fresh.Count == 0 ? "" : "\n\n**Mới**\n" + string.Join("\n", fresh.Select(Item))) +
                            (carried.Count == 0 ? "" : "\n\n**Vẫn còn từ lần trước**\n" + string.Join("\n", carried.Select(Item))) +
                            (fixedNow.Count == 0 ? "" : "\n\n**Đã sửa ở commit này**\n" + string.Join("\n", fixedNow.Select(f => $"- ~~{f.Code} · {f.Title}~~"))) +

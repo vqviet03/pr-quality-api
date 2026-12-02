@@ -90,7 +90,27 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
 
     private static string SocketPath(string dir) => Path.Combine(dir, ".prq", "app.sock");
 
-    private static string FileIn(string dir, string rel) => Path.Combine(dir, Workspaces.SafeRelative(rel));
+    private string StateDirectory(string id) => Path.Combine(Root, ".runner-state", Workspaces.Check(id));
+
+    private static string FileIn(string dir, string rel)
+    {
+        var path = dir;
+        foreach (var segment in Workspaces.SafeRelative(rel).Split('/'))
+        {
+            path = Path.Combine(path, segment);
+            if (new FileInfo(path).LinkTarget is not null || new DirectoryInfo(path).LinkTarget is not null)
+                throw new ArgumentException($"Workspace path crosses a symlink: {rel}");
+        }
+        return path;
+    }
+
+    private static Stream? OpenWorkspaceFile(string dir, string rel)
+    {
+        var safe = Workspaces.SafeRelative(rel);
+        if (OperatingSystem.IsLinux()) return WorkspaceFiles.OpenRead(dir, safe);
+        var file = FileIn(dir, safe);
+        return File.Exists(file) ? File.OpenRead(file) : null;
+    }
 
     public IReadOnlyDictionary<string, DateTime> LastUsed => _touched;
 
@@ -108,7 +128,13 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var dir = Existing(id);
         foreach (var (rel, content) in files)
         {
-            var p = FileIn(dir, rel);
+            var safe = Workspaces.SafeRelative(rel);
+            if (OperatingSystem.IsLinux())
+            {
+                await WorkspaceFiles.WriteAsync(dir, safe, content, ct);
+                continue;
+            }
+            var p = FileIn(dir, safe);
             if (content is null) { if (File.Exists(p)) File.Delete(p); continue; }
             Directory.CreateDirectory(Path.GetDirectoryName(p)!);
             await File.WriteAllTextAsync(p, content, ct);
@@ -128,8 +154,9 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var result = new Dictionary<string, string?>();
         foreach (var rel in paths.Distinct())
         {
-            var p = FileIn(dir, rel);
-            result[rel] = File.Exists(p) ? await File.ReadAllTextAsync(p, ct) : null;
+            using var contents = OpenWorkspaceFile(dir, rel);
+            using var reader = contents is null ? null : new StreamReader(contents);
+            result[rel] = reader is null ? null : await reader.ReadToEndAsync(ct);
         }
         return result;
     }
@@ -140,12 +167,14 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var start = prefix.Trim('/') is { Length: > 0 } pre ? FileIn(dir, pre) : dir;
         var result = new Dictionary<string, string>();
         if (!Directory.Exists(start)) return result;
-        foreach (var f in Directory.EnumerateFiles(start, "*", SearchOption.AllDirectories))
+        foreach (var f in Directory.EnumerateFiles(start, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
         {
             var rel = Path.GetRelativePath(dir, f).Replace('\\', '/');
             if (rel.StartsWith(".prq/") || rel.StartsWith("node_modules/") || rel.Contains("/node_modules/") || !rel.EndsWith(suffix, StringComparison.Ordinal)) continue;
-            if (new FileInfo(f).Length >= Workspaces.MaxListedFileBytes) continue;
-            result[rel] = await File.ReadAllTextAsync(f, ct);
+            using var contents = OpenWorkspaceFile(dir, rel);
+            if (contents is null || contents.Length >= Workspaces.MaxListedFileBytes) continue;
+            using var reader = new StreamReader(contents);
+            result[rel] = await reader.ReadToEndAsync(ct);
             if (result.Count >= max) break;
         }
         return result;
@@ -156,10 +185,15 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi)!;
+        var stdout = p.StandardOutput.ReadToEndAsync(ct);
+        var stderr = p.StandardError.ReadToEndAsync(ct);
         await p.WaitForExitAsync(ct);
+        await stdout;
+        var error = await stderr;
+        if (p.ExitCode != 0) throw new IOException($"{file} exited with code {p.ExitCode}: {error.Trim()}");
     }
 
-    private ProcessStartInfo Wrap(string id, string dir, string command, RuntimeConfig rc)
+    private ProcessStartInfo Wrap(string id, string dir, string command, RuntimeConfig rc, bool startApp = false)
     {
         var psi = new ProcessStartInfo { WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false };
         psi.Environment.Clear();
@@ -179,12 +213,12 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         if (tcp) psi.Environment["HOST"] = "127.0.0.1";
         psi.Environment["PRQ_RUNBOX"] = "1";
         psi.Environment["PRQ_MOCK_URL"] = $"http://127.0.0.1:{MockPort(id)}";
-        if (rc.WorkDir is { Length: > 0 } wd && command != "bash .prq/start.sh")
+        if (rc.WorkDir is { Length: > 0 } wd && !startApp)
             command = $"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' && {command}";
         if (Sandboxed)
         {
             // Installing and building need the registry; everything else (the app, the terminal, scenarios) stays off the network.
-            var isolateNet = Mode == "linux" && !(rc.InstallNetwork && command != "bash .prq/start.sh");
+            var isolateNet = Mode == "linux" && !(rc.InstallNetwork && !startApp);
             if (isolateNet && !NetNsAvailable.Value)
                 throw new InvalidOperationException("Runner:Sandbox=linux needs network namespaces (unshare -n), which this host does not allow. Use Runner:Sandbox=linux-uid.");
             psi.FileName = isolateNet ? "unshare" : "setpriv";
@@ -193,7 +227,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             if (isolateNet) foreach (var a in new[] { "-n", "bash", "-c", "ip link set lo up 2>/dev/null || true; exec \"$@\"", "_" }) psi.ArgumentList.Add(a);
             // No address-space limit: V8 and WebAssembly (fetch, esbuild, SWC) reserve far more virtual memory than they use.
             // Memory is bounded by the container; CPU time by the limit below (generous for installs and hour-long dev servers).
-            var cpu = command == "bash .prq/start.sh" ? Math.Max(rc.CpuSeconds, 7200) : Math.Max(rc.CpuSeconds, rc.CommandTimeoutSeconds * 2);
+            var cpu = startApp ? Math.Max(rc.CpuSeconds, 7200) : Math.Max(rc.CpuSeconds, rc.CommandTimeoutSeconds * 2);
             foreach (var a in new[] { "setpriv", $"--reuid={UidFor(id)}", $"--regid={UidFor(id)}", "--clear-groups", "prlimit",
                 $"--cpu={cpu}", "--nproc=512", "--fsize=536870912", "--", "bash", "-c", command }.Skip(isolateNet ? 0 : 1))
                 psi.ArgumentList.Add(a);
@@ -233,17 +267,24 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var sock = SocketPath(dir);
         if (File.Exists(sock)) File.Delete(sock);
         // Start script: the mock server (when mocks exist), the socket→TCP bridge for TCP apps, then the app itself.
-        var prq = Path.Combine(dir, ".prq");
+        var prq = StateDirectory(id);
         Directory.CreateDirectory(prq);
         foreach (var f in new[] { "bridge.cjs", "mock-server.cjs" }) File.Copy(RunnerScript(f), Path.Combine(prq, f), true);
         var script = new StringBuilder("#!/bin/bash\n");
-        if (File.Exists(Path.Combine(dir, ".runbox", "mocks.json"))) script.Append($"node .prq/mock-server.cjs {MockPort(id)} &\n");
-        if (rc.Listen == "tcp") script.Append($"node .prq/bridge.cjs '{sock}' {AppPort(id)} &\n");
+        if (File.Exists(Path.Combine(dir, ".runbox", "mocks.json"))) script.Append($"node {ShellQuote(Path.Combine(prq, "mock-server.cjs"))} {MockPort(id)} &\n");
+        if (rc.Listen == "tcp") script.Append($"node {ShellQuote(Path.Combine(prq, "bridge.cjs"))} {ShellQuote(sock)} {AppPort(id)} &\n");
         if (rc.WorkDir is { Length: > 0 } wd) script.Append($"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' || exit 2\n");
         script.Append(rc.StartCommand).Append('\n');
         await File.WriteAllTextAsync(Path.Combine(prq, "start.sh"), script.ToString(), ct);
-        if (Sandboxed) await Run("chown", ["-R", $"{UidFor(id)}:{UidFor(id)}", prq], ct);
-        var p = new Process { StartInfo = Wrap(id, dir, "bash .prq/start.sh", rc), EnableRaisingEvents = true };
+        if (OperatingSystem.IsLinux() && Sandboxed)
+        {
+            const UnixFileMode traverse = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute;
+            File.SetUnixFileMode(Path.GetDirectoryName(prq)!, traverse);
+            File.SetUnixFileMode(prq, traverse);
+            foreach (var file in new[] { "start.sh", "bridge.cjs", "mock-server.cjs" })
+                File.SetUnixFileMode(Path.Combine(prq, file), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+        }
+        var p = new Process { StartInfo = Wrap(id, dir, $"bash {ShellQuote(Path.Combine(prq, "start.sh"))}", rc, startApp: true), EnableRaisingEvents = true };
         p.OutputDataReceived += (_, e) => { if (e.Data is not null) onOutput("stdout", e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data is not null) onOutput("stderr", e.Data); };
         p.Start(); p.StandardInput.Close();
@@ -251,6 +292,8 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         _apps[id] = p;
         log.LogInformation("Started app pid {Pid} in {Ws}", p.Id, id);
     }
+
+    private static string ShellQuote(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
 
     public bool IsAppRunning(string id) => _apps.TryGetValue(id, out var p) && !p.HasExited;
 
@@ -278,6 +321,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
                 return new NetworkStream(s, true);
             },
             AllowAutoRedirect = false,
+            UseProxy = false, // all traffic for this client goes to the workspace's Unix socket
         };
         return new HttpClient(handler) { BaseAddress = new Uri("http://app.runbox/"), Timeout = TimeSpan.FromSeconds(20) };
     }
@@ -308,9 +352,11 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     public async Task<BrowserResult> BrowseAsync(string id, BrowserRequest req, CancellationToken ct)
     {
         var dir = Existing(id);
-        var outDir = Path.Combine(dir, ".prq", "out", Guid.NewGuid().ToString("N"));
+        var prq = StateDirectory(id);
+        Directory.CreateDirectory(prq);
+        var outDir = Path.Combine(prq, "out", Guid.NewGuid().ToString("N"));
         var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace };
-        var confPath = Path.Combine(dir, ".prq", $"scenario-{Guid.NewGuid():N}.json");
+        var confPath = Path.Combine(prq, $"scenario-{Guid.NewGuid():N}.json");
         await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf), ct);
         try
         {
@@ -345,7 +391,12 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         await StopAppAsync(id, ct);
         _touched.TryRemove(id, out _);
         var dir = Dir(id);
-        try { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        try
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            var state = StateDirectory(id);
+            if (Directory.Exists(state)) Directory.Delete(state, true);
+        }
         catch (Exception ex) { log.LogWarning(ex, "Cleanup failed for {Ws}", id); }
     }
 
@@ -354,17 +405,44 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var dir = Existing(id);
         var src = Path.Combine(CacheRoot, CacheKey(key));
         if (!Directory.Exists(src)) return false;
-        foreach (var rel in paths.Select(Workspaces.SafeRelative))
+        foreach (var rel in paths.Select(SafeCachePath))
         {
             var from = Path.Combine(src, rel);
             if (!Directory.Exists(from)) return false;
         }
-        foreach (var rel in paths.Select(Workspaces.SafeRelative))
+        foreach (var rel in paths.Select(SafeCachePath))
         {
-            var to = Path.Combine(dir, rel);
-            if (Directory.Exists(to)) Directory.Delete(to, true);
-            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-            await Run("cp", ["-a", Path.Combine(src, rel), to], ct);
+            var to = FileIn(dir, rel);
+            var from = FileIn(src, rel);
+            if (OperatingSystem.IsLinux())
+            {
+                var parts = rel.Split('/');
+                using var parent = WorkspaceFiles.OpenDirectory(dir, parts[..^1], true)!;
+                using var state = WorkspaceFiles.OpenDirectory(Root, [".runner-state", id], true)!;
+                var staged = $"cache-{Guid.NewGuid():N}";
+                var retired = staged + "-old";
+                var stagedPath = WorkspaceFiles.PathFor(state, staged);
+                try
+                {
+                    await Run("cp", ["-aT", from, stagedPath], ct);
+                    WorkspaceFiles.Move(parent, parts[^1], state, retired, allowMissing: true);
+                    WorkspaceFiles.Move(state, staged, parent, parts[^1]);
+                }
+                finally
+                {
+                    var oldPath = WorkspaceFiles.PathFor(state, retired);
+                    if (new DirectoryInfo(oldPath).LinkTarget is not null) File.Delete(oldPath);
+                    else if (Directory.Exists(oldPath)) Directory.Delete(oldPath, true);
+                    else File.Delete(oldPath);
+                    if (Directory.Exists(stagedPath)) Directory.Delete(stagedPath, true);
+                }
+            }
+            else
+            {
+                if (Directory.Exists(to)) Directory.Delete(to, true);
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                await Run("cp", ["-a", from, to], ct);
+            }
         }
         Directory.SetLastWriteTimeUtc(src, DateTime.UtcNow);
         if (Sandboxed) await Run("chown", ["-R", $"{UidFor(id)}:{UidFor(id)}", dir], ct);
@@ -389,15 +467,26 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var tmp = target + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
         // The runner's disk may be memory (Cloud Run): do not keep a copy of a very large dependency tree.
         var maxMb = config.GetValue("Runner:CacheMaxMb", 300);
-        if (maxMb > 0 && paths.Select(Workspaces.SafeRelative).Sum(rel => DirectoryMb(Path.Combine(dir, rel))) > maxMb) return;
+        if (maxMb > 0 && paths.Select(SafeCachePath).Sum(rel => DirectoryMb(FileIn(dir, rel))) > maxMb) return;
         try
         {
-            foreach (var rel in paths.Select(Workspaces.SafeRelative))
+            foreach (var rel in paths.Select(SafeCachePath))
             {
-                var from = Path.Combine(dir, rel);
-                if (!Directory.Exists(from)) continue;
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(tmp, rel))!);
-                await Run("cp", ["-a", from, Path.Combine(tmp, rel)], ct);
+                var to = Path.Combine(tmp, rel);
+                if (OperatingSystem.IsLinux())
+                {
+                    using var source = WorkspaceFiles.OpenDirectory(dir, rel.Split('/'), false);
+                    if (source is null) continue;
+                    Directory.CreateDirectory(to);
+                    await Run("cp", ["-a", WorkspaceFiles.PathFor(source, "."), to], ct);
+                }
+                else
+                {
+                    var from = FileIn(dir, rel);
+                    if (!Directory.Exists(from)) continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                    await Run("cp", ["-a", from, to], ct);
+                }
             }
             if (Directory.Exists(target)) Directory.Delete(target, true);
             if (Directory.Exists(tmp)) Directory.Move(tmp, target);
@@ -409,6 +498,13 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             try { old.Delete(true); } catch (IOException) { }
     }
 
+    private static string SafeCachePath(string path)
+    {
+        var relative = Workspaces.SafeRelative(path);
+        if (relative.Split('/').Contains(".")) throw new ArgumentException($"Invalid cache path: {path}");
+        return relative;
+    }
+
     private static string CacheKey(string key) =>
         System.Text.RegularExpressions.Regex.IsMatch(key, "^[a-f0-9]{16,64}$") ? key : throw new ArgumentException("Invalid cache key");
 
@@ -416,7 +512,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     {
         foreach (var id in _apps.Keys.ToList()) await StopAppAsync(id, ct);
         if (!Directory.Exists(Root)) return;
-        foreach (var dir in Directory.EnumerateDirectories(Root).Where(d => Path.GetFileName(d) != ".cache"))
+        foreach (var dir in Directory.EnumerateDirectories(Root).Where(d => Path.GetFileName(d) is not (".cache" or ".runner-state")))
         {
             try { await DestroyAsync(Path.GetFileName(dir), ct); }
             catch (ArgumentException) { try { Directory.Delete(dir, true); } catch (IOException) { } }

@@ -182,7 +182,7 @@ public sealed class CodeIndexHandler(ProjectsDbContext db, AccessDbContext acces
         {
             var maxFiles = config.GetValue("Code:MaxFiles", 5000);
             var tree = (await host.GetTreeEntriesAsync(server, gref, p.CommitSha, ct)).Where(e => CodeFiles.Eligible(e.Path, e.Size)).Take(maxFiles).ToDictionary(e => e.Path);
-            var known = await db.CodeFiles.Where(f => f.RepoId == repo.Id).ToDictionaryAsync(f => f.Path, ct);
+            var known = await db.CodeFiles.AsNoTracking().Where(f => f.RepoId == repo.Id).ToDictionaryAsync(f => f.Path, ct);
             var removed = known.Keys.Where(k => !tree.ContainsKey(k)).ToList();
             var changed = tree.Values.Where(e => !known.TryGetValue(e.Path, out var f) || f.BlobSha != e.Sha).ToList();
             log.LogInformation("Code index {Repo}@{Sha}: {Changed} changed, {Removed} removed, {Total} files", repo.FullName, p.CommitSha[..Math.Min(7, p.CommitSha.Length)], changed.Count, removed.Count, tree.Count);

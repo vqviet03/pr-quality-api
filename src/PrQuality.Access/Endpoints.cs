@@ -9,6 +9,13 @@ namespace PrQuality.Access;
 
 public static class AccessEndpoints
 {
+    private static string OAuthCookie(string state) => $"prq_oauth_{state}";
+    private static CookieOptions OAuthCookieOptions(IConfiguration config) => new()
+    {
+        HttpOnly = true, Secure = config.GetValue("Security:SecureCookies", true), SameSite = SameSiteMode.Lax,
+        Path = "/v1/auth/github/callback", MaxAge = TimeSpan.FromMinutes(10),
+    };
+
     public static object Ok(object? data) => new { data };
 
     public static object ServerDto(GitServer s) => new
@@ -34,7 +41,9 @@ public static class AccessEndpoints
             if (!caps.GetValueOrDefault("login", server.Kind == "fake")) throw AppException.BadRequest("login_unsupported", "Máy chủ này chưa hỗ trợ đăng nhập. Quản trị cần kiểm tra cấu hình OAuth.");
             var m = mode == "link" ? "link" : "login";
             if (m == "link" && !user.IsAuthenticated) throw AppException.Unauthorized();
-            var state = Hashing.NewToken(24);
+            var correlation = Hashing.NewToken(32);
+            var state = Hashing.Sha256Hex(correlation);
+            http.Response.Cookies.Append(OAuthCookie(state), correlation, OAuthCookieOptions(config));
             db.OAuthStates.Add(new OAuthState { State = state, GitServerId = serverId, Mode = m, UserId = m == "link" ? user.UserId : null, ReturnUrl = SafeReturn(returnUrl), ExpiresAt = clock.UtcNow.AddMinutes(10) });
             await db.SaveChangesAsync();
             var client = clients.First(c => c.Kind == server.Kind);
@@ -42,13 +51,22 @@ public static class AccessEndpoints
         });
 
         g.MapGet("/auth/github/callback", async (string? code, string? state, string? error, AccessDbContext db, IEnumerable<IGitOAuthClient> clients,
-            IClock clock, SessionService sessions, GitIdentityTokens tokens, IConfiguration config, HttpContext http, IAuditSink audit) =>
+            IClock clock, SessionService sessions, GitIdentityTokens tokens, IConfiguration config, HttpContext http, ICurrentUser user, IAuditSink audit) =>
         {
             var frontend = config["App:FrontendUrl"]?.TrimEnd('/') ?? "";
-            var st = await db.OAuthStates.FirstOrDefaultAsync(s => s.State == state);
-            if (st is null || st.ExpiresAt < clock.UtcNow || string.IsNullOrEmpty(code))
+            if (state is not { Length: 64 } || !state.All(char.IsAsciiHexDigit)
+                || !http.Request.Cookies.TryGetValue(OAuthCookie(state), out var correlation)
+                || !string.Equals(Hashing.Sha256Hex(correlation), state, StringComparison.Ordinal))
+                return Results.Redirect($"{frontend}/login?error=state_invalid");
+
+            var st = await db.OAuthStates.AsNoTracking().FirstOrDefaultAsync(s => s.State == state);
+            if (st is null || st.ExpiresAt < clock.UtcNow || (st.Mode == "link" && (!user.IsAuthenticated || user.UserId != st.UserId)))
+                return Results.Redirect($"{frontend}/login?error=state_invalid");
+
+            var consumed = await db.OAuthStates.Where(s => s.State == state).ExecuteDeleteAsync(http.RequestAborted);
+            http.Response.Cookies.Delete(OAuthCookie(state), OAuthCookieOptions(config));
+            if (consumed == 0 || string.IsNullOrEmpty(code))
                 return Results.Redirect($"{frontend}/login?error={Uri.EscapeDataString(error ?? "state_invalid")}");
-            db.OAuthStates.Remove(st);
             var server = await db.GitServers.FirstAsync(s => s.Id == st.GitServerId);
             var client = clients.First(c => c.Kind == server.Kind);
             var grant = await client.ExchangeCodeAsync(server, code, CallbackUrl(http, config), http.RequestAborted);

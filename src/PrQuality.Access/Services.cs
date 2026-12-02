@@ -166,7 +166,19 @@ public sealed class SessionService(AccessDbContext db, IClock clock, IConfigurat
         var hash = Hashing.Sha256Hex(token);
         var now = clock.UtcNow;
         var s = await db.Sessions.AsNoTracking().FirstOrDefaultAsync(x => x.TokenHash == hash && x.RevokedAt == null && x.ExpiresAt > now);
-        if (s is null) return;
+        if (s is not null) await PopulateAsync(s, current);
+    }
+
+    // Only trusted server-side callers may resolve an ID, after verifying a purpose-bound signature.
+    public async Task ResolveSignedSessionAsync(Guid id, CurrentUserAccessor current, CancellationToken ct)
+    {
+        var now = clock.UtcNow;
+        var s = await db.Sessions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.RevokedAt == null && x.ExpiresAt > now, ct);
+        if (s is not null) await PopulateAsync(s, current);
+    }
+
+    private async Task PopulateAsync(Session s, CurrentUserAccessor current)
+    {
         var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == s.UserId);
         if (user is null) return;
         var m = await db.Memberships.AsNoTracking().FirstOrDefaultAsync(x => x.UserId == s.UserId && x.OrgId == s.OrgId);

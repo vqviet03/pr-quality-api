@@ -152,17 +152,35 @@ public sealed class MapService(ProjectsDbContext db, JobQueue jobs, IUsageMeter 
 
     public async Task<ProjectMap> RequestAsync(Repository repo, string? branch, string sha, CancellationToken ct)
     {
+        await EndOrphansAsync(repo.Id, ct);
         var existing = await db.Maps.Where(m => m.RepoId == repo.Id && m.CommitSha == sha && m.Status != "Failed").OrderByDescending(m => m.CreatedAt).FirstOrDefaultAsync(ct);
         if (existing is not null) return existing;
         await usage.EnsureWithinQuotaAsync(repo.OrgId, "map_index", repo.Id, ct);
         var map = new ProjectMap { Id = Guid.NewGuid(), RepoId = repo.Id, Branch = branch ?? repo.DefaultBranch, CommitSha = sha, Status = "Queued", RequestedBy = user.IsAuthenticated ? user.UserId : Guid.Empty, CreatedAt = clock.UtcNow };
         db.Maps.Add(map);
         await db.SaveChangesAsync(ct);
-        var (job, _) = await jobs.EnqueueAsync(repo.OrgId, "map.index", new MapJobPayload { MapId = map.Id }, $"map:{repo.Id}:{sha}", $"map:{repo.Id}", ct: ct);
+        var (job, _) = await jobs.EnqueueAsync(repo.OrgId, "map.index", new MapJobPayload { MapId = map.Id }, $"map:{repo.Id}:{sha}:{map.Id}", $"map:{repo.Id}", ct: ct);
         map.JobId = job.Id;
         await db.SaveChangesAsync(ct);
         await usage.RecordAsync(repo.OrgId, "map_index", 1, 0, repoId: repo.Id, ct: ct);
         return map;
+    }
+
+    /// <summary>A map still waiting or indexing whose job has ended (or never existed) will never finish: show it as failed so it can be requested again.</summary>
+    public async Task EndOrphansAsync(Guid repoId, CancellationToken ct)
+    {
+        var open = await db.Maps.Where(m => m.RepoId == repoId && (m.Status == "Queued" || m.Status == "Indexing")).ToListAsync(ct);
+        var changed = false;
+        foreach (var m in open)
+        {
+            var job = m.JobId is { } jid ? await jobs.GetAsync(jid, ct) : null;
+            var alive = job is not null && job.Status is JobStatus.Queued or JobStatus.Running or JobStatus.Waiting && job.CreatedAt >= m.CreatedAt.AddSeconds(-5);
+            if (alive || (job is null && m.JobId is null && m.CreatedAt > clock.UtcNow.AddMinutes(-5))) continue;
+            m.Status = "Failed";
+            m.Error ??= "Phân tích bị gián đoạn. Bấm \"Phân tích commit mới nhất\" để chạy lại.";
+            changed = true;
+        }
+        if (changed) await db.SaveChangesAsync(ct);
     }
 }
 

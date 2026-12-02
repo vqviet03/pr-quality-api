@@ -192,9 +192,10 @@ public static class ProjectsEndpoints
         });
 
         // GIT-06 Bản đồ dự án: the current Ready version stays visible while a newer one is indexing.
-        g.MapGet("/{id:guid}/map", async (Guid id, RepoAuthorizer auth, ProjectsDbContext db) =>
+        g.MapGet("/{id:guid}/map", async (Guid id, RepoAuthorizer auth, ProjectsDbContext db, MapService maps0) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
+            await maps0.EndOrphansAsync(id, default);
             var maps = await db.Maps.AsNoTracking().Where(m => m.RepoId == id).OrderByDescending(m => m.CreatedAt).Take(10).ToListAsync();
             var current = maps.Where(m => m.Status == "Ready").MaxBy(m => m.CompletedAt);
             var pending = maps.FirstOrDefault(m => m.Status is "Queued" or "Indexing" || (m.Status == "Failed" && (current is null || m.CreatedAt > current.CreatedAt)));
