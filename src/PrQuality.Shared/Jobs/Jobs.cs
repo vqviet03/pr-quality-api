@@ -70,8 +70,11 @@ ON CONFLICT (""IdempotencyKey"") DO NOTHING", ct);
         return (job, rows > 0);
     }
 
-    public async Task<Job?> ClaimAsync(string workerId, TimeSpan lease, CancellationToken ct)
+    /// <param name="only">Claim only these kinds (empty: any).</param>
+    /// <param name="except">Never claim these kinds.</param>
+    public async Task<Job?> ClaimAsync(string workerId, TimeSpan lease, CancellationToken ct, string[]? only = null, string[]? except = null)
     {
+        only ??= []; except ??= [];
         var limit = config.GetValue("Worker:MaxConcurrentPerOrg", 4);
         var token = Guid.NewGuid();
         var now = clock.UtcNow;
@@ -82,6 +85,7 @@ WHERE j.""Id"" = (
   SELECT c.""Id"" FROM jobs.jobs c
   WHERE ((c.""Status"" IN ('Queued','Waiting') AND c.""RunAfter"" <= {now}) OR (c.""Status""='Running' AND c.""LeaseUntil"" < {now}))
     AND NOT c.""CancelRequested""
+    AND (cardinality({only}) = 0 OR c.""Kind"" = ANY({only})) AND NOT (c.""Kind"" = ANY({except}))
     AND (SELECT count(*) FROM jobs.jobs r WHERE r.""OrgId""=c.""OrgId"" AND r.""Status""='Running' AND r.""LeaseUntil"" >= {now}) < {limit}
   ORDER BY c.""RunAfter"", c.""CreatedAt"" FOR UPDATE SKIP LOCKED LIMIT 1)
 RETURNING j.*").AsNoTracking().ToListAsync(ct);
@@ -178,6 +182,11 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
     {
         var lease = TimeSpan.FromSeconds(config.GetValue("Worker:LeaseSeconds", 60));
         var parallel = config.GetValue("Worker:Parallelism", 2);
+        // Jobs that run the app (seconds to minutes waiting on the runner) get their own slots, so reviews, scans and
+        // chat answers never queue behind them.
+        var slowKinds = config.GetSection("Worker:SlowKinds").Get<string[]>() is { Length: > 0 } k ? k : ["run.verify", "runbox.setup"];
+        var slowParallel = config.GetValue("Worker:SlowParallelism", 2);
+        var slow = new List<Task>();
         // While the queue is idle the worker sleeps until the next due job (at most IdlePollSeconds) instead of polling,
         // so a serverless database (e.g. Neon) can scale to zero. Jobs enqueued in this process wake it immediately.
         var idle = TimeSpan.FromSeconds(config.GetValue("Worker:IdlePollSeconds", 60));
@@ -186,9 +195,12 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
         while (!stop.IsCancellationRequested)
         {
             running.RemoveAll(t => t.IsCompleted);
-            if (running.Count >= parallel)
+            slow.RemoveAll(t => t.IsCompleted);
+            var fastFree = running.Count < parallel;
+            var slowFree = slow.Count < slowParallel;
+            if (!fastFree && !slowFree)
             {
-                await Task.WhenAny(running.Append(Task.Delay(Timeout.Infinite, stop))).ContinueWith(_ => { });
+                await Task.WhenAny(running.Concat(slow).Append(Task.Delay(Timeout.Infinite, stop))).ContinueWith(_ => { });
                 continue;
             }
             Job? job = null;
@@ -197,7 +209,7 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
             {
                 using var scope = scopes.CreateScope();
                 var queue = scope.ServiceProvider.GetRequiredService<JobQueue>();
-                job = await queue.ClaimAsync(_id, lease, stop);
+                job = await queue.ClaimAsync(_id, lease, stop, only: fastFree ? null : slowKinds, except: slowFree ? null : slowKinds);
                 if (job is null)
                 {
                     var due = await queue.NextDueAsync(stop);
@@ -207,11 +219,12 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
                 }
             }
             catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Claim failed"); }
-            if (job is not null) { running.Add(RunAsync(job, lease, stop)); continue; }
+            if (job is not null) { (slowKinds.Contains(job.Kind) ? slow : running).Add(RunAsync(job, lease, stop)); continue; }
             var wake = notifier.WaitAsync("jobs", wait, stop);
-            await (running.Count > 0 ? Task.WhenAny(running.Append(wake)) : wake).ContinueWith(_ => { });
+            var busy = running.Concat(slow).ToList();
+            await (busy.Count > 0 ? Task.WhenAny(busy.Append(wake)) : wake).ContinueWith(_ => { });
         }
-        await Task.WhenAll(running);
+        await Task.WhenAll(running.Concat(slow));
     }
 
     private async Task RunAsync(Job job, TimeSpan lease, CancellationToken stop)

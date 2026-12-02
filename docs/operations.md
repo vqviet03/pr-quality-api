@@ -16,7 +16,7 @@
 | `App:WebhookBaseUrl` | Địa chỉ Git gửi webhook tới, ví dụ `https://api-cqe.eeslern.com` (mặc định = `App:PublicApiUrl`) |
 | `Security:LinkSigningKey`, `Security:SecureCookies`, `Security:SessionHours` | Ký link artifact, cookie, thời hạn phiên |
 | `DataProtection:Store`, `DataProtection:KeysPath` | Nơi lưu khóa Data Protection: `postgres` (dùng chung, bền vững, dùng trên Cloud Run) hoặc thư mục trên đĩa |
-| `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg` | Worker |
+| `Worker:Enabled`, `Worker:Parallelism`, `Worker:LeaseSeconds`, `Worker:MaxConcurrentPerOrg`, `Worker:SlowKinds`, `Worker:SlowParallelism` | Worker. Job chạy app (`SlowKinds`, mặc định `run.verify`, `runbox.setup`) có `SlowParallelism` luồng riêng (mặc định 2), nên review, quét và trả lời không phải chờ chúng. |
 | `Worker:IdlePollSeconds`, `Runbox:IdleCheckMinutes`, `Storage:JanitorMinutes` | Khoảng kiểm tra DB khi rảnh (mặc định 60 giây / 30 phút / 360 phút). Đặt `Worker:IdlePollSeconds` lớn (3600) khi API và worker chung một tiến trình để DB serverless (Neon) được ngủ. |
 | `AI:AnthropicBaseUrl` | Gọi Claude qua gateway/proxy của công ty (mặc định API Anthropic). Mức ngữ cảnh review và số lần AI tự đọc thêm chỉnh trên Portal. |
 | `Code:MaxFiles`, `Code:WaitMinutes` | Chỉ mục code: số file tối đa mỗi repository (5000; chỉ file code, bỏ `node_modules`, `dist`, file sinh tự động, file > 200 KB); thời gian review đầu tiên chờ chỉ mục (5 phút). Lần lập chỉ mục đầu tải từng file qua API Git (một lần gọi mỗi file); sau đó mỗi push chỉ tải file đổi. |
@@ -30,7 +30,7 @@
 | `Review:DebounceSeconds` | Review tự động (webhook) chờ chừng này giây yên tĩnh trước khi chạy (60); push liên tiếp chỉ review commit cuối. Chạy thủ công thì chạy ngay. 0 là tắt. |
 | `Code:WaitPollSeconds` | Chu kỳ kiểm tra chỉ mục code khi review đầu tiên đang chờ (20 giây) |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
-| `Storage:Provider`, `Storage:LocalRoot` | Lưu artifact: `postgres` (trong DB, dùng trên Cloud Run) hoặc `local` (thư mục `Storage:LocalRoot`) |
+| `Storage:Provider`, `Storage:LocalRoot`, `Storage:S3:*` | Lưu artifact (ảnh chụp, trace, log): `s3` (bucket S3, ví dụ Neon Object Storage; `Storage:S3:Endpoint`, `Region`, `Bucket`, `AccessKeyId`, `SecretAccessKey`, hoặc biến `AWS_*` Neon cấp), `postgres` (trong DB) hoặc `local` (thư mục `Storage:LocalRoot`). Bucket để private: trình duyệt tải file qua link ký của app. |
 | `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd` (mặc định 5), `AiModel` (bỏ trống: mức Tiết kiệm, Haiku 5.5; đổi sau trên Portal), `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |
 | `FakeGit:Enabled`, `Seed:ManagerPassword` | **Chỉ dev** |
 

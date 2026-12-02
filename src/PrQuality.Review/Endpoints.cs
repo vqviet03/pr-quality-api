@@ -315,9 +315,12 @@ public static class ReviewEndpoints
             var checks = await auth.HostFor(a.Server).GetCheckRunsAsync(a.Server, a.Ref, pr.HeadSha, default);
             var shown = await DisplayRun(db, id);
             var reqs = shown is null ? [] : await db.Requirements.AsNoTracking().Where(r => r.ReviewRunId == shown.Id && r.Kind == "requirement").OrderBy(r => r.Order).ToListAsync();
+            // Screens the review captured on the app's mock data (desktop and phone), with their images.
+            var screens = shown is null ? [] : Json.Deserialize(shown.ScreensJson, new List<ReviewScreen>());
             return Ok(new
             {
                 headSha = pr.HeadSha, ci = checks,
+                screens = screens.Select(sc => new { sc.Name, sc.Status, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && x.Kind == "screenshot").Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
                 criteria = reqs.Select(r => new { r.Code, r.Text, r.Status, evidence = Json.Deserialize(r.EvidenceJson, new List<EvidenceRef>()), missing = r.Status is "unverified" or "needs_clarification" ? r.Rationale : null }),
                 runs = runs.Select(r => new { run = ExecutionEndpoints.RunDto(r), stale = r.HeadSha != pr.HeadSha, artifacts = arts.Where(x => x.RunId == r.Id).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
             });
@@ -511,6 +514,8 @@ public static class ReviewRegistration
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
         s.AddScoped<PrQuality.Execution.IPullContextSource, ReviewPullContext>();
         s.AddScoped<ReviewThreadSync>();
+        s.AddScoped<FindingVerification>();
+        s.AddScoped<IJobHandler, VerifyFindingsHandler>();
         s.AddScoped<IReviewThreadListener, ReviewThreadListener>();
         s.AddScoped<IJobHandler, ReviewHandler>();
         s.AddScoped<IJobHandler, RepoScanHandler>();

@@ -24,6 +24,14 @@ Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của m�
 4. **Sửa** — phương án → bản nháp có `patchHash` → (1) duyệt phạm vi → (2) kiểm thử bắt buộc trước/sau (đạt khi không hồi quy + cải thiện, hoặc phát hiện tĩnh) → (3) xác nhận ghi Git. Phê duyệt gắn với repo/baseSha/nhánh/patchHash/người duyệt; bất kỳ thay đổi nào làm phê duyệt mất hiệu lực. Ghi Git idempotent và kiểm tra lại quyền Git hiện hành ngay trước khi ghi.
 5. **Runbox** — phiên mở cho người tạo và người có quyền chạy Runbox trên repo; dừng khi bấm Dừng, khi người xem cuối cùng rời, hoặc sau 30 phút không thao tác; Web preview cùng origin, Terminal, HTTP; sự kiện SSE có `seq` để phát lại sau khi mất kết nối.
 
+## Chạy thử để kiểm chứng phát hiện
+
+Khi repository đã có môi trường Runbox (lệnh cài, lệnh chạy, mock), mỗi lần review PR và mỗi lần quét repository đều chạy app thật trên dữ liệu mock:
+- **Tái hiện phát hiện:** AI viết tối đa một kịch bản cho mỗi phát hiện thấy được khi chạy (màn hình, API, đầu ra chương trình). Kịch bản kiểm tra hành vi đúng, nên nó thất bại khi lỗi có thật. Thất bại thì phát hiện thành **đã kiểm chứng**, kèm ảnh chụp, trace và log. Chạy mà không thấy lỗi thì phát hiện giữ nguyên kèm ghi chú.
+- **Ảnh chụp các màn hình liên quan** (máy tính và điện thoại), hiện ở tab Bằng chứng.
+- Repository chưa có môi trường thì AI tự thiết lập (như lần mở Runbox đầu tiên); lần quét chờ tối đa `Review:EnvironmentWaitMinutes` (20 phút), lần review sau mới chạy được.
+- Các lượt chạy (khởi động, cài thư viện, từng kịch bản, lỗi) hiện trong bảng hoạt động agent của đúng lần review hoặc quét đó, nhưng không tính vào chi phí hay số liệu AI.
+
 ## Runner
 
 `IRunner` (project `PrQuality.Runner`) là hợp đồng giữa phần điều phối (Execution) và nơi chạy code của PR. Workspace được gọi bằng id (`run-…`, `rb-…`), không bằng đường dẫn, và mọi thao tác đi qua hợp đồng này:

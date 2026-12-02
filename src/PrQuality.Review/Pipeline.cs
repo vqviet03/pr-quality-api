@@ -131,6 +131,26 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
             else { req.Status = CriterionStatus.Unverified; req.Rationale = $"Kịch bản lỗi khi chạy ({run.Status}); chưa có kết luận."; }
             if (stale) req.Status = CriterionStatus.Stale;
         }
+        // The agent's own tests: a finding reproduced at runtime becomes verified, with screenshots; screens captured for reviewers.
+        var generatedTests = Json.Deserialize(run.GeneratedJson, new List<GeneratedScenario>());
+        if (generatedTests.Count > 0)
+        {
+            var findings = await db.Findings.Where(f => f.ReviewRunId == rid).ToListAsync(ct);
+            var screens = Json.Deserialize(review.ScreensJson, new List<ReviewScreen>());
+            foreach (var g in generatedTests)
+            {
+                var result = results.FirstOrDefault(r => r.ScenarioId == g.Id);
+                if (result is null) continue;
+                if (g.Code == GeneratedTests.Page) { screens.Add(new ReviewScreen(g.Name.Replace("[AI] ", ""), result.Status, result.EvidenceIds)); continue; }
+                if (findings.FirstOrDefault(f => f.Code == g.Code) is not { } f) continue;
+                var label = result.Status switch { "failed" => "Tái hiện khi chạy app", "passed" => "Chạy app không thấy lỗi", _ => "Không chạy được kịch bản" };
+                var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
+                ev.Add(new EvidenceRef("run", run.Id, g.Id, $"{label}: {g.Name.Replace("[AI] ", "")}", result.Status, result.EvidenceIds, run.VersionLabel));
+                f.EvidenceJson = Json.Serialize(ev);
+                if (result.Status == "failed") f.Verification = "verified";
+            }
+            review.ScreensJson = Json.Serialize(screens);
+        }
         await db.SaveChangesAsync(ct);
         if (review.JobId is { } jid)
         {
@@ -145,7 +165,7 @@ public sealed record EvidenceRef(string Type, Guid? RunId, Guid? ScenarioId, str
 public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects, AccessDbContext access, IEnumerable<IGitHost> hosts, AgentRunner agents,
     RunService runs, ExecutionDbContext execution, IClock clock, IConfiguration config, ILogger<ReviewHandler> log,
     Projects.Git.GitTokenResolver gitTokens, IAuditSink audit, DuplicateFinder duplicates, Projects.Code.CodeIndexService codeIndex,
-    ReviewContextBuilder contextBuilder, AiDbContext ai, Projects.Code.RepoCode code, ReviewThreadSync threads) : IJobHandler
+    ReviewContextBuilder contextBuilder, AiDbContext ai, Projects.Code.RepoCode code, ReviewThreadSync threads, FindingVerification verification) : IJobHandler
 {
     public string Kind => "review.run";
 
@@ -377,11 +397,16 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         var scenarios = await projects.Scenarios.AsNoTracking().Where(s => s.RepoId == repo.Id && s.Enabled).ToListAsync(ct);
         var reqs = await db.Requirements.Where(r => r.ReviewRunId == run.Id && r.Kind == "requirement").OrderBy(r => r.Order).ToListAsync(ct);
         // The agent may also write tests of its own and run the project on the runner, with the environment the AI set up for the repository.
-        var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id && r.Enabled, ct);
-        var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
-        var generate = profile is not null && config.GetValue("Review:GenerateTests", true);
-        // Nothing to choose from or write, or every criterion already has a verdict: the planner has nothing to decide.
-        if ((scenarios.Count == 0 && !generate) || reqs.All(r => r.Status != CriterionStatus.Unverified))
+        // The agent may also write tests of its own and run the project on the runner (on its mock data), with the environment the
+        // AI set up for the repository; without one, the setup starts now so the next review can run it.
+        var env = config.GetValue("Review:GenerateTests", true) ? await verification.EnvironmentAsync(repo, run.HeadSha, null, ct) : (FindingVerification.State.Unavailable, new RuntimeConfig(), null);
+        var rc = env.Rc;
+        var generate = env.State == FindingVerification.State.Ready;
+        // Findings to reproduce and screens to capture make running worthwhile even when every criterion has a verdict.
+        var toReproduce = generate ? FindingVerification.Reproducible(await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == run.Id).OrderBy(f => f.Code).ToListAsync(ct)) : [];
+        if (!generate && env.Reason is { } why) run.StatusDetail = $"Chưa chạy thử được: {why}";
+        // Nothing to choose from or write: the planner has nothing to decide.
+        if ((scenarios.Count == 0 && !generate) || (!generate && reqs.All(r => r.Status != CriterionStatus.Unverified)))
         {
             foreach (var r in reqs.Where(r => r.Status == CriterionStatus.Unverified && string.IsNullOrEmpty(r.Rationale)))
                 r.Rationale = "Repository chưa bật kịch bản kiểm chứng nào nên tiêu chí này chưa được chạy thử.";
@@ -399,21 +424,23 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
               "- kind playwright (screens): route, viewport [w,h], steps [{action:click|fill|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}] — a screenshot is always taken;\n" +
               "- kind http (API): method, path, body (JSON), expectStatus;\n" +
               "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
-              "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." + Projects.Code.RepoTools.Hint(toolCalls)
+              "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." +
+              FindingVerification.Prompt(toReproduce, true) + Projects.Code.RepoTools.Hint(toolCalls)
             : "";
         var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
             "Choose configured scenarios that produce evidence for each unverified criterion. Never invent scenario ids; list what is missing instead. " +
             "Return JSON {plan:[{code,scenarioIds,note}], generated:[]}." + app,
             $"Criteria:\n{string.Join("\n", reqs.Select(r => $"{r.Code} [{r.Status}]: {r.Text}"))}\nScenarios:\n{string.Join("\n", scenarios.Select(s => $"{s.Id} {s.Kind} {s.Name} tags={s.CriteriaTagsJson}"))}",
-            new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()) { Generate = generate, DefaultRoute = rc.DefaultRoute },
+            new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()) { Generate = generate, DefaultRoute = rc.DefaultRoute, Findings = toReproduce.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = generate },
             [$"scenarios:{repo.Id}"], ct,
             options: tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls));
         if (tools is not null) await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         var output = AgentRunner.ParseJson<PlannerOutput?>(res.Text, null) ?? PlannerFixture.Plan(new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), []));
         var plan = output.Plan.Select(p => p with { ScenarioIds = p.ScenarioIds.Where(id => scenarios.Any(s => s.Id == id)).ToList() }).ToList();
         // The agent's own tests, checked before anything runs.
-        var generated = generate ? GeneratedTests.Clean(output.Generated, reqs.Select(r => r.Code).ToHashSet(), rc) : [];
-        foreach (var g in generated)
+        var generated = generate ? GeneratedTests.Clean(output.Generated, reqs.Select(r => r.Code).Concat(toReproduce.Select(f => f.Code)).Append(GeneratedTests.Page).ToHashSet(), rc) : [];
+        // Tests for criteria join the plan; tests for findings and screenshots are read back from the run itself.
+        foreach (var g in generated.Where(g => reqs.Any(r => r.Code == g.Code)))
         {
             var item = plan.FirstOrDefault(p => p.Code == g.Code);
             if (item is null) plan.Add(new PlanItem(g.Code, [g.Id], null));
@@ -573,7 +600,10 @@ public static class GeneratedTests
 {
     private static readonly string[] Actions = ["click", "fill", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait"];
     private static readonly string[] Methods = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-    public const int Max = 6;
+    /// <summary>Tests for criteria and findings (6) plus screenshots of touched screens (3).</summary>
+    public const int Max = 9;
+    /// <summary>Code of a test that only opens a screen to capture it.</summary>
+    public const string Page = "PAGE";
 
     public static List<GeneratedScenario> Clean(IEnumerable<GeneratedTest> tests, HashSet<string> codes, RuntimeConfig rc)
     {

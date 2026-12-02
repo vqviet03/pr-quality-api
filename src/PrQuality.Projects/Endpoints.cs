@@ -367,8 +367,10 @@ public static class RepoScan
     public const string JobKind = "repo.scan";
     public static readonly string[] Schedules = ["manual", "daily", "weekly"];
 
+    /// <summary>Every request is its own scan (a key per second would merge two requests made within the same second,
+    /// e.g. a code scan followed right away by a requirements scan).</summary>
     public static Task QueueAsync(JobQueue jobs, Repository repo, string actor, CancellationToken ct, ScanOptions? options = null) =>
-        jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = actor, Options = options }, $"repo-scan:{repo.Id}:{DateTimeOffset.UtcNow:yyyyMMddHHmmss}", $"repo-scan:{repo.Id}", maxAttempts: 3, ct: ct);
+        jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = actor, Options = options }, $"repo-scan:{repo.Id}:{Guid.NewGuid():N}", $"repo-scan:{repo.Id}", maxAttempts: 3, ct: ct);
 
     public static TimeZoneInfo Zone(string id)
     {

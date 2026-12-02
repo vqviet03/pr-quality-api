@@ -46,9 +46,13 @@ public static class SharedRegistration
         s.AddSingleton<Notifier>();
         s.AddSingleton<DbSecretStore>();
         s.AddSingleton<ISecretStore>(sp => sp.GetRequiredService<DbSecretStore>());
-        // Storage:Provider=postgres keeps artifacts in the database (no disk / object storage needed, e.g. Cloud Run).
-        if (string.Equals(config["Storage:Provider"], "postgres", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IArtifactStore, PostgresArtifactStore>();
-        else s.AddSingleton<IArtifactStore, LocalArtifactStore>();
+        // Storage:Provider: s3 (an S3-compatible bucket such as Neon Object Storage), postgres (rows in the database), or local disk.
+        switch (config["Storage:Provider"]?.ToLowerInvariant())
+        {
+            case "s3" or "neon": s.AddSingleton<IArtifactStore, Storage.S3ArtifactStore>(); break;
+            case "postgres": s.AddSingleton<IArtifactStore, PostgresArtifactStore>(); break;
+            default: s.AddSingleton<IArtifactStore, LocalArtifactStore>(); break;
+        }
         s.AddSingleton<LinkSigner>();
         s.AddScoped<CurrentUserAccessor>();
         s.AddScoped<ICurrentUser>(sp => sp.GetRequiredService<CurrentUserAccessor>());

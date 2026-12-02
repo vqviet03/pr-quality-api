@@ -30,6 +30,8 @@ public sealed class ReviewRun
     public string PlanJson { get; set; } = "[]";
     public string AgentRunsJson { get; set; } = "[]";
     public string? PublishedUrl { get; set; }
+    /// <summary>Screenshots of the screens this review or scan touched (<see cref="ReviewScreen"/>), taken on the app's mock data.</summary>
+    public string ScreensJson { get; set; } = "[]";
     public string? PublishMarker { get; set; }
     public bool PublishFellBack { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
