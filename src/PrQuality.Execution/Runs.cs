@@ -43,8 +43,8 @@ public sealed class ArtifactService(ExecutionDbContext db, IArtifactStore store,
     public async Task<Artifact> SaveAsync(Guid orgId, Guid repoId, Guid? runId, Guid? sessionId, string kind, string name, string contentType, Stream content, string sha, string version, int ttlDays, CancellationToken ct)
     {
         var id = Guid.NewGuid();
-        var key = $"{orgId}/{repoId}/{(runId ?? sessionId)}/{id}-{name}";
-        await store.PutAsync(key, content, contentType, ct);
+        // The store may add its own prefix (e.g. which bucket holds the object): keep the key it returns.
+        var key = await store.PutAsync($"{orgId}/{repoId}/{(runId ?? sessionId)}/{id}-{name}", content, contentType, ct);
         var a = new Artifact { Id = id, OrgId = orgId, RepoId = repoId, RunId = runId, SessionId = sessionId, Kind = kind, Name = name, StorageKey = key, ContentType = contentType, Size = await store.SizeAsync(key, ct), CommitSha = sha, VersionLabel = version, CreatedAt = clock.UtcNow, ExpiresAt = clock.UtcNow.AddDays(ttlDays) };
         db.Artifacts.Add(a);
         await db.SaveChangesAsync(ct);

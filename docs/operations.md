@@ -30,7 +30,7 @@
 | `Review:DebounceSeconds` | Review tự động (webhook) chờ chừng này giây yên tĩnh trước khi chạy (60); push liên tiếp chỉ review commit cuối. Chạy thủ công thì chạy ngay. 0 là tắt. |
 | `Code:WaitPollSeconds` | Chu kỳ kiểm tra chỉ mục code khi review đầu tiên đang chờ (20 giây) |
 | `Fixes:AllowHistoryRewrite` | Mặc định `false`: không force-push |
-| `Storage:Provider`, `Storage:LocalRoot`, `Storage:S3:*` | Lưu artifact (ảnh chụp, trace, log): `s3` (bucket S3, ví dụ Neon Object Storage; `Storage:S3:Endpoint`, `Region`, `Bucket`, `AccessKeyId`, `SecretAccessKey`, hoặc biến `AWS_*` Neon cấp), `postgres` (trong DB) hoặc `local` (thư mục `Storage:LocalRoot`). Bucket để private: trình duyệt tải file qua link ký của app. |
+| `Storage:Provider`, `Storage:LocalRoot`, `Storage:S3:*` | Lưu artifact (ảnh chụp, trace, log): `s3` (bucket S3, ví dụ Neon Object Storage; một bucket: `Storage:S3:Endpoint`, `Region`, `Bucket`, `AccessKeyId`, `SecretAccessKey`, hoặc biến `AWS_*` Neon cấp; nhiều bucket: `Storage:S3:Targets:<i>:{Name,Endpoint,Region,Bucket,AccessKeyId,SecretAccessKey,ReadOnly}`, file mới rải đều, bucket đầy tự chuyển sang bucket khác), `postgres` (trong DB) hoặc `local` (thư mục `Storage:LocalRoot`). Bucket để private: trình duyệt tải file qua link ký của app. |
 | `Bootstrap:*` | Khởi tạo production bằng `--bootstrap`: `OrgName`, `OrgSlug`, `OwnerUsername`, `OwnerPassword`, `OwnerEmail`, `AiMonthlyBudgetUsd` (mặc định 5), `AiModel` (bỏ trống: mức Tiết kiệm, Haiku 5.5; đổi sau trên Portal), `MaxConcurrentJobs`, `RunnerCapacity`, `Region` |
 | `FakeGit:Enabled`, `Seed:ManagerPassword` | **Chỉ dev** |
 
