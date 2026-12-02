@@ -31,7 +31,7 @@ public sealed class ReviewThreadTests(ApiFactory f) : IClassFixture<ApiFactory>
         var code = debug.GetProperty("code").GetString()!;
         Assert.Equal("open", debug.GetProperty("gitThread").GetString());
         var thread = await Thread(prId, code);
-        Assert.Contains("commit `", thread.Body);   // inline comments name the commit they were made on
+        Assert.Contains("thay đổi PR đến `", thread.Body);   // inline comments name how far into the PR they were made
         var findingId = debug.GetProperty("id").GetString()!;
 
         // Closed in the portal: the Git thread is resolved; opened again: the thread reopens.
