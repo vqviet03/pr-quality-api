@@ -21,9 +21,20 @@ public sealed record ProposedFinding(string Title, string Summary, string Severi
 public sealed record ReviewerOutput(string Summary, List<Verdict> Verdicts, List<ProposedFinding> Findings);
 
 public sealed record PlannerScenario(Guid Id, string Name, string Kind, string[] Tags);
-public sealed record PlannerContext(List<(string Code, string Text, string Status)> Requirements, List<PlannerScenario> Scenarios);
+public sealed record PlannerContext(List<(string Code, string Text, string Status)> Requirements, List<PlannerScenario> Scenarios)
+{
+    /// <summary>Whether the planner may write tests of its own (the project can run on the runner).</summary>
+    public bool Generate { get; init; }
+    public string DefaultRoute { get; init; } = "/";
+}
 public sealed record PlanItem(string Code, List<Guid> ScenarioIds, string? Note);
-public sealed record PlannerOutput(List<PlanItem> Plan);
+/// <summary>A test the planner wrote for a criterion no configured scenario covers.</summary>
+public sealed record GeneratedTest(string Code, string Name, string Kind, string? Route, int[]? Viewport, System.Text.Json.JsonElement? Steps, string? Method, string? Path,
+    System.Text.Json.JsonElement? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, Dictionary<string, string>? Mocks);
+public sealed record PlannerOutput(List<PlanItem> Plan)
+{
+    public List<GeneratedTest> Generated { get; init; } = [];
+}
 
 public sealed record ExplainContext(string Question, string? FindingTitle, string? FindingSummary, string? Condition, string? Impact, string? Verification,
     List<SourceRef> Sources, List<string> EvidenceLines, List<(string Title, string Text, List<SourceRef> Sources)> Knowledge);
@@ -141,11 +152,37 @@ public sealed class PlannerFixture : IFixtureResponder
 {
     public string Role => AgentRole.VerificationPlanner.Name;
 
-    public static PlannerOutput Plan(PlannerContext c) => new(c.Requirements.Where(r => r.Status == CriterionStatus.Unverified).Select(r =>
+    public static PlannerOutput Plan(PlannerContext c)
     {
-        var ids = c.Scenarios.Where(s => s.Tags.Any(t => r.Text.Contains(t, StringComparison.OrdinalIgnoreCase))).Select(s => s.Id).ToList();
-        return new PlanItem(r.Code, ids, ids.Count > 0 ? null : $"Chưa có kịch bản kiểm thử cho \"{r.Text}\". Cần thêm kịch bản hoặc kiểm tra thủ công.");
-    }).ToList());
+        var generated = new List<GeneratedTest>();
+        var plan = c.Requirements.Where(r => r.Status == CriterionStatus.Unverified).Select(r =>
+        {
+            var ids = c.Scenarios.Where(s => s.Tags.Any(t => r.Text.Contains(t, StringComparison.OrdinalIgnoreCase))).Select(s => s.Id).ToList();
+            if (ids.Count == 0 && c.Generate && Write(r.Code, r.Text, c.DefaultRoute) is { } g) { generated.Add(g); return new PlanItem(r.Code, ids, null); }
+            return new PlanItem(r.Code, ids, ids.Count > 0 ? null : $"Chưa có kịch bản kiểm thử cho \"{r.Text}\". Cần thêm kịch bản hoặc kiểm tra thủ công.");
+        }).ToList();
+        return new PlannerOutput(plan) { Generated = generated };
+    }
+
+    /// <summary>Offline stand-in for the model: an API call, a terminal command in backticks, or a quoted text on the default page.</summary>
+    private static GeneratedTest? Write(string code, string text, string route)
+    {
+        var http = Regex.Match(text, @"\b(GET|POST|PUT|PATCH|DELETE)\s+(/\S+)");
+        if (http.Success)
+        {
+            var expect = Regex.Match(text, @"\b([1-5]\d\d)\b") is { Success: true } m ? int.Parse(m.Groups[1].Value) : 200;
+            return new GeneratedTest(code, $"{http.Groups[1].Value} {http.Groups[2].Value} trả {expect}", "http", null, null, null, http.Groups[1].Value, http.Groups[2].Value, null, expect, null, null, null, null);
+        }
+        var cmd = Regex.Match(text, "`([^`]+)`");
+        if (cmd.Success) return new GeneratedTest(code, $"Chạy {cmd.Groups[1].Value}", "command", null, null, null, null, null, null, null, cmd.Groups[1].Value, null, null, null);
+        var quoted = Regex.Match(text, "[\"“]([^\"”]{2,})[\"”]");
+        if (quoted.Success)
+        {
+            var steps = System.Text.Json.JsonSerializer.SerializeToElement(new object[] { new { action = "expectText", selector = "body", text = quoted.Groups[1].Value, name = $"Trang có \"{quoted.Groups[1].Value}\"" } });
+            return new GeneratedTest(code, $"Trang {route} có \"{quoted.Groups[1].Value}\"", "playwright", route, [1280, 800], steps, null, null, null, null, null, null, null, null);
+        }
+        return null;
+    }
 
     public string Respond(ModelRequest r) => Json.Serialize(Plan((PlannerContext)r.Context!));
 }

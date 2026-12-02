@@ -15,6 +15,8 @@ public sealed class Run
     public int? DraftVersion { get; set; }
     public string Kind { get; set; } = "verify";
     public string ScenarioIdsJson { get; set; } = "[]";
+    /// <summary>Tests the review agent wrote for this run from the pull request's criteria (<see cref="GeneratedScenario"/>), run like configured scenarios.</summary>
+    public string GeneratedJson { get; set; } = "[]";
     public string HeadSha { get; set; } = "";
     /// <summary>Label of the code version under test: commit short sha, or draft label (e.g. "A·v2").</summary>
     public string VersionLabel { get; set; } = "";
