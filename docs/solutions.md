@@ -81,3 +81,18 @@ Each repository's Git admins manage access on the project page, tab **Access** (
 - The scan entry is no longer in the PR list. Not tracked only stops automatic reviews: the PR stays listed, with a
   tracking filter (all / tracked / not tracked).
 - Severity and verification from the AI are normalised before saving (unknown verification becomes `hypothesis`).
+
+## Agent-written tests during review
+
+When the repository has an environment profile, the verification planner may write its own tests for criteria no
+configured scenario covers (`Review:GenerateTests`, default on), after reading the changed code with the repository tools:
+
+- `playwright` (screens): route, viewport, steps; a screenshot (and trace) is always kept.
+- `http` (APIs): method, path, body, expected status; the request and response are kept.
+- `command` (terminal programs, libraries): command, optional input on stdin, expected output; the log keeps input, stdout,
+  stderr, exit code and duration.
+
+Each test may pick mock scenarios (`mocks: {mockId: scenario}`), switched while it runs. Tests run with the configured
+ones on the runner, booted with the environment the AI set up. They are named `[AI] …`; a failing one becomes a finding.
+Before running, tests are checked: at most 6, known kinds and steps only, paths inside the app (no other host), one-line
+commands of at most 500 characters.
