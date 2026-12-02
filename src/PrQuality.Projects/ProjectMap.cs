@@ -148,9 +148,10 @@ public sealed class ProjectMapperFixture : IFixtureResponder
 
 public sealed class MapService(ProjectsDbContext db, JobQueue jobs, IUsageMeter usage, IClock clock, ICurrentUser user)
 {
-    public async Task<ProjectMap> RequestAsync(RepoAccess access, string? branch, string sha, CancellationToken ct)
+    public Task<ProjectMap> RequestAsync(RepoAccess access, string? branch, string sha, CancellationToken ct) => RequestAsync(access.Repo, branch, sha, ct);
+
+    public async Task<ProjectMap> RequestAsync(Repository repo, string? branch, string sha, CancellationToken ct)
     {
-        var repo = access.Repo;
         var existing = await db.Maps.Where(m => m.RepoId == repo.Id && m.CommitSha == sha && m.Status != "Failed").OrderByDescending(m => m.CreatedAt).FirstOrDefaultAsync(ct);
         if (existing is not null) return existing;
         await usage.EnsureWithinQuotaAsync(repo.OrgId, "map_index", repo.Id, ct);

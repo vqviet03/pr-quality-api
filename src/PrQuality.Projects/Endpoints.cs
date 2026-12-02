@@ -331,6 +331,34 @@ public sealed class RepoScanPayload
     public string Actor { get; set; } = "";
     /// <summary>Set for a scan the schedule queued: the time it was planned for (skipped if the schedule changed since).</summary>
     public DateTimeOffset? ScheduledFor { get; set; }
+    /// <summary>What to scan; null uses the repository's saved defaults.</summary>
+    public ScanOptions? Options { get; set; }
+}
+
+/// <summary>
+/// What a full scan covers: a branch (default branch when empty), folders or files (whole repository when empty),
+/// what to look for, and how deep (quick | standard | deep: more files listed, tool calls and findings, more tokens).
+/// </summary>
+/// <param name="Targets">What to scan: code (potential issues), structure (the project map) and requirements (from the project's documents, checked against the code).</param>
+public sealed record ScanOptions(string? Branch = null, string[]? Paths = null, string[]? Focus = null, string? Depth = null, string[]? Targets = null)
+{
+    public static readonly string[] FocusAreas = ["bugs", "security", "performance", "error_handling", "duplication", "debug_leftovers", "maintainability"];
+    public static readonly string[] TargetKinds = ["code", "structure", "requirements"];
+    public static readonly string[] Depths = ["quick", "standard", "deep"];
+
+    /// <summary>Checked options: unknown focus areas and depths dropped, paths kept inside the repository; throws on a bad branch name.</summary>
+    public ScanOptions Clean()
+    {
+        var branch = string.IsNullOrWhiteSpace(Branch) ? null : Branch.Trim();
+        if (branch is not null && (branch.Length > 200 || branch.Contains("..") || branch.StartsWith('-') || branch.Any(char.IsWhiteSpace)))
+            throw AppException.BadRequest("invalid_branch", "Tên nhánh không hợp lệ.");
+        var paths = (Paths ?? []).Select(x => Code.RepoTools.SafePath(x, allowEmpty: true)).Where(x => !string.IsNullOrEmpty(x)).Select(x => x!).Distinct().Take(20).ToArray();
+        var focus = (Focus ?? []).Where(FocusAreas.Contains).Distinct().ToArray();
+        var targets = (Targets ?? []).Where(TargetKinds.Contains).Distinct().ToArray();
+        return new ScanOptions(branch, paths, focus.Length == 0 ? FocusAreas : focus, Depths.Contains(Depth) ? Depth : "standard", targets.Length == 0 ? ["code"] : targets);
+    }
+
+    public static ScanOptions For(Repository repo, ScanOptions? requested) => (requested ?? Json.Deserialize(repo.ScanOptionsJson, new ScanOptions())).Clean();
 }
 
 /// <summary>The full-repository scan job (handled by the review module) and its schedule.</summary>
@@ -339,8 +367,8 @@ public static class RepoScan
     public const string JobKind = "repo.scan";
     public static readonly string[] Schedules = ["manual", "daily", "weekly"];
 
-    public static Task QueueAsync(JobQueue jobs, Repository repo, string actor, CancellationToken ct) =>
-        jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = actor }, $"repo-scan:{repo.Id}:{DateTimeOffset.UtcNow:yyyyMMddHHmm}", $"repo-scan:{repo.Id}", maxAttempts: 3, ct: ct);
+    public static Task QueueAsync(JobQueue jobs, Repository repo, string actor, CancellationToken ct, ScanOptions? options = null) =>
+        jobs.EnqueueAsync(repo.OrgId, JobKind, new RepoScanPayload { RepoId = repo.Id, Actor = actor, Options = options }, $"repo-scan:{repo.Id}:{DateTimeOffset.UtcNow:yyyyMMddHHmmss}", $"repo-scan:{repo.Id}", maxAttempts: 3, ct: ct);
 
     public static TimeZoneInfo Zone(string id)
     {
