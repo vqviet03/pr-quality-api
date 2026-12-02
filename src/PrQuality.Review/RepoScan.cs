@@ -145,12 +145,12 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
     private async Task<(List<Finding> Findings, string? Stopped)> FullScanAsync(ReviewRun run, PullRequest scan, Repository repo, GitServer server, IGitHost host,
         GitRepoRef gref, string head, string branch, ScanOptions options, CancellationToken ct)
     {
-        // Production source files in scope (tests and vendored or generated code are left out); the index gives content hashes on the default branch.
-        var indexed = branch == repo.DefaultBranch
-            ? await projects.CodeFiles.AsNoTracking().Where(f => f.RepoId == repo.Id).ToListAsync(ct)
-            : (await host.GetTreeAsync(server, gref, head, ct)).Where(x => CodeFiles.Eligible(x, 0)).Select(x => new CodeFile { RepoId = repo.Id, Path = x }).ToList();
+        // Use the tree for the exact commit. The asynchronously refreshed index can be stale or capped,
+        // and reusing its hashes would silently skip new or changed code.
+        var tree = await host.GetTreeEntriesAsync(server, gref, head, ct);
         var paths = options.Paths ?? [];
-        var files = indexed.Where(f => !CodeFiles.IsTest(f.Path) && (paths.Length == 0 || paths.Any(x => f.Path == x || f.Path.StartsWith(x.TrimEnd('/') + "/"))))
+        var files = tree.Where(f => CodeFiles.Eligible(f.Path, f.Size) && !CodeFiles.IsTest(f.Path)
+                && (paths.Length == 0 || paths.Any(x => f.Path == x || f.Path.StartsWith(x.TrimEnd('/') + "/"))))
             .OrderBy(f => f.Path, StringComparer.Ordinal).ToList();
         var scope = $"{branch}|{string.Join(",", options.Focus!.Order())}";
         var known = await db.ScanFiles.Where(x => x.RepoId == repo.Id).ToDictionaryAsync(x => x.Path, ct);
@@ -158,24 +158,24 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
 
         // Unchanged files (by index hash) keep their findings; on a resumed run, the files it already read are done.
         var unchanged = new List<ScanFile>();
-        var todo = new List<CodeFile>();
+        var todo = new List<GitTreeEntry>();
         foreach (var f in files)
         {
             var k = known.GetValueOrDefault(f.Path);
             if (k is not null && k.RunId == run.Id) continue;
-            if (k is not null && k.ScopeKey == scope && f.BlobSha.Length > 0 && k.ContentHash == f.BlobSha) unchanged.Add(k);
+            if (k is not null && k.ScopeKey == scope && f.Sha.Length > 0 && k.ContentHash == f.Sha) unchanged.Add(k);
             else todo.Add(f);
         }
         var carried = new List<Finding>();
         if (run.FilesUnchanged is null)
         {
-            carried = await CarryAsync(run, scan, head, unchanged, ct);
             run.FilesUnchanged = unchanged.Count;
+            carried = await CarryAsync(run, scan, head, unchanged, ct);
         }
         var doneBefore = files.Count - todo.Count;
 
         var batchChars = Math.Max(1_000, config.GetValue("RepoScan:BatchChars", 48_000));
-        var perFile = Math.Min(batchChars, config.GetValue("RepoScan:FileChars", 40_000));
+        var perFile = Math.Clamp(config.GetValue("RepoScan:FileChars", 40_000), 1, batchChars);
         var cap = options.MaxCostUsd ?? config.GetValue("RepoScan:MaxCostUsd", 1.0m);
         var toolCalls = Math.Clamp(config.GetValue("RepoScan:BatchToolCalls", 3), 0, AgentRole.Reviewer.MaxToolCalls);
         var tools = await code.ToolsAsync(repo, head, null, ct);
@@ -184,6 +184,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
         var created = new List<Finding>();
         var read = doneBefore;
         var i = 0;
+        string? pendingContent = null;
         string? stopped = null;
         while (i < todo.Count)
         {
@@ -196,24 +197,21 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
                 break;
             }
             // One batch: whole files up to the batch size (a very long file is cut and says so).
-            var batch = new List<(CodeFile File, string Content, string Hash)>();
+            var batch = new List<(GitTreeEntry File, string Content, string Hash)>();
             var size = 0;
             while (i < todo.Count && (batch.Count == 0 || size < batchChars))
             {
                 var f = todo[i];
-                var content = await host.GetFileAsync(server, gref, head, f.Path, ct);
-                if (content is not null && size + Math.Min(content.Length, perFile) > batchChars && batch.Count > 0) break;
+                var content = pendingContent ?? await host.GetFileAsync(server, gref, head, f.Path, ct);
+                if (content is not null && size + Math.Min(content.Length, perFile) > batchChars && batch.Count > 0)
+                {
+                    pendingContent = content;
+                    break;
+                }
+                pendingContent = null;
                 i++;
                 if (content is null) continue;
-                var hash = f.BlobSha.Length > 0 ? f.BlobSha : Hashing.Sha256Hex(content);
-                // Same content as when it was last read (a branch without an index): keep its findings, no model call.
-                if (known.GetValueOrDefault(f.Path) is { } same && same.ScopeKey == scope && same.ContentHash == hash)
-                {
-                    carried.AddRange(await CarryAsync(run, scan, head, [same], ct));
-                    run.FilesUnchanged = (run.FilesUnchanged ?? 0) + 1;
-                    read++;
-                    continue;
-                }
+                var hash = f.Sha.Length > 0 ? f.Sha : Hashing.Sha256Hex(content);
                 var shown = content.Length > perFile ? content[..perFile] + $"\n… (cut: the file has {content.Length} characters; read the rest with the tools if needed)" : content;
                 batch.Add((f, shown, hash));
                 size += shown.Length;
@@ -222,7 +220,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             var sample = batch.Select(b => new ReviewFile(b.File.Path, null, b.Content)).ToList();
             var body = string.Join("\n\n", batch.Select(b => $"# File: {b.File.Path}\n```\n{b.Content}\n```"));
             var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.Reviewer,
-                $"Find real, potential problems in the files below, looking for: {focus}. Every file is given in full: read all of them. " +
+                $"Find real, potential problems in the files below, looking for: {focus}. Read every file excerpt shown. A truncation marker means the rest of the file is not included. " +
                 "Use the tools only to look at other files a problem depends on. Report at most 8 findings, most severe first, each pointing at the exact code block in one of these files. " +
                 "Return JSON {summary, verdicts:[], findings:[{title,summary,severity:critical|high|medium|low|info,category,path,line,endLine,condition,impact,verification:verified|hypothesis}]}. " +
                 "summary explains what is wrong in that block, in the developer's language." + RepoTools.Hint(toolCalls),
@@ -231,7 +229,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
                 options: new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls));
             await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
             var output = AgentRunner.ParseJson<ReviewerOutput?>(res.Text, null) ?? new ReviewerOutput("", [], []);
-            created.AddRange(await SaveFindingsAsync(run, scan, repo, head, output.Findings, batch.Select(b => b.File.Path).ToHashSet(), 8, ct));
+            created.AddRange(await StageFindingsAsync(run, scan, repo, head, output.Findings, batch.Select(b => b.File.Path).ToHashSet(), 8, ct));
 
             // Progress: the batch's files are read (by this run), so a retry or the next scan does not read them again.
             foreach (var b in batch)
@@ -246,6 +244,8 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             await db.SaveChangesAsync(ct);
         }
         run.FilesRead = read;
+        if (stopped is null && read < files.Count)
+            stopped = $"Không đọc được {files.Count - read} file tại commit {head[..7]}. Những file này chưa được tính là đã đọc.";
         await db.SaveChangesAsync(ct);
         return (carried.Concat(created).ToList(), stopped);
     }
@@ -307,7 +307,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
         run.AgentRunsJson = Json.Serialize(new[] { res.RunId });
         var output = AgentRunner.ParseJson<ReviewerOutput?>(res.Text, null) ?? new ReviewerOutput("", [], []);
 
-        return await SaveFindingsAsync(run, scan, repo, head, output.Findings, files.Select(f => f.Path).ToHashSet(), maxFindings, ct);
+        return await StageFindingsAsync(run, scan, repo, head, output.Findings, files.Select(f => f.Path).ToHashSet(), maxFindings, ct);
     }
 
     /// <summary>Vietnamese names of scan targets and focus areas, for the run summary people read.</summary>
@@ -334,7 +334,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
         return codes.Select(c => ScanCode().Match(c)).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value)).DefaultIfEmpty(0).Max() + 1;
     }
 
-    private async Task<List<Finding>> SaveFindingsAsync(ReviewRun run, PullRequest scan, Repository repo, string head, IEnumerable<ProposedFinding> proposed, IReadOnlySet<string> known, int max, CancellationToken ct)
+    private async Task<List<Finding>> StageFindingsAsync(ReviewRun run, PullRequest scan, Repository repo, string head, IEnumerable<ProposedFinding> proposed, IReadOnlySet<string> known, int max, CancellationToken ct)
     {
         var next = await NextNumberAsync(scan.Id, ct);
         var created = new List<Finding>();
@@ -353,7 +353,6 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             db.Findings.Add(finding);
             created.Add(finding);
         }
-        await db.SaveChangesAsync(ct);
         return created;
     }
 

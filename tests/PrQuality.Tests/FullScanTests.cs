@@ -55,7 +55,6 @@ public sealed class FullScanTests(FullScanFactory f) : IClassFixture<FullScanFac
         var run1Id = run1.GetProperty("id").GetGuid();
         var calls1 = await ReaderCalls(ai, review, run1Id);
         Assert.True(calls1 > 1, $"expected several batches, got {calls1}");
-        var read = await projects.CodeFiles.AsNoTracking().Where(x => x.RepoId == Api.DemoSeed.RepoId).Select(x => x.Path).ToListAsync();
         var files = await review.ScanFiles.AsNoTracking().Where(x => x.RepoId == Api.DemoSeed.RepoId).ToListAsync();
         Assert.Equal(total, files.Count);
         Assert.All(files, x => Assert.Equal(run1Id, x.RunId));
@@ -63,6 +62,9 @@ public sealed class FullScanTests(FullScanFactory f) : IClassFixture<FullScanFac
 
         // Nothing changed: no model call, the findings stay with their codes.
         Assert.Equal(0, (await owner.GetData($"{url}/scan")).GetProperty("estimate").GetProperty("changedFiles").GetInt32());
+        // An index can omit files when it reaches its limit. The commit tree still defines full-scan scope.
+        var indexedPath = files.First().Path;
+        await projects.CodeFiles.Where(x => x.RepoId == Api.DemoSeed.RepoId && x.Path == indexedPath).ExecuteDeleteAsync();
         var second = await ScanAsync(owner, url, runsBefore + 1);
         var run2 = second.GetProperty("runs")[0];
         Assert.Equal(total, run2.GetProperty("filesUnchanged").GetInt32());

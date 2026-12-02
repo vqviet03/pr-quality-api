@@ -53,9 +53,9 @@ scan entry), the default branch is scanned for potential issues without a pull r
   model call, and reads only new or changed files. The scan page shows the estimate before a scan: files in scope, files to
   read, about how many tokens.
 - **Progress and limits**: the run shows "read X/Y files" while it works and keeps it (`FilesTotal`, `FilesRead`,
-  `FilesUnchanged`). Progress is saved after every batch, so a retried job continues where it stopped. A scan stops at its
-  cost limit (`maxCostUsd` in the options, 0.05–100 USD; default `RepoScan:MaxCostUsd`, 1 USD) and says how far it got; the
-  next scan continues with the files not read yet.
+  `FilesUnchanged`). Progress is saved after every batch, so a retried job continues where it stopped. The scan stops starting new code batches
+  when recorded spending reaches `maxCostUsd` (0.05–100 USD; default `RepoScan:MaxCostUsd`, 1 USD). A batch already started
+  can take the total above that amount. The next scan continues with unread files.
 - **Quick scan**: the model sees the 200 largest files and reads a few of them itself (`RepoScan:ToolCalls`, default 8);
   cheap, but only part of the repository. At most 10 findings.
 - Scans run in the worker's long-job lane (`Worker:SlowKinds`), so reviews never wait for them.
