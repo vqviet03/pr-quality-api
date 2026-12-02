@@ -28,7 +28,7 @@ public sealed class ScanOptionsTests(ApiFactory f) : IClassFixture<ApiFactory>
         var done = await Http.Eventually(() => owner.GetData($"{url}/scan"), v => v.GetProperty("runs").EnumerateArray().Any(r => r.GetProperty("status").GetString() == "Completed"), 120);
         var run = done.GetProperty("runs").EnumerateArray().First(r => r.GetProperty("status").GetString() == "Completed");
         Assert.Contains("lib/", run.GetProperty("summary").GetString());
-        Assert.Contains("quick", run.GetProperty("summary").GetString());
+        Assert.Contains("quét nhanh", run.GetProperty("summary").GetString());
         var findings = (await owner.GetData($"/v1/pulls/{done.GetProperty("scanId").GetString()}/findings")).GetProperty("items").EnumerateArray();
         Assert.All(findings, x => Assert.StartsWith("lib/", x.GetProperty("filePath").GetString() ?? "lib/"));
         // Saved as the default for the next scans (and the schedule).
@@ -64,7 +64,7 @@ public sealed class ScanOptionsTests(ApiFactory f) : IClassFixture<ApiFactory>
         var url = $"/v1/repos/{Api.DemoSeed.RepoId}";
         await (await owner.Post($"{url}/scan", new { options = new { targets = new[] { "requirements", "structure" } } })).Data();
         var done = await Http.Eventually(() => owner.GetData($"{url}/scan"), v => v.GetProperty("runs").EnumerateArray().Any(r => r.GetProperty("status").GetString() == "Completed"
-            && (r.GetProperty("summary").GetString() ?? "").Contains("requirements")), 120);
+            && (r.GetProperty("summary").GetString() ?? "").Contains("yêu cầu")), 120);
         var scanId = done.GetProperty("scanId").GetString();
         // Requirements from the document, each with a verdict against the code (as a PR's criteria).
         var reqs = (await owner.GetData($"/v1/pulls/{scanId}/requirements")).GetProperty("items").EnumerateArray().ToList();

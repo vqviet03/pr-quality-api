@@ -92,7 +92,9 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             await db.SaveChangesAsync(CancellationToken.None);
             var open = await db.Findings.CountAsync(f => f.ReviewRunId == run.Id && (f.Status == "open" || f.Status == "fixing"), CancellationToken.None);
             run.Summary = $"Quét {repo.FullName}@{branch} ({head[..7]}) · {(options.Paths is { Length: > 0 } ps ? string.Join(", ", ps) : "toàn bộ repository")} · " +
-                $"{options.Depth} · {string.Join(", ", options.Targets!)} · {string.Join(", ", options.Focus!)}{coverage}: {open} vấn đề tiềm ẩn.";
+                $"{(options.Depth == "quick" ? "quét nhanh" : "đọc toàn bộ")} · {string.Join(", ", options.Targets!.Select(Label))}" +
+                (targets.Contains("code") ? $" · trọng tâm: {(options.Focus!.Length == ScanOptions.FocusAreas.Length ? "tất cả" : string.Join(", ", options.Focus!.Select(Label)))}" : "") +
+                $"{coverage}: {open} vấn đề tiềm ẩn.";
             await db.SaveChangesAsync(CancellationToken.None);
             foreach (var l in listeners) await l.OnScanFindingsAsync(scan, repo, findings, CancellationToken.None);
             // Then run the project on its mock data to reproduce the findings and capture the main screens.
@@ -307,6 +309,14 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
 
         return await SaveFindingsAsync(run, scan, repo, head, output.Findings, files.Select(f => f.Path).ToHashSet(), maxFindings, ct);
     }
+
+    /// <summary>Vietnamese names of scan targets and focus areas, for the run summary people read.</summary>
+    private static string Label(string key) => key switch
+    {
+        "code" => "code", "structure" => "cấu trúc", "requirements" => "yêu cầu",
+        "bugs" => "lỗi logic", "security" => "bảo mật", "performance" => "hiệu năng", "error_handling" => "xử lý lỗi",
+        "duplication" => "trùng lặp", "debug_leftovers" => "code debug", "maintainability" => "bảo trì", _ => key,
+    };
 
     private static string Focus(ScanOptions options) => string.Join(", ", options.Focus!.Select(f => f switch
     {
