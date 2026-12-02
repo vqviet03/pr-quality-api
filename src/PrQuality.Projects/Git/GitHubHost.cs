@@ -310,6 +310,20 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         return false;
     }
 
+    public async Task<string> SyncWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct)
+    {
+        var token = await Token(s, r, ct);
+        var hooks = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/hooks?per_page=100", token), ct))!.AsArray();
+        var config = new { url = callbackUrl, content_type = "json", secret, insecure_ssl = "0" };
+        if (hooks.FirstOrDefault(h => h!["config"]?["url"]?.GetValue<string>() == callbackUrl) is { } hook)
+        {
+            await Send(Req(HttpMethod.Patch, s, $"repos/{r.FullName}/hooks/{hook["id"]!.GetValue<long>()}", token, new { active = true, events = Events, config }), ct);
+            return "updated";
+        }
+        await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/hooks", token, new { name = "web", active = true, events = Events, config }), ct);
+        return "created";
+    }
+
     public async Task<bool> EnsureWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct)
     {
         var hooks = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/hooks", await Token(s, r, ct)), ct))!.AsArray();

@@ -61,6 +61,9 @@ public interface IGitHost
     Task<GitWriteResult?> FindPullByHeadAsync(GitServer server, GitRepoRef repo, string headBranch, CancellationToken ct);
     Task<GitWriteResult> CreateDraftPullAsync(GitServer server, GitRepoRef repo, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct);
     Task<bool> EnsureWebhookAsync(GitServer server, GitRepoRef repo, string callbackUrl, string secret, CancellationToken ct);
+    /// <summary>Points the repository's webhook at <paramref name="callbackUrl"/> with <paramref name="secret"/>: updates the existing one
+    /// (same URL) or creates it. Returns "updated" or "created". Needs admin rights on the repository.</summary>
+    Task<string> SyncWebhookAsync(GitServer server, GitRepoRef repo, string callbackUrl, string secret, CancellationToken ct);
     /// <summary>Adds the events this version listens to (review threads) to an existing webhook; no-op when there is none.</summary>
     Task EnsureWebhookEventsAsync(GitServer server, GitRepoRef repo, string callbackUrl, CancellationToken ct);
     /// <summary>Replies in the thread of an inline review comment.</summary>

@@ -22,6 +22,13 @@ public sealed class SecretTests(ApiFactory f) : IClassFixture<ApiFactory>
         var put = await owner.PutAsJsonAsync("/v1/admin/secrets/fakegit-webhook", new { value = "rotated-in-portal-0001" });
         Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
         Assert.Equal("rotated-in-portal-0001", store.Get("fakegit-webhook"));
+        // Every repository using that secret had its Git webhook updated with the new value.
+        var synced = (await put.Data()).GetProperty("webhooks").EnumerateArray().ToList();
+        Assert.NotEmpty(synced);
+        Assert.All(synced, w => Assert.Equal("updated", w.GetProperty("outcome").GetString()));
+        // And one repository can be re-pointed by hand.
+        var one = await (await owner.Post($"/v1/projects/{Api.DemoSeed.RepoId}/webhook")).Data();
+        Assert.Equal("updated", one.GetProperty("outcome").GetString());
         var body = await (await owner.GetAsync("/v1/admin/secrets")).Content.ReadAsStringAsync();
         Assert.DoesNotContain("rotated-in-portal-0001", body);
         Assert.Contains("…0001", body);

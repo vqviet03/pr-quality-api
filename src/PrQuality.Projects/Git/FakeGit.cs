@@ -304,6 +304,7 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
     }
 
     public Task<bool> EnsureWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct) => Task.FromResult(true);
+    public Task<string> SyncWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct) => Task.FromResult("updated");
     public Task EnsureWebhookEventsAsync(GitServer s, GitRepoRef r, string callbackUrl, CancellationToken ct) => Task.CompletedTask;
 
     public async Task ReplyToCommentAsync(GitServer s, GitRepoRef r, int n, string commentId, string body, CancellationToken ct)
