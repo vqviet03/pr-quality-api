@@ -155,6 +155,14 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
         return list;
     }
 
+    public async Task<List<GitPullInfo>> ListAllPullsAsync(GitServer s, GitRepoRef r, int max, CancellationToken ct)
+    {
+        var repo = await Repo(s, r, ct);
+        var list = new List<GitPullInfo>();
+        foreach (var p in await db.Pulls.AsNoTracking().Where(p => p.RepoId == repo.Id).OrderByDescending(p => p.UpdatedAt).Take(max).ToListAsync(ct)) list.Add(await MapPull(s, repo, p, ct));
+        return list;
+    }
+
     public async Task<GitPullInfo?> GetPullAsync(GitServer s, GitRepoRef r, int n, CancellationToken ct)
     {
         var repo = await Repo(s, r, ct);

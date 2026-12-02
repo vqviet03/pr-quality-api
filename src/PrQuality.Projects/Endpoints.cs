@@ -177,21 +177,27 @@ public static class ProjectsEndpoints
             return Ok(result);
         });
 
-        g.MapPost("/{id:guid}/sync", async (Guid id, RepoAuthorizer auth, ProjectsDbContext db, PrSyncService sync, IClock clock) =>
+        g.MapPost("/{id:guid}/sync", async (Guid id, RepoAuthorizer auth, ProjectsDbContext db, PrSyncService sync, IClock clock, IConfiguration config) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
             var host = auth.HostFor(a.Server);
-            var pulls = await host.ListOpenPullsAsync(a.Server, a.Ref, default);
-            foreach (var p in pulls) await sync.UpsertAsync(a.Repo, p, true, default);
-            // Pull requests closed or merged while no webhook arrived: refresh their Git state.
-            var open = pulls.Select(p => p.Number).ToHashSet();
+            // Every pull request, closed and merged ones too (listed for their history, not tracked or reviewed); the newest first.
+            var pulls = await host.ListAllPullsAsync(a.Server, a.Ref, Math.Clamp(config.GetValue("Sync:MaxPulls", 1000), 50, 5000), default);
+            int created = 0, changed = 0;
+            foreach (var p in pulls)
+            {
+                var r0 = await sync.UpsertAsync(a.Repo, p, true, default);
+                if (r0.Created) created++; else if (r0.CommitChanged || r0.DescriptionChanged) changed++;
+            }
+            // Pull requests no longer listed (beyond the limit) but still open here: refresh their Git state.
+            var listed = pulls.Select(p => p.Number).ToHashSet();
             var gone = await db.Pulls.AsNoTracking().Where(p => p.RepoId == id && p.Kind == "pull" && p.State == "open").Select(p => p.Number).ToListAsync();
-            foreach (var n in gone.Where(n => !open.Contains(n)).Take(50))
-                if (await host.GetPullAsync(a.Server, a.Ref, n, default) is { } info) await sync.UpsertAsync(a.Repo, info, false, default);
+            foreach (var n in gone.Where(n => !listed.Contains(n)).Take(50))
+                if (await host.GetPullAsync(a.Server, a.Ref, n, default) is { } info) { await sync.UpsertAsync(a.Repo, info, false, default); changed++; }
             var r = await db.Repos.FirstAsync(x => x.Id == id);
             r.LastSyncAt = clock.UtcNow;
             await db.SaveChangesAsync();
-            return Ok(new { synced = pulls.Count });
+            return Ok(new { synced = pulls.Count, open = pulls.Count(p => p.State == "open"), created, changed, lastSyncAt = r.LastSyncAt });
         });
 
         g.MapGet("/{id:guid}/source", async (Guid id, string sha, string path, RepoAuthorizer auth) =>

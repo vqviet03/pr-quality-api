@@ -44,6 +44,8 @@ public interface IGitHost
     Task<string?> GetPermissionAsync(GitServer server, GitIdentity identity, GitRepoRef repo, CancellationToken ct);
     Task<List<GitRepoSummary>> ListUserReposAsync(GitServer server, GitIdentity identity, CancellationToken ct);
     Task<List<GitPullInfo>> ListOpenPullsAsync(GitServer server, GitRepoRef repo, CancellationToken ct);
+    /// <summary>Every pull request (open, closed and merged), most recently updated first, at most <paramref name="max"/>.</summary>
+    Task<List<GitPullInfo>> ListAllPullsAsync(GitServer server, GitRepoRef repo, int max, CancellationToken ct);
     Task<GitPullInfo?> GetPullAsync(GitServer server, GitRepoRef repo, int number, CancellationToken ct);
     Task<List<GitChangedFile>> GetPullFilesAsync(GitServer server, GitRepoRef repo, int number, CancellationToken ct);
     Task<string?> GetFileAsync(GitServer server, GitRepoRef repo, string sha, string path, CancellationToken ct);
