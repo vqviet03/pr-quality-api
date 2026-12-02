@@ -51,7 +51,7 @@ public sealed partial class FindingCarry
     /// Copies the earlier findings into this review. An open one is resolved when the reviewer says it is fixed (reviewer's
     /// findings) or its copied code is gone (clones); runtime findings wait for their scenarios to pass again.
     /// </summary>
-    public List<Finding> CarryInto(ReviewRun run, IReadOnlyList<Requirement> reqs, IReadOnlyList<PreviousStatus> verdicts, IReadOnlySet<string> cloneFingerprints, DateTimeOffset now)
+    public List<Finding> CarryInto(ReviewRun run, IReadOnlyList<Requirement> reqs, IReadOnlyList<PreviousStatus> verdicts, IReadOnlySet<string> cloneFingerprints, DateTimeOffset now)  // cloneFingerprints: clones and fixed-rule hits detected at this commit
     {
         var list = new List<Finding>();
         foreach (var f in Findings)
@@ -66,7 +66,7 @@ public sealed partial class FindingCarry
                     isFixed = v.Status == "fixed";
                     if (v.Status == "still_open" && v.Path is { Length: > 0 }) { c.FilePath = v.Path; c.Line = v.Line ?? c.Line; c.EndLine = c.Line; }
                 }
-                else if (f.Origin == "clone") isFixed = !cloneFingerprints.Contains(f.Fingerprint);
+                else if (f.Origin is "clone" or "rule") isFixed = !cloneFingerprints.Contains(f.Fingerprint);   // found without AI: fixed once no longer detected
                 if (isFixed) { c.Status = "resolved"; c.ResolvedSha = run.HeadSha; c.ResolvedBy = "review"; }
                 else if (f.Origin != "runtime") c.CommitSha = run.HeadSha;
             }
@@ -81,7 +81,7 @@ public sealed partial class FindingCarry
         Impact = f.Impact, Severity = f.Severity, Verification = f.Verification, Status = f.Status, FilePath = f.FilePath, Line = f.Line, EndLine = f.EndLine,
         CommitSha = f.CommitSha, RequirementId = f.RequirementId, Category = f.Category, EvidenceJson = f.EvidenceJson, SourcesJson = f.SourcesJson,
         Fingerprint = f.Fingerprint, GitCommentId = f.GitCommentId, GitCommentUrl = f.GitCommentUrl, Origin = f.Origin, ResolvedSha = f.ResolvedSha,
-        ResolvedBy = f.ResolvedBy, GitInline = f.GitInline, GitThreadState = f.GitThreadState, CreatedAt = now,
+        ResolvedBy = f.ResolvedBy, GitInline = f.GitInline, GitThreadState = f.GitThreadState, SecurityJson = f.SecurityJson, CreatedAt = now,
     };
 }
 

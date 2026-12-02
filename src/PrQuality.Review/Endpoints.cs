@@ -75,7 +75,8 @@ public static class ReviewEndpoints
     {
         f.Id, f.Code, f.Title, f.Summary, f.Severity, f.Verification, f.Status, f.FilePath, f.Line, f.EndLine, f.CommitSha, f.Category, f.CreatedAt, f.RequirementId,
         f.GitCommentUrl, f.ResolvedSha, f.ResolvedBy, gitThread = f.GitInline ? f.GitThreadState ?? "open" : null,
-        stale = run is not null && (run.Status == "Stale" || run.HeadSha != pr.HeadSha), reviewRunId = f.ReviewRunId,
+        stale = run is not null && (run.Status == "Stale" || run.HeadSha != pr.HeadSha), reviewRunId = f.ReviewRunId, f.Origin, f.Condition, f.Impact,
+        security = f.SecurityJson is null ? null : Json.Deserialize<SecurityDetail?>(f.SecurityJson, null),
     };
 
     public static void MapReview(this IEndpointRouteBuilder app)
@@ -217,9 +218,11 @@ public static class ReviewEndpoints
                 settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
                 options = ScanOptions.For(a.Repo, null), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
                 nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
-                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, r.VerificationDetail, r.VerificationRunId, r.Verifying }),
+                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, r.VerificationDetail, r.VerificationRunId, r.Verifying,
+                    security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null) }),
                 estimate = await EstimateAsync(a.Repo, projects, db, ScanOptions.For(a.Repo, null)),
                 defaultMaxCostUsd = config.GetValue("RepoScan:MaxCostUsd", 1.0m),
+                securityChecklist = SecurityChecklist.All.Select(c => new { c.Id, c.Name, c.Cwe }),
                 findings = SeverityOrder.ToDictionary(x => x, x => counts.GetValueOrDefault(x)),
             });
         });
@@ -508,6 +511,8 @@ public static class ReviewEndpoints
         r.Id, r.Status, r.StatusDetail, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
         r.VerificationRunId, r.ReusedFromRunId, stale = r.Status == "Stale" || r.HeadSha != pr.HeadSha, currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
         agentRuns = Json.Deserialize(r.AgentRunsJson, new List<Guid>()),
+        security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null),
+        securityChecklist = SecurityChecklist.All.Select(c => new { c.Id, c.Name, c.Cwe }),
     };
 
     public static string Lang(string path) => Path.GetExtension(path).ToLowerInvariant() switch
@@ -543,6 +548,9 @@ public static class ReviewRegistration
         s.AddScoped<IFixtureResponder, ReviewerFixture>();
         s.AddScoped<IFixtureResponder, PlannerFixture>();
         s.AddScoped<IFixtureResponder, ExplainerFixture>();
+        s.AddScoped<IFixtureResponder, SecurityReviewerFixture>();
+        s.AddScoped<IFixtureResponder, SecurityRefuterFixture>();
+        s.AddScoped<SecurityReview>();
         return s;
     }
 }

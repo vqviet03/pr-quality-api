@@ -27,7 +27,11 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     public static readonly AgentRole ProjectMapper = new("project_mapper", "mapper/v1", [DataClass.Source], ["read_tree", "read_source"], 6000, 30, TimeSpan.FromMinutes(5));
     /// <summary>Sets up and repairs Runbox environments (commands, environment, mocks) and lists the places to check for a pull request.</summary>
     public static readonly AgentRole RunboxEnv = new("runbox_env", "runbox-env/v1", [DataClass.Source, DataClass.Logs, DataClass.PrText], ["read_source", "read_logs", "write_profile"], 8000, 6, TimeSpan.FromMinutes(5));
-    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv];
+    /// <summary>Threat model, security checklist and source-to-sink traces, for pull requests and repository scans.</summary>
+    public static readonly AgentRole SecurityReviewer = new("security_reviewer", "security/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_diff"], 12000, 30, TimeSpan.FromMinutes(8));
+    /// <summary>Tries to disprove each security finding by reading the code before it is reported.</summary>
+    public static readonly AgentRole SecurityRefuter = new("security_refuter", "security-refuter/v1", [DataClass.Source], ["read_source"], 4000, 15, TimeSpan.FromMinutes(5));
+    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter];
 }
 
 public sealed class AiProvider

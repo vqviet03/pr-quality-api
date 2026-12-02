@@ -44,9 +44,10 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         (pages ? "\nAlso write up to 3 tests with code PAGE, kind playwright and no steps, opening the screens this code affects (route; viewport [1280,800] or [390,844]), " +
                  "so reviewers get screenshots. Write none if the project has no screens." : "");
 
-    /// <summary>Open findings worth reproducing: ones the reviewer reported, at a place in the code.</summary>
+    /// <summary>Open functional findings eligible for generated runtime checks. Security findings stay in the static review.</summary>
     public static List<Finding> Reproducible(IEnumerable<Finding> findings) =>
-        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category != "duplication").Take(8).ToList();
+        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category is not ("duplication" or "security"))
+            .OrderBy(f => f.Severity switch { "critical" => 0, "high" => 1, "medium" => 2, _ => 3 }).Take(8).ToList();
 }
 
 public sealed class VerifyFindingsPayload { public Guid ReviewRunId { get; set; } }
