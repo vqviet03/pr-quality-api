@@ -32,6 +32,15 @@ public sealed class ReviewRun
     public string? PublishedUrl { get; set; }
     /// <summary>Screenshots of the screens this review or scan touched (<see cref="ReviewScreen"/>), taken on the app's mock data.</summary>
     public string ScreensJson { get; set; } = "[]";
+    /// <summary>Full repository scan: source files in scope, and how many of them were read (or kept unchanged) so far.</summary>
+    public int? FilesTotal { get; set; }
+    public int? FilesRead { get; set; }
+    /// <summary>Full repository scan: files whose earlier findings were kept because they did not change.</summary>
+    public int? FilesUnchanged { get; set; }
+    /// <summary>Scan: running the app to check its findings (waiting for the environment, running, the outcome).</summary>
+    public string? VerificationDetail { get; set; }
+    /// <summary>Scan: the app check is still going (waiting for the environment or running).</summary>
+    public bool Verifying { get; set; }
     /// <summary>What the security pass covered (<see cref="SecurityReport"/>); null when it did not run.</summary>
     public string? SecurityJson { get; set; }
     public string? PublishMarker { get; set; }
@@ -139,6 +148,19 @@ public sealed class NotificationRead
     public Guid NotificationId { get; set; }
 }
 
+/// <summary>A source file a full repository scan read: its content hash and what it was read for, so the next scan reads only changed files.</summary>
+public sealed class ScanFile
+{
+    public Guid RepoId { get; set; }
+    public string Path { get; set; } = "";
+    public string ContentHash { get; set; } = "";
+    /// <summary>Branch and focus areas the file was read for: a different one reads it again.</summary>
+    public string ScopeKey { get; set; } = "";
+    /// <summary>The scan run that read it (its findings are carried while the file stays the same).</summary>
+    public Guid RunId { get; set; }
+    public DateTimeOffset ScannedAt { get; set; }
+}
+
 public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : ModuleDbContext(o)
 {
     public override string Schema => "review";
@@ -148,6 +170,7 @@ public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : Modul
     public DbSet<AgentMessage> Messages => Set<AgentMessage>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<NotificationRead> Reads => Set<NotificationRead>();
+    public DbSet<ScanFile> ScanFiles => Set<ScanFile>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -157,6 +180,7 @@ public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : Modul
         b.Entity<AgentMessage>(e => { e.ToTable("agent_messages"); e.HasIndex(x => new { x.ScopeType, x.ScopeId }); });
         b.Entity<Notification>(e => { e.ToTable("notifications"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.Link).HasMaxLength(2000); });
         b.Entity<NotificationRead>(e => { e.ToTable("notification_reads"); e.HasKey(x => new { x.UserId, x.NotificationId }); });
+        b.Entity<ScanFile>(e => { e.ToTable("scan_files"); e.HasKey(x => new { x.RepoId, x.Path }); });
         base.OnModelCreating(b);
     }
 }

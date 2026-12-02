@@ -40,17 +40,14 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         (findings.Count == 0 ? "" :
             "\nFindings to check by running the app on its mock data (write at most one test each, with code = the finding code, only for ones visible at runtime: " +
             "a screen, an API response or a program's output). The test checks the correct behaviour, so it fails while the problem is there:\n" +
-            string.Join("\n", findings.Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title} — {f.Summary}" +
-                (f.Category == "security" && Json.Deserialize<SecurityDetail?>(f.SecurityJson ?? "", null) is { } sd
-                    ? $" [security {sd.Cwe}; attack: {sd.Attack}] — write an exploit test: send the attacker's input from the attack and expect the app to refuse it (e.g. 400/403/404, escaped output, no command run); it fails while the hole is open."
-                    : "")))) +
+            string.Join("\n", findings.Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title} — {f.Summary}"))) +
         (pages ? "\nAlso write up to 3 tests with code PAGE, kind playwright and no steps, opening the screens this code affects (route; viewport [1280,800] or [390,844]), " +
                  "so reviewers get screenshots. Write none if the project has no screens." : "");
 
-    /// <summary>Open findings worth reproducing: ones the reviewer reported, at a place in the code.</summary>
+    /// <summary>Open functional findings eligible for generated runtime checks. Security findings stay in the static review.</summary>
     public static List<Finding> Reproducible(IEnumerable<Finding> findings) =>
-        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category != "duplication")
-            .OrderBy(f => f.Category == "security" ? 0 : 1).ThenBy(f => f.Severity switch { "critical" => 0, "high" => 1, "medium" => 2, _ => 3 }).Take(8).ToList();   // security holes first
+        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category is not ("duplication" or "security"))
+            .OrderBy(f => f.Severity switch { "critical" => 0, "high" => 1, "medium" => 2, _ => 3 }).Take(8).ToList();
 }
 
 public sealed class VerifyFindingsPayload { public Guid ReviewRunId { get; set; } }
@@ -76,13 +73,13 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         var (state, rc, reason) = await verification.EnvironmentAsync(repo, run.HeadSha, null, ct);
         if (state == FindingVerification.State.Pending && clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(config.GetValue("Review:EnvironmentWaitMinutes", 20)))
         {
-            run.StatusDetail = reason;
+            run.VerificationDetail = reason; run.Verifying = true;
             await db.SaveChangesAsync(ct);
             return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(30), "waiting_environment");
         }
         if (state != FindingVerification.State.Ready)
         {
-            run.StatusDetail = $"Chưa chạy thử được: {reason}";
+            run.VerificationDetail = $"Chưa chạy thử được: {reason}"; run.Verifying = false;
             await db.SaveChangesAsync(ct);
             return new JobOutcome.Done(new { skipped = "environment" });
         }
@@ -104,13 +101,13 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId));
         if (generated.Count == 0)
         {
-            run.StatusDetail = "Không có phát hiện nào chạy thử được.";
+            run.VerificationDetail = "Không có phát hiện nào chạy thử được."; run.Verifying = false;
             await db.SaveChangesAsync(ct);
             return new JobOutcome.Done(new { generated = 0 });
         }
         var vr = await runs.CreateAsync(repo, entry, run.HeadSha, run.HeadSha[..7], [], "scan", run.Id, null, null, ct, generated: generated);
         run.VerificationRunId = vr.Id;
-        run.StatusDetail = $"Đang chạy thử {generated.Count} kịch bản trên dữ liệu mock";
+        run.VerificationDetail = $"Đang chạy thử {generated.Count} kịch bản trên dữ liệu mock"; run.Verifying = true;
         await db.SaveChangesAsync(ct);
         log.LogInformation("Scan {Run}: {Count} checks queued", run.Id, generated.Count);
         return new JobOutcome.Done(new { generated = generated.Count, verificationRun = vr.Id });

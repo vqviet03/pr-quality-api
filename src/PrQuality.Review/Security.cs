@@ -184,7 +184,7 @@ public sealed record RefuterFixtureContext(List<SecurityAgentFinding> Findings);
 public static class SecurityPrompts
 {
     public const string Reviewer =
-        "You are the security reviewer of this repository. Work like an attacker, in this order:\n" +
+        "You are the security reviewer of this repository. Use static code analysis to identify risks and recommend fixes:\n" +
         "1. Threat model: list the trust boundaries in scope — where untrusted data or code enters (HTTP requests, webhooks, OAuth callbacks, " +
         "files and archives, Git content, code from pull requests that the app runs or previews, AI output, messages, queues) and where it can do harm " +
         "(SQL, shell, file system, HTML/iframes, redirects, outbound requests, secrets, other users' data, background jobs).\n" +
@@ -195,7 +195,7 @@ public static class SecurityPrompts
 
     public const string ReviewerOutput =
         "\nReturn JSON {boundaries:[\"...\"], coverage:[{category,status:checked|not_applicable|not_checked,note}], findings:[{title,summary,severity:critical|high|medium|low," +
-        "category (checklist id),cwe,path,line,endLine,source:{path,line,note},sink:{path,line,note},trace:[{path,line,note}],attack (concrete steps an attacker takes, with example input)," +
+        "category (checklist id),cwe,path,line,endLine,source:{path,line,note},sink:{path,line,note},trace:[{path,line,note}],attack (potential impact and affected trust boundary, without payloads or reproduction steps)," +
         "preconditions,fix (exact change to make),confidence:high|medium|low}]}. path:line is the code that must change. Report only risks you can trace in the code; " +
         "say low confidence when a step is assumed. No style issues. Write title, summary, attack and fix in the developer's language (Vietnamese by default).";
 
@@ -277,7 +277,7 @@ public sealed class SecurityReview(AgentRunner agents)
         {
             var refute = await agents.RunAsync(orgId, repoId, AgentRole.SecurityRefuter,
                 SecurityPrompts.Refuter + (toolCalls > 0 ? Projects.Code.RepoTools.Hint(Math.Min(toolCalls, AgentRole.SecurityRefuter.MaxToolCalls)) : ""),
-                string.Join("\n\n", proposed.Select((f, i) => $"[{i}] {f.Title} ({f.Cwe}) at {f.Path}:{f.Line}\n{f.Summary}\nTrace: {string.Join(" → ", (f.Trace ?? []).Select(t => $"{t.Path}:{t.Line} {t.Note}"))}\nAttack: {f.Attack}")),
+                string.Join("\n\n", proposed.Select((f, i) => $"[{i}] {f.Title} ({f.Cwe}) at {f.Path}:{f.Line}\n{f.Summary}\nTrace: {string.Join(" → ", (f.Trace ?? []).Select(t => $"{t.Path}:{t.Line} {t.Note}"))}")),
                 new RefuterFixtureContext(proposed), sources, ct,
                 options: new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, Math.Min(toolCalls, AgentRole.SecurityRefuter.MaxToolCalls)));
             runs.Add(refute.RunId);

@@ -338,14 +338,16 @@ public sealed class RepoScanPayload
 
 /// <summary>
 /// What a full scan covers: a branch (default branch when empty), folders or files (whole repository when empty),
-/// what to look for, and how deep (quick | standard | deep: more files listed, tool calls and findings, more tokens).
+/// what to look for, and how deep: full reads every source file in batches (only files changed since the last full scan are
+/// read again); quick reads a sample of the largest files (cheap, partial).
 /// </summary>
 /// <param name="Targets">What to scan: code (potential issues), structure (the project map) and requirements (from the project's documents, checked against the code).</param>
-public sealed record ScanOptions(string? Branch = null, string[]? Paths = null, string[]? Focus = null, string? Depth = null, string[]? Targets = null)
+/// <param name="MaxCostUsd">AI cost limit of one scan: a full scan stops there and reports how far it got. Null: RepoScan:MaxCostUsd.</param>
+public sealed record ScanOptions(string? Branch = null, string[]? Paths = null, string[]? Focus = null, string? Depth = null, string[]? Targets = null, decimal? MaxCostUsd = null)
 {
     public static readonly string[] FocusAreas = ["bugs", "security", "performance", "error_handling", "duplication", "debug_leftovers", "maintainability"];
     public static readonly string[] TargetKinds = ["code", "structure", "requirements"];
-    public static readonly string[] Depths = ["quick", "standard", "deep"];
+    public static readonly string[] Depths = ["full", "quick"];
 
     /// <summary>Checked options: unknown focus areas and depths dropped, paths kept inside the repository; throws on a bad branch name.</summary>
     public ScanOptions Clean()
@@ -356,7 +358,9 @@ public sealed record ScanOptions(string? Branch = null, string[]? Paths = null, 
         var paths = (Paths ?? []).Select(x => Code.RepoTools.SafePath(x, allowEmpty: true)).Where(x => !string.IsNullOrEmpty(x)).Select(x => x!).Distinct().Take(20).ToArray();
         var focus = (Focus ?? []).Where(FocusAreas.Contains).Distinct().ToArray();
         var targets = (Targets ?? []).Where(TargetKinds.Contains).Distinct().ToArray();
-        return new ScanOptions(branch, paths, focus.Length == 0 ? FocusAreas : focus, Depths.Contains(Depth) ? Depth : "standard", targets.Length == 0 ? ["code"] : targets);
+        // Older saved options (standard, deep) read the whole repository now.
+        var cap = MaxCostUsd is { } c ? Math.Clamp(Math.Round(c, 2), 0.05m, 100m) : (decimal?)null;
+        return new ScanOptions(branch, paths, focus.Length == 0 ? FocusAreas : focus, Depth == "quick" ? "quick" : "full", targets.Length == 0 ? ["code"] : targets, cap);
     }
 
     public static ScanOptions For(Repository repo, ScanOptions? requested) => (requested ?? Json.Deserialize(repo.ScanOptionsJson, new ScanOptions())).Clean();

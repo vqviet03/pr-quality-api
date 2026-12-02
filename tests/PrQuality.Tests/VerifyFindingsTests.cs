@@ -42,5 +42,10 @@ public sealed class VerifyFindingsTests(ApiFactory f) : IClassFixture<ApiFactory
         var scan = await Http.Eventually(() => owner.GetData($"/v1/repos/{Api.DemoSeed.RepoId}/scan"), x => x.GetProperty("scanId").ValueKind == JsonValueKind.String, 120);
         var screens = await Screens(owner, scan.GetProperty("scanId").GetString()!, 180);
         Assert.True(screens.GetArrayLength() >= 2);
+        // The scan's own status stays its own; the app check reports apart and says when it is done.
+        var done = await Http.Eventually(() => owner.GetData($"/v1/repos/{Api.DemoSeed.RepoId}/scan"), x => !x.GetProperty("runs")[0].GetProperty("verifying").GetBoolean(), 60);
+        var run = done.GetProperty("runs")[0];
+        Assert.StartsWith("Đã chạy thử trên dữ liệu mock", run.GetProperty("verificationDetail").GetString());
+        Assert.Equal(JsonValueKind.Null, run.GetProperty("statusDetail").ValueKind);
     }
 }
