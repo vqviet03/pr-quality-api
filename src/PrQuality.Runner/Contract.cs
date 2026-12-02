@@ -19,6 +19,11 @@ public sealed class RuntimeConfig
     public bool AllowWriteResend { get; set; } = true;
     public string Network { get; set; } = "none";
     public string[] Fixtures { get; set; } = [];
+    /// <summary>
+    /// The command may reach the network even when workspaces are network-isolated: set by the Runbox booter for installing and
+    /// building only (downloading dependencies). Never taken from a profile; the app itself always runs isolated.
+    /// </summary>
+    public bool InstallNetwork { get; set; }
 
     // ---- Environment profile (set up once per repository, mostly by the AI setup agent) ----
     /// <summary>Folder (relative to the repository root) the app lives in, for monorepos. Commands run there.</summary>

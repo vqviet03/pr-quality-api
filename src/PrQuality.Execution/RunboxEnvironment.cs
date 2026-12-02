@@ -233,7 +233,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
             }
             if (!usedCache)
             {
-                var installRc = rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600));
+                var installRc = rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600); c.InstallNetwork = true; });
                 var r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
                 string? infra = null;
                 // A failure of the machine (memory, network) is retried once as it is; asking the model about it never helps.
@@ -258,7 +258,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         }
         if (rc.BuildCommand is { Length: > 0 } build)
         {
-            var b = await WithProgressAsync(ws, rc, "build", "Đang build", onOutput, () => runner.ExecAsync(ws, build, rc.With(c => c.CommandTimeoutSeconds = Math.Clamp(rc.BuildTimeoutSeconds, 30, 3600)), Out("build"), ct), ct);
+            var b = await WithProgressAsync(ws, rc, "build", "Đang build", onOutput, () => runner.ExecAsync(ws, build, rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.BuildTimeoutSeconds, 30, 3600); c.InstallNetwork = true; }), Out("build"), ct), ct);
             if (b.ExitCode != 0) return new(false, "build", b.TimedOut ? "Build quá thời gian" : $"Build thất bại (mã {b.ExitCode})", Tail(), usedCache);
         }
         await runner.StartAppAsync(ws, rc, (s, l) => Out("app")(s, l), ct);
@@ -375,6 +375,7 @@ public static partial class RunboxProfiles
     public static RuntimeConfig Validate(RuntimeConfig rc)
     {
         if (string.IsNullOrWhiteSpace(rc.StartCommand)) throw AppException.BadRequest("invalid_profile", "Hồ sơ thiếu lệnh khởi động.");
+        rc.InstallNetwork = false; // only the booter grants it, per command
         if (rc.WorkDir is { Length: > 0 } wd) PrQuality.Runner.Workspaces.SafeRelative(wd);
         rc.Listen = rc.Listen == "tcp" ? "tcp" : "socket";
         rc.ReadinessPath = rc.ReadinessPath.StartsWith('/') ? rc.ReadinessPath : "/" + rc.ReadinessPath;

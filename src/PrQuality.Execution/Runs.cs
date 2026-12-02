@@ -145,7 +145,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     var expectOutput = cfg.TryGetValue("expectOutput", out var eo) ? eo.GetString() : null;
                     var command = s.Command ?? "true";
                     var shell = input is null ? command : $"echo {Convert.ToBase64String(Encoding.UTF8.GetBytes(input))} | base64 -d | ( {command} )";
-                    var res = await runner.ExecAsync(ws, shell, rc, (stream, line) => onLog(stream, stream == "stderr" ? "warn" : "info", line).GetAwaiter().GetResult(), ct);
+                    var res = await runner.ExecAsync(ws, shell, rc.With(c => c.InstallNetwork = false), (stream, line) => onLog(stream, stream == "stderr" ? "warn" : "info", line).GetAwaiter().GetResult(), ct);
                     status = res.ExitCode == 0 ? "passed" : "failed";
                     steps.Add(new StepResult(command, status, res.TimedOut ? "Hết thời gian" : res.ExitCode == 0 ? null : $"Mã thoát {res.ExitCode}"));
                     if (expectOutput is not null)

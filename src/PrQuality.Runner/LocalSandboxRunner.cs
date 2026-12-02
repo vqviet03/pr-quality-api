@@ -183,7 +183,8 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             command = $"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' && {command}";
         if (Sandboxed)
         {
-            var isolateNet = Mode == "linux";
+            // Installing and building need the registry; everything else (the app, the terminal, scenarios) stays off the network.
+            var isolateNet = Mode == "linux" && !(rc.InstallNetwork && command != "bash .prq/start.sh");
             if (isolateNet && !NetNsAvailable.Value)
                 throw new InvalidOperationException("Runner:Sandbox=linux needs network namespaces (unshare -n), which this host does not allow. Use Runner:Sandbox=linux-uid.");
             psi.FileName = isolateNet ? "unshare" : "setpriv";
