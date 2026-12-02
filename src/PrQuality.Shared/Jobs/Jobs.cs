@@ -131,8 +131,8 @@ WHERE ""Id""={id} AND ""LeaseToken""={token}", ct) == 1;
 ""Status""=CASE WHEN ""Status"" IN ('Queued','Waiting') THEN 'Cancelled' ELSE ""Status"" END, ""UpdatedAt""={clock.UtcNow}
 WHERE ""GroupKey""={groupKey} AND ""Status"" IN ('Queued','Waiting','Running') AND ""IdempotencyKey"" <> {exceptIdempotencyKey ?? ""}", ct);
 
-    public async Task MarkCancelledAsync(Guid id, CancellationToken ct) =>
-        await db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE jobs.jobs SET ""Status""='Cancelled', ""LeaseToken""=NULL, ""LeaseUntil""=NULL, ""UpdatedAt""={clock.UtcNow} WHERE ""Id""={id}", ct);
+    public async Task MarkCancelledAsync(Guid id, Guid token, CancellationToken ct) =>
+        await db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE jobs.jobs SET ""Status""='Cancelled', ""LeaseToken""=NULL, ""LeaseUntil""=NULL, ""UpdatedAt""={clock.UtcNow} WHERE ""Id""={id} AND ""LeaseToken""={token} AND ""Status""='Running'", ct);
 
     public Task<Job?> GetAsync(Guid id, CancellationToken ct) => db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.Id == id, ct);
 
@@ -262,7 +262,7 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
             case JobOutcome.WaitUntil w: await queue.WaitAsync(job.Id, token, w.Until, w.Reason, CancellationToken.None); break;
             case JobOutcome.Retry r: await queue.FailAsync(job.Id, token, r.Error, true, CancellationToken.None); break;
             case JobOutcome.Fail f: await queue.FailAsync(job.Id, token, f.Error, false, CancellationToken.None); break;
-            case JobOutcome.Cancelled: await queue.MarkCancelledAsync(job.Id, CancellationToken.None); break;
+            case JobOutcome.Cancelled: await queue.MarkCancelledAsync(job.Id, token, CancellationToken.None); break;
         }
     }
 }
