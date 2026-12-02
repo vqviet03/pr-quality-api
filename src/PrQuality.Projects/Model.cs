@@ -25,6 +25,8 @@ public sealed class Repository
     public int ScanHour { get; set; } = 2;
     public int ScanWeekday { get; set; } = 1;
     public string ScanTimeZone { get; set; } = "Asia/Ho_Chi_Minh";
+    /// <summary>Default <see cref="ScanOptions"/> (used by scheduled scans and pre-filled before a manual one).</summary>
+    public string ScanOptionsJson { get; set; } = "{}";
     public string FullName => $"{Owner}/{Name}";
 }
 

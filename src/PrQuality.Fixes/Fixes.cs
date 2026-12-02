@@ -57,10 +57,11 @@ public sealed class FixProposeHandler(FixesDbContext db, ReviewDbContext review,
             await svc.FillProposalAsync(s, f, repo, pr, ctx.CancellationToken);
             return new JobOutcome.Done(new { s.Id });
         }
-        catch (Exception ex) when (ex is TransientAiException or AppException && ctx.Job.Attempt >= ctx.Job.MaxAttempts)
+        catch (Exception ex) when (ex is not OperationCanceledException && (ctx.Job.Attempt >= ctx.Job.MaxAttempts || ex is not (TransientAiException or AppException)))
         {
-            log.LogWarning("Fix proposal {Solution} failed: {Error}", s.Id, ex.Message);
-            s.Status = "ProposalFailed"; s.Rationale = ex.Message;
+            // Any failure on the last attempt (or an unexpected one) ends the proposal, so it never stays "proposing"; it can be retried.
+            log.LogWarning(ex, "Fix proposal {Solution} failed", s.Id);
+            s.Status = "ProposalFailed"; s.Rationale = ex is TransientAiException or AppException ? ex.Message : "Đề xuất bị lỗi khi chạy. Bấm thử lại.";
             await db.SaveChangesAsync(CancellationToken.None);
             return new JobOutcome.Fail(ex.Message);
         }
@@ -181,6 +182,22 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
         return text;
     }
 
+    /// <summary>A proposal still "proposing" after 15 minutes was interrupted (its job ended without updating it): show it as failed, with retry.</summary>
+    public static async Task EndStaleProposalsAsync(FixesDbContext db, Guid findingId, DateTimeOffset now)
+    {
+        var cutoff = now.AddMinutes(-15);
+        await db.Solutions.Where(x => x.FindingId == findingId && x.Status == "Proposing" && x.CreatedAt < cutoff)
+            .ExecuteUpdateAsync(u => u.SetProperty(x => x.Status, "ProposalFailed").SetProperty(x => x.Rationale, "Đề xuất bị gián đoạn. Bấm thử lại."));
+    }
+
+    /// <summary>Runs the proposal of a failed option again.</summary>
+    public async Task RetryAsync(Solution s, CancellationToken ct)
+    {
+        s.Status = "Proposing"; s.Rationale = "";
+        await db.SaveChangesAsync(ct);
+        await jobs.EnqueueAsync(s.OrgId, FixProposeHandler.JobKind, new FixProposePayload { SolutionId = s.Id }, $"fix-propose:{s.Id}:{clock.UtcNow:yyyyMMddHHmmss}", $"fix:{s.Id}", maxAttempts: 2, ct: ct);
+    }
+
     public Draft AddDraft(Solution s, string baseSha, List<FileChange> changes, string origin)
     {
         // A solution only ever touches its own repository.
@@ -285,6 +302,7 @@ public static class FixesEndpoints
                 try { await svc.StartProposalAsync(f, a.Repo, pr, null, Guid.Empty, default); }
                 catch (DbUpdateException) { db.ChangeTracker.Clear(); }
             }
+            await FixService.EndStaleProposalsAsync(db, id, DateTimeOffset.UtcNow);
             var sols = await db.Solutions.AsNoTracking().Where(s => s.FindingId == id).OrderBy(s => s.Label).ToListAsync();
             var ids = sols.Select(s => s.Id).ToList();
             var drafts = await db.Drafts.AsNoTracking().Where(d => ids.Contains(d.SolutionId)).ToListAsync();
@@ -365,6 +383,16 @@ public static class FixesEndpoints
             db.Comments.Add(c);
             await db.SaveChangesAsync();
             return Ok(new { c.Id, c.CreatedAt });
+        });
+
+        // A proposal that failed (or was interrupted) can be run again.
+        g.MapPost("/solutions/{id:guid}/retry", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, FixService svc, IAuditSink audit) =>
+        {
+            var (s, f, _, a) = await Load(id, db, review, projects, auth, RepoAction.AiEdit);
+            if (s.Status != "ProposalFailed") throw AppException.Conflict("not_failed", "Chỉ thử lại được đề xuất đã thất bại.");
+            await svc.RetryAsync(s, default);
+            await audit.WriteAsync("solution.retried", "solution", id.ToString(), new { s.Label, f.Code }, a.Repo.Id);
+            return Results.Json(new { data = new { s.Id, s.Status } }, statusCode: StatusCodes.Status202Accepted);
         });
 
         // A developer takes the AI suggestion (or another option) forward; only accepted options can be written to Git.
