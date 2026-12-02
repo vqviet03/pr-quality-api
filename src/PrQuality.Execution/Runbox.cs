@@ -215,6 +215,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         var repo = await sp.GetRequiredService<ProjectsDbContext>().Repos.AsNoTracking().FirstAsync(r => r.Id == session.RepoId);
         // A draft or an edited workspace is the session's own code: its failures never mark the repository's environment.
         var draft = session.SolutionId is not null || session.WorkspaceVersion > 1;
+        using var subject = AgentSubject.Use($"runbox:{sessionId}");
         var outcome = await sp.GetRequiredService<RunboxEnvRunner>().RunAsync(repo, st.Workspace, st.Config, st.Files, session.OwnerUserId,
             (type, payload) => events.AppendAsync(sessionId, Channels.Env, type, payload),
             (source, stream, line) => events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream, text = line, source }),
@@ -244,6 +245,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             var changed = await sp.GetRequiredService<AccessDbContextAccessor>().PullFilesAsync(repo, pr.Number, sp.GetServices<PrQuality.Projects.Git.IGitHost>(), CancellationToken.None);
             var st = live.Sessions.GetValueOrDefault(sessionId);
             var content = changed.Where(p => st?.Files.ContainsKey(p) == true).Take(8).ToDictionary(p => p, p => st!.Files[p].Length > 4000 ? st.Files[p][..4000] : st.Files[p]);
+            using var guideSubject = AgentSubject.Use($"runbox:{s.Id}");
             var targets = await sp.GetRequiredService<RunboxEnvAgent>().GuideAsync(s.OrgId, s.RepoId, new EnvGuideContext(RunboxProfiles.Public(st?.Config ?? new RuntimeConfig()), pr.Title, pr.Body, changed, content), CancellationToken.None);
             s.GuideJson = Json.Serialize(new RunboxGuide { Status = "ready", Targets = targets, CreatedAt = clock.UtcNow });
             await db.SaveChangesAsync();

@@ -38,6 +38,7 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
         var p = ctx.Payload<AgentAnswerPayload>();
         var msg = await db.Messages.FirstOrDefaultAsync(m => m.Id == p.MessageId, ctx.CancellationToken);
         if (msg is null || msg.Status != "answering") return new JobOutcome.Done(null);
+        using var subject = AgentSubject.Use(p.FindingId is { } sf ? $"finding:{sf}" : $"ask:{msg.Id}");
         var (system, user, context, sources, options, reads) = p.FindingId is { } fid ? await ForFinding(fid, p.Question, ctx.CancellationToken) : await ForProjects(p.RepoIds, p.Question, ctx.CancellationToken);
         var stream = new MarkerStream(Marker, t => { feed.Publish(new TextDelta(msg.UserId, msg.Id.ToString(), t)); return Task.CompletedTask; });
         try

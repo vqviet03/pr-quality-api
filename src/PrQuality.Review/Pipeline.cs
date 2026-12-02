@@ -137,6 +137,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         // The job row is committed before the run row (separate module stores): wait briefly instead of failing.
         if (run is null) return clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(1) ? new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(1), "awaiting_record") : new JobOutcome.Fail("review run missing");
         var pr = await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == run.PrId, ct);
+        using var subject = AgentSubject.Use($"review_run:{run.Id}");
         if (run.Status is "Stale" or "Cancelled" || ctx.Job.CancelRequested) return new JobOutcome.Cancelled();
         // Queued (or waiting) before the pull request was merged or closed: do not pay for a review of it now. A manual run still goes ahead.
         if (run.Trigger != "manual" && pr.State != "open")

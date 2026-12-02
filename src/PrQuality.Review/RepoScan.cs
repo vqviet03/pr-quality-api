@@ -54,6 +54,7 @@ public sealed class RepoScanHandler(ReviewDbContext db, ProjectsDbContext projec
             Actor = p.Actor, JobId = ctx.Job.Id, Status = "Reviewing", StatusDetail = "Đang quét toàn bộ repository", CreatedAt = clock.UtcNow, StartedAt = clock.UtcNow,
         };
         db.Runs.Add(run);
+        using var subject = AgentSubject.Use($"review_run:{run.Id}");
         await db.SaveChangesAsync(ct);
         try
         {
