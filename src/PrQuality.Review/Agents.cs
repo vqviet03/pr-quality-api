@@ -37,6 +37,10 @@ public sealed record PlannerContext(List<(string Code, string Text, string Statu
     /// <summary>Whether the planner may write tests of its own (the project can run on the runner).</summary>
     public bool Generate { get; init; }
     public string DefaultRoute { get; init; } = "/";
+    /// <summary>Findings the planner may write a reproduction test for.</summary>
+    public List<(string Code, string Title, string? Path)> Findings { get; init; } = [];
+    /// <summary>Whether screenshots of the touched screens are wanted (tests with code PAGE).</summary>
+    public bool Pages { get; init; }
 }
 public sealed record PlanItem(string Code, List<Guid> ScenarioIds, string? Note);
 /// <summary>A test the planner wrote for a criterion no configured scenario covers.</summary>
@@ -181,6 +185,16 @@ public sealed class PlannerFixture : IFixtureResponder
             if (ids.Count == 0 && c.Generate && Write(r.Code, r.Text, c.DefaultRoute) is { } g) { generated.Add(g); return new PlanItem(r.Code, ids, null); }
             return new PlanItem(r.Code, ids, ids.Count > 0 ? null : $"Chưa có kịch bản kiểm thử cho \"{r.Text}\". Cần thêm kịch bản hoặc kiểm tra thủ công.");
         }).ToList();
+        if (c.Generate)
+        {
+            // Offline stand-in: a debug log shows in the browser console of the default page; screenshots of the default page on desktop and phone.
+            foreach (var f in c.Findings.Where(f => f.Title.StartsWith("Log debug", StringComparison.OrdinalIgnoreCase)))
+                generated.Add(new GeneratedTest(f.Code, $"Không có log debug trên {c.DefaultRoute}", "playwright", c.DefaultRoute, [1280, 800],
+                    System.Text.Json.JsonSerializer.SerializeToElement(new object[] { new { action = "expectNoConsole", name = "Không có log debug" } }), null, null, null, null, null, null, null, null));
+            if (c.Pages)
+                foreach (var vp in new[] { new[] { 1280, 800 }, [390, 844] })
+                    generated.Add(new GeneratedTest(GeneratedTests.Page, $"Trang {c.DefaultRoute} · {vp[0]}px", "playwright", c.DefaultRoute, vp, null, null, null, null, null, null, null, null, null));
+        }
         return new PlannerOutput(plan) { Generated = generated };
     }
 

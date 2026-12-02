@@ -117,6 +117,17 @@ App__WebhookBaseUrl=https://api-cqe.eeslern.com
 - **IP của VM:** trình duyệt không bao giờ gọi thẳng VM. Tuy vậy bản ghi `api-cqe` vẫn công khai IP. Muốn ẩn hẳn IP, xem ghi chú Cloudflare ở trên.
 - **Gói Hobby:** Vercel chỉ cho phép dùng gói Hobby cho mục đích phi thương mại. Dùng trong công ty thì cần gói Pro.
 
+## Lưu file trên Neon Object Storage (tùy chọn)
+
+Ảnh chụp màn hình, trace và log của các lượt chạy thử mặc định nằm trên ổ đĩa VM (`Storage__Provider=local`). Muốn lưu trên Neon:
+
+1. **Project ở vùng có Object Storage.** Neon chỉ hỗ trợ `aws-us-east-1`, `aws-us-east-2`, `aws-eu-central-1`, `aws-ap-southeast-1`. Các project `prq-*` hiện ở `aws-us-west-2` nên cần một project riêng cho file, ví dụ `prq-storage` ở `aws-us-east-2` (gần VM nhất trong các vùng hỗ trợ). Project này không cần database.
+2. **Bucket private**, ví dụ `prq-artifacts` (Neon Console → Storage, hoặc `neon buckets create prq-artifacts`).
+3. **Credential** có quyền `storage:read` và `storage:write` (Neon Console → Connect → Storage, hoặc `neon credentials create --scope storage:read --scope storage:write`). Secret chỉ hiện một lần.
+4. Thêm vào `PRQ_ENV_FILE` các dòng `Storage__Provider=s3` và `Storage__S3__*` như trong [`deploy/vm/env.example`](../deploy/vm/env.example), rồi deploy lại.
+
+File cũ trên ổ VM không được chuyển sang; chúng hết hạn theo chính sách lưu ở **Quản trị → Lưu bằng chứng**.
+
 ## 4. Cấu hình trên GitHub
 
 `pr-quality-api` → **Settings → Secrets and variables → Actions**:

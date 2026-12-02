@@ -63,6 +63,8 @@ public sealed class RepoScanHandler(ReviewDbContext db, ProjectsDbContext projec
             run.Summary = $"Quét {repo.FullName}@{head[..7]}: {findings.Count} vấn đề tiềm ẩn.";
             await db.SaveChangesAsync(CancellationToken.None);
             foreach (var l in listeners) await l.OnScanFindingsAsync(scan, repo, findings, CancellationToken.None);
+            // Then run the project on its mock data to reproduce the findings and capture the main screens.
+            await jobs.EnqueueAsync(repo.OrgId, VerifyFindingsHandler.JobKind, new VerifyFindingsPayload { ReviewRunId = run.Id }, $"{VerifyFindingsHandler.JobKind}:{run.Id}", null, ct: CancellationToken.None);
             return new JobOutcome.Done(new { run.Id, findings = findings.Count });
         }
         catch (AppException ex) when (ex.Code == "quota_exceeded")

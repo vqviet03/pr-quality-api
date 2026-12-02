@@ -1,0 +1,114 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using PrQuality.AI;
+using PrQuality.Execution;
+using PrQuality.Projects;
+using PrQuality.Projects.Code;
+using PrQuality.Runner;
+using PrQuality.Shared;
+using PrQuality.Shared.Jobs;
+
+namespace PrQuality.Review;
+
+/// <summary>A screenshot set of one screen a review touched (desktop or phone), with the run's evidence ids.</summary>
+public sealed record ReviewScreen(string Name, string Status, List<Guid> EvidenceIds);
+
+/// <summary>
+/// Running the project to check findings: the repository's Runbox environment (install, start, mocks) must exist. When it
+/// does not, its setup is started once (the AI sets it up, as for a first Runbox) so the next check can run.
+/// </summary>
+public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnvironments envs, JobQueue jobs)
+{
+    public enum State { Ready, Pending, Unavailable }
+
+    public async Task<(State State, RuntimeConfig Rc, string? Reason)> EnvironmentAsync(Repository repo, string sha, Guid? by, CancellationToken ct)
+    {
+        var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id && r.Enabled, ct);
+        var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+        var env = await envs.GetAsync(repo, ct);
+        if (env.Status == "setting_up") return (State.Pending, rc, "Đang thiết lập môi trường chạy thử của repository.");
+        if (RunboxProfiles.IsConfigured(profile?.ConfigJson)) return (State.Ready, rc, null);
+        if (env.Status is "failed" or "code_error")
+            return (State.Unavailable, rc, "Môi trường chạy thử của repository chưa thiết lập được; xem trang Môi trường Runbox của dự án.");
+        await jobs.EnqueueAsync(repo.OrgId, RunboxSetupHandler.JobKind, new RunboxSetupPayload { RepoId = repo.Id, RequestedBy = by, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repo.Id}:auto:{sha}", null, null, 1, ct);
+        return (State.Pending, rc, "Repository chưa có môi trường chạy thử: AI đang thiết lập (cài đặt, lệnh chạy, mock).");
+    }
+
+    /// <summary>Instructions for the tests that reproduce findings and the screenshots of the touched screens.</summary>
+    public static string Prompt(IReadOnlyList<Finding> findings, bool pages) =>
+        (findings.Count == 0 ? "" :
+            "\nFindings to check by running the app on its mock data (write at most one test each, with code = the finding code, only for ones visible at runtime: " +
+            "a screen, an API response or a program's output). The test checks the correct behaviour, so it fails while the problem is there:\n" +
+            string.Join("\n", findings.Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title} — {f.Summary}"))) +
+        (pages ? "\nAlso write up to 3 tests with code PAGE, kind playwright and no steps, opening the screens this code affects (route; viewport [1280,800] or [390,844]), " +
+                 "so reviewers get screenshots. Write none if the project has no screens." : "");
+
+    /// <summary>Open findings worth reproducing: ones the reviewer reported, at a place in the code.</summary>
+    public static List<Finding> Reproducible(IEnumerable<Finding> findings) =>
+        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category != "duplication").Take(8).ToList();
+}
+
+public sealed class VerifyFindingsPayload { public Guid ReviewRunId { get; set; } }
+
+/// <summary>
+/// After a repository scan: runs the project on its mock data to reproduce the findings and capture the main screens. Waits for
+/// the repository's environment while the AI sets it up (at most Review:EnvironmentWaitMinutes).
+/// </summary>
+public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext projects, FindingVerification verification, AgentRunner agents, RepoCode code,
+    RunService runs, IConfiguration config, IClock clock, ILogger<VerifyFindingsHandler> log) : IJobHandler
+{
+    public const string JobKind = "review.verify_findings";
+    public string Kind => JobKind;
+
+    public async Task<JobOutcome> HandleAsync(JobContext ctx)
+    {
+        var ct = ctx.CancellationToken;
+        var run = await db.Runs.FirstOrDefaultAsync(r => r.Id == ctx.Payload<VerifyFindingsPayload>().ReviewRunId, ct);
+        if (run is null) return new JobOutcome.Done(new { skipped = "run_missing" });
+        using var subject = AgentSubject.Use($"review_run:{run.Id}");
+        var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == run.RepoId, ct);
+        var entry = await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == run.PrId, ct);
+        var (state, rc, reason) = await verification.EnvironmentAsync(repo, run.HeadSha, null, ct);
+        if (state == FindingVerification.State.Pending && clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(config.GetValue("Review:EnvironmentWaitMinutes", 20)))
+        {
+            run.StatusDetail = reason;
+            await db.SaveChangesAsync(ct);
+            return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(30), "waiting_environment");
+        }
+        if (state != FindingVerification.State.Ready)
+        {
+            run.StatusDetail = $"Chưa chạy thử được: {reason}";
+            await db.SaveChangesAsync(ct);
+            return new JobOutcome.Done(new { skipped = "environment" });
+        }
+        var findings = FindingVerification.Reproducible(await db.Findings.Where(f => f.ReviewRunId == run.Id).OrderBy(f => f.Code).ToListAsync(ct));
+        var tools = await code.ToolsAsync(repo, run.HeadSha, null, ct);
+        const int toolCalls = 6;
+        var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
+            $"Write tests that run the project on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, " +
+            $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}. " +
+            "Return JSON {plan:[], generated:[{code,name,kind,route,viewport,steps,method,path,body,expectStatus,command,stdin,expectOutput,mocks}]}; " +
+            "kind playwright (route, viewport, steps of click|fill|expectText|expectVisibleInViewport|expectNoConsole|wait; a screenshot is always taken), http (method, path, body, expectStatus) " +
+            "or command (command, stdin, expectOutput). Read the code first to use real selectors, routes and commands." + FindingVerification.Prompt(findings, true) + RepoTools.Hint(toolCalls),
+            $"Repository {repo.FullName} at {run.HeadSha[..7]} ({entry.HeadBranch}).",
+            new PlannerContext([], []) { Generate = true, DefaultRoute = rc.DefaultRoute, Findings = findings.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = true },
+            [$"findings:{run.Id}"], ct, options: new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls));
+        await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
+        var output = AgentRunner.ParseJson<PlannerOutput?>(res.Text, null) ?? new PlannerOutput([]);
+        var generated = GeneratedTests.Clean(output.Generated, findings.Select(f => f.Code).Append(GeneratedTests.Page).ToHashSet(), rc);
+        run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId));
+        if (generated.Count == 0)
+        {
+            run.StatusDetail = "Không có phát hiện nào chạy thử được.";
+            await db.SaveChangesAsync(ct);
+            return new JobOutcome.Done(new { generated = 0 });
+        }
+        var vr = await runs.CreateAsync(repo, entry, run.HeadSha, run.HeadSha[..7], [], "scan", run.Id, null, null, ct, generated: generated);
+        run.VerificationRunId = vr.Id;
+        run.StatusDetail = $"Đang chạy thử {generated.Count} kịch bản trên dữ liệu mock";
+        await db.SaveChangesAsync(ct);
+        log.LogInformation("Scan {Run}: {Count} checks queued", run.Id, generated.Count);
+        return new JobOutcome.Done(new { generated = generated.Count, verificationRun = vr.Id });
+    }
+}
