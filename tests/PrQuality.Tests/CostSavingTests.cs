@@ -67,4 +67,16 @@ public class CostSavingTests(ApiFactory f) : IClassFixture<ApiFactory>
         var outcome = await scope.ServiceProvider.GetRequiredService<WebhookProcessor>().EvaluateAndQueueAsync(repo, pr, evt, "test", [], null, null, default);
         Assert.Equal(expected, outcome);
     }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("short")]
+    [InlineData("Một câu trả lời dài hơn một trăm hai mươi ký tự để kiểm tra việc chia đoạn ở khoảng trắng, không cắt ngang giữa một từ nào cả, kể cả khi có\nxuống dòng ở giữa.")]
+    public void Answers_with_tools_are_handed_over_in_pieces_that_join_back_exactly(string text)
+    {
+        var pieces = PrQuality.AI.AgentRunner.Pieces(text).ToList();
+        Assert.Equal(text, string.Concat(pieces));
+        Assert.All(pieces, p => Assert.InRange(p.Length, 1, 120));
+        if (text.Length > 120) Assert.True(pieces.Count > 1);
+    }
 }

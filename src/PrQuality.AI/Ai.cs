@@ -409,9 +409,18 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                     } : null,
                     MaxToolCalls = Math.Min(options?.MaxToolCalls ?? 0, role.MaxToolCalls),
                 };
-                var res = onText is null
+                // Streaming has no tool loop in any provider (it used to drop the tools, so a streamed chat could not read code).
+                // With tools, the answer is computed with them and then handed to the reader in one piece.
+                var useTools = request.Tools.Count > 0 && request.OnTool is not null && request.MaxToolCalls > 0;
+                var res = onText is null || useTools
                     ? await impl.CompleteAsync(cfg, request, timeout.Token)
                     : await impl.StreamAsync(cfg, request, async t => { streamed = true; await onText(t); }, timeout.Token);
+                if (onText is not null && useTools)
+                {
+                    // Handed over in short pieces, as a stream would, so readers that render progressively keep working.
+                    streamed = true;
+                    foreach (var piece in Pieces(res.Text)) await onText(piece);
+                }
                 run.InputTokens = res.InputTokens; run.OutputTokens = res.OutputTokens;
                 run.CacheWriteTokens = res.CacheWriteTokens; run.CacheReadTokens = res.CacheReadTokens;
                 // Priced by the model this call actually used (task models can differ from the provider's default).
@@ -433,6 +442,18 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
             }
         }
         throw new TransientAiException($"Tất cả nhà cung cấp đủ điều kiện đều lỗi cho vai trò {role.Name}.");
+    }
+
+    /// <summary>Splits text into pieces of about 120 characters, at a space or line break when there is one.</summary>
+    public static IEnumerable<string> Pieces(string text, int size = 120)
+    {
+        for (var i = 0; i < text.Length;)
+        {
+            var end = Math.Min(text.Length, i + size);
+            if (end < text.Length && text.LastIndexOfAny([' ', '\n'], end - 1, end - i) is var cut and > 0 && cut > i) end = cut + 1;
+            yield return text[i..end];
+            i = end;
+        }
     }
 
     /// <summary>Extracts the first JSON object/array from model text (models may wrap JSON in prose or fences).</summary>
