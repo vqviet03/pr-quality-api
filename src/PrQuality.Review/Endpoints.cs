@@ -19,6 +19,21 @@ namespace PrQuality.Review;
 public static class ReviewEndpoints
 {
     private static object Ok(object? data) => new { data };
+
+    /// <summary>
+    /// What the next full scan of the default branch would read: source files in scope, those changed since they were last read
+    /// (only these go to the model), and a rough token count for them (about 10 tokens a line).
+    /// </summary>
+    private static async Task<object> EstimateAsync(Projects.Repository repo, ProjectsDbContext projects, ReviewDbContext db, ScanOptions options)
+    {
+        var paths = options.Paths ?? [];
+        var files = (await projects.CodeFiles.AsNoTracking().Where(f => f.RepoId == repo.Id).ToListAsync())
+            .Where(f => !Projects.Code.CodeFiles.IsTest(f.Path) && (paths.Length == 0 || paths.Any(x => f.Path == x || f.Path.StartsWith(x.TrimEnd('/') + "/")))).ToList();
+        var scope = $"{options.Branch ?? repo.DefaultBranch}|{string.Join(",", options.Focus!.Order())}";
+        var read = await db.ScanFiles.AsNoTracking().Where(x => x.RepoId == repo.Id).ToDictionaryAsync(x => x.Path, x => (x.ContentHash, x.ScopeKey));
+        var changed = files.Where(f => !(read.TryGetValue(f.Path, out var r) && r.ScopeKey == scope && r.ContentHash == f.BlobSha && f.BlobSha.Length > 0)).ToList();
+        return new { files = files.Count, changedFiles = changed.Count, approxTokens = changed.Sum(f => (long)Math.Max(f.Lines, 1) * 10) };
+    }
     private static readonly string[] SeverityOrder = ["critical", "high", "medium", "low", "info"];
 
     /// <summary>Saves the question and an empty reply marked "answering", then queues the agent.answer job.</summary>
@@ -189,7 +204,7 @@ public static class ReviewEndpoints
 
         // Scan the whole repository again (also done once when the project is added).
         // Full repository scan: last run, findings, next scheduled run and the schedule (repository admins change it).
-        g.MapGet("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db, IClock clock) =>
+        g.MapGet("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db, IClock clock, IConfiguration config) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
             var scan = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.RepoId == id && p.Kind == "repo_scan");
@@ -202,7 +217,9 @@ public static class ReviewEndpoints
                 settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
                 options = ScanOptions.For(a.Repo, null), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
                 nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
-                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt }),
+                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, r.VerificationDetail, r.VerificationRunId }),
+                estimate = await EstimateAsync(a.Repo, projects, db, ScanOptions.For(a.Repo, null)),
+                defaultMaxCostUsd = config.GetValue("RepoScan:MaxCostUsd", 1.0m),
                 findings = SeverityOrder.ToDictionary(x => x, x => counts.GetValueOrDefault(x)),
             });
         });

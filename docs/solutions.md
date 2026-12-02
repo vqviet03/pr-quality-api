@@ -42,10 +42,23 @@ file) with an explanation (summary, condition, impact). Findings in files outsid
 When a project is added (and on request: project page **Scan the whole repository**, or **Scan repository again** on the
 scan entry), the default branch is scanned for potential issues without a pull request.
 
-- Results live on the repository's scan entry (`kind = repo_scan`, number 0, shown as "Full repository scan" in the PR
-  list). Findings are numbered `S-01`…; findings, solutions, discussion and Runbox work as for a pull request.
-- Tokens stay bounded: the repository summary is the cached prefix, the prompt lists file paths only (200 largest source
-  files), and the model reads code with at most `RepoScan:ToolCalls` (default 12) tool calls. At most 15 findings.
+- Results live on the repository's scan entry (`kind = repo_scan`, number 0). Findings are numbered `S-01`…; a code is
+  never reused, so it always means the same problem across scans.
+- **Full scan** (default): every production source file in scope is read (tests, vendored and generated code are left out),
+  in batches the model reads whole (`RepoScan:BatchChars`, default 48 000 characters; a file longer than
+  `RepoScan:FileChars`, default 40 000, is cut and the model may read the rest with up to `RepoScan:BatchToolCalls`, default 3,
+  tool calls). At most 8 findings a batch.
+- **Only what changed is read again**: each file read is recorded with its content hash, branch and focus areas
+  (`review.scan_files`). The next full scan carries the findings of unchanged files (codes and statuses kept) without a
+  model call, and reads only new or changed files. The scan page shows the estimate before a scan: files in scope, files to
+  read, about how many tokens.
+- **Progress and limits**: the run shows "read X/Y files" while it works and keeps it (`FilesTotal`, `FilesRead`,
+  `FilesUnchanged`). Progress is saved after every batch, so a retried job continues where it stopped. A scan stops at its
+  cost limit (`maxCostUsd` in the options, 0.05–100 USD; default `RepoScan:MaxCostUsd`, 1 USD) and says how far it got; the
+  next scan continues with the files not read yet.
+- **Quick scan**: the model sees the 200 largest files and reads a few of them itself (`RepoScan:ToolCalls`, default 8);
+  cheap, but only part of the repository. At most 10 findings.
+- Scans run in the worker's long-job lane (`Worker:SlowKinds`), so reviews never wait for them.
 - The AI proposes solutions for the most severe findings (`RepoScan:MaxProposals`, default 5; info findings are skipped).
 - A scan solution never commits straight to the default branch: only **new branch and PR** is offered.
 - The scan entry follows pushes to the default branch, so drafts made on an older commit ask to be checked again.
@@ -107,7 +120,9 @@ Before a scan (button **Scan now**, or saved as the default used by scheduled sc
 - **Branch** (default branch when empty; another branch is listed from its Git tree).
 - **Paths**: folders or files to cover (whole repository when empty).
 - **Focus** (code): bugs, security, performance, error handling, duplication, leftover debug code, maintainability.
-- **Depth**: quick (100 files listed, 4 tool calls, 8 findings), standard (200, 12, 15), deep (400, 12, 25).
+- **Depth**: full (every source file, in batches; only changed files are read again) or quick (a sample of the largest files).
+  Saved options from before (standard, deep) mean full.
+- **Cost limit** of one scan (USD).
 
 Only the code scan waits for the code index. Closed or merged pull requests the app never saw (e.g. older than the
 project) are not imported from webhooks.

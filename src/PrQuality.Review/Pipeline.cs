@@ -150,6 +150,13 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
                 if (result.Status == "failed") f.Verification = "verified";
             }
             review.ScreensJson = Json.Serialize(screens);
+            if (review.Trigger == "repo_scan")
+            {
+                var mine = generatedTests.Where(g => g.Code != GeneratedTests.Page).Select(g => results.FirstOrDefault(r => r.ScenarioId == g.Id)).Where(r => r is not null).ToList();
+                review.VerificationDetail = run.Status is "Succeeded" or "Failed" || results.Count > 0
+                    ? $"Đã chạy thử trên dữ liệu mock: {mine.Count(r => r!.Status == "failed")} phát hiện tái hiện được, {mine.Count(r => r!.Status == "passed")} không thấy lỗi, {screens.Count} màn hình đã chụp."
+                    : $"Chạy thử không xong ({run.Status}).";
+            }
         }
         await db.SaveChangesAsync(ct);
         if (review.JobId is { } jid)

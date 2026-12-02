@@ -182,9 +182,9 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
     {
         var lease = TimeSpan.FromSeconds(config.GetValue("Worker:LeaseSeconds", 60));
         var parallel = config.GetValue("Worker:Parallelism", 2);
-        // Jobs that run the app (seconds to minutes waiting on the runner) get their own slots, so reviews, scans and
-        // chat answers never queue behind them.
-        var slowKinds = config.GetSection("Worker:SlowKinds").Get<string[]>() is { Length: > 0 } k ? k : ["run.verify", "runbox.setup"];
+        // Long jobs (running the app on the runner, reading a whole repository) get their own slots, so reviews and chat
+        // answers never queue behind them.
+        var slowKinds = config.GetSection("Worker:SlowKinds").Get<string[]>() is { Length: > 0 } k ? k : ["run.verify", "runbox.setup", "repo.scan"];
         var slowParallel = config.GetValue("Worker:SlowParallelism", 2);
         var slow = new List<Task>();
         // While the queue is idle the worker sleeps until the next due job (at most IdlePollSeconds) instead of polling,

@@ -14,7 +14,7 @@ public sealed class ScanOptionsTests(ApiFactory f) : IClassFixture<ApiFactory>
         var url = $"/v1/repos/{Api.DemoSeed.RepoId}";
         var before = await owner.GetData($"{url}/scan");
         Assert.Contains("debug_leftovers", before.GetProperty("focusAreas").EnumerateArray().Select(x => x.GetString()));
-        Assert.Equal("standard", before.GetProperty("options").GetProperty("depth").GetString());
+        Assert.Equal("full", before.GetProperty("options").GetProperty("depth").GetString());
 
         Assert.Equal("branch_not_found", await (await owner.Post($"{url}/scan", new { options = new { branch = "khong-co" } })).ErrorCode());
         Assert.Equal("invalid_branch", await (await owner.Post($"{url}/scan", new { options = new { branch = "../x" } })).ErrorCode());
