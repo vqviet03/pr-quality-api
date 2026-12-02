@@ -72,3 +72,12 @@ Each repository's Git admins manage access on the project page, tab **Access** (
 - **Ceiling**: a role never exceeds the Git permission. Git read: read, comment and ask AI only; configure and manage
   access need Git admin. Git admins can always manage access, so nobody is locked out.
 - Every change is audited (`repo_role.*`, `repo_group.*`, `repo_roles.assigned`).
+
+## Scheduled scans and the PR list (update)
+
+- The project's **Scan** tab (`GET /v1/repos/{id}/scan`) shows the latest findings, past scans and the next automatic scan.
+  Repository admins press **Scan now** or set a schedule (`PUT /v1/repos/{id}/scan-settings`): manual (default), daily or
+  weekly, at an hour in a time zone (default Asia/Ho_Chi_Minh). A scan queued for an old schedule is skipped.
+- The scan entry is no longer in the PR list. Not tracked only stops automatic reviews: the PR stays listed, with a
+  tracking filter (all / tracked / not tracked).
+- Severity and verification from the AI are normalised before saving (unknown verification becomes `hypothesis`).
