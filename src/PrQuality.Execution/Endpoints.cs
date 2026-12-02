@@ -433,7 +433,8 @@ public static class ExecutionEndpoints
         });
     }
 
-    private const string ConsoleBridge = "(function(){['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){try{parent.postMessage({prqConsole:true,level:k,text:Array.prototype.map.call(arguments,String).join(' ')},location.origin)}catch(e){}o.apply(console,arguments)}});window.addEventListener('error',function(e){try{parent.postMessage({prqConsole:true,level:'error',text:String(e.message)},location.origin)}catch(_){}})})();";
+    // Also tells the Runbox page when the person clicks, types or scrolls in the preview (activity keeps the session alive).
+    private const string ConsoleBridge = "(function(){['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){try{parent.postMessage({prqConsole:true,level:k,text:Array.prototype.map.call(arguments,String).join(' ')},location.origin)}catch(e){}o.apply(console,arguments)}});window.addEventListener('error',function(e){try{parent.postMessage({prqConsole:true,level:'error',text:String(e.message)},location.origin)}catch(_){}})})();(function(){var t=0;['pointerdown','keydown','wheel','touchstart'].forEach(function(e){addEventListener(e,function(){var n=Date.now();if(n-t>5000){t=n;try{parent.postMessage({prqActivity:true},'*')}catch(x){}}},{capture:true,passive:true})})})();";
 
     private static string PreviewNotReady(string status) =>
         $"<!doctype html><meta charset=utf-8><body style='font-family:Roboto,system-ui;display:grid;place-items:center;height:90vh;color:#506985'><div><b>Môi trường đang {(status == "Failed" ? "lỗi" : "khởi động")}…</b><p>Preview tự tải lại khi readiness đạt.</p></div><script>setTimeout(function(){{location.reload()}},2000)</script></body>";
