@@ -61,7 +61,7 @@ public sealed class FixProposeHandler(FixesDbContext db, ReviewDbContext review,
         {
             // Any failure on the last attempt (or an unexpected one) ends the proposal, so it never stays "proposing"; it can be retried.
             log.LogWarning(ex, "Fix proposal {Solution} failed", s.Id);
-            s.Status = "ProposalFailed"; s.Rationale = ex is TransientAiException or AppException ? ex.Message : "Đề xuất bị lỗi khi chạy. Bấm thử lại.";
+            s.Status = "ProposalFailed"; s.Rationale = ex is TransientAiException or AppException ? (ex.Message.Length > 4000 ? ex.Message[..4000] : ex.Message) : "Đề xuất bị lỗi khi chạy. Bấm thử lại.";
             await db.SaveChangesAsync(CancellationToken.None);
             return new JobOutcome.Fail(ex.Message);
         }
@@ -151,7 +151,8 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
         var git = AgentRunner.ParseJson<ProposalGit?>(res.Text, null)?.Git;
         s.GitJson = Json.Serialize(GitDefaults.Clean(git));
         s.Title = reply.Proposal?.Title ?? "Cần làm rõ hướng sửa";
-        s.Rationale = skipped.Count == 0 ? reply.Reply : $"{reply.Reply}\n\nKhông áp dụng được thay đổi cho: {string.Join(", ", skipped)} (đoạn cần thay không khớp đúng một chỗ trong file).";
+        var rationale = skipped.Count == 0 ? reply.Reply : $"{reply.Reply}\n\nKhông áp dụng được thay đổi cho: {string.Join(", ", skipped)} (đoạn cần thay không khớp đúng một chỗ trong file).";
+        s.Rationale = rationale.Length > 4000 ? rationale[..3999] + "…" : rationale;   // column limit: a long reply must not fail the proposal
         s.ScopeJson = Json.Serialize(changes.Select(c => c.Path));
         s.BaseSha = pr.HeadSha;
         s.Status = "Proposed";
