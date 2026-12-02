@@ -36,7 +36,7 @@ public sealed class ScanOptionsTests(ApiFactory f) : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public async Task A_pull_request_closed_before_the_app_knew_it_is_not_imported()
+    public async Task A_pull_request_closed_before_the_app_knew_it_is_listed_but_not_tracked_or_reviewed()
     {
         var (owner, _) = await Flows.Reviewed(f);
         using (var scope = f.Services.CreateScope())
@@ -52,7 +52,41 @@ public sealed class ScanOptionsTests(ApiFactory f) : IClassFixture<ApiFactory>
             await git.SaveChangesAsync();
         }
         await owner.Post("/v1/dev/fake-git/pr-event", new { serverId = Flows.Server, repo = Flows.Repo, number = 7, action = "closed" });
-        Assert.DoesNotContain((await owner.GetData("/v1/pulls?state=all")).GetProperty("items").EnumerateArray(), p => p.GetProperty("number").GetInt32() == 7);
+        var old = (await owner.GetData("/v1/pulls?state=all")).GetProperty("items").EnumerateArray().Single(p => p.GetProperty("number").GetInt32() == 7);
+        Assert.False(old.GetProperty("tracked").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, old.GetProperty("review").ValueKind);
+        // Not in the default list (open pull requests only).
+        Assert.DoesNotContain((await owner.GetData("/v1/pulls?state=open")).GetProperty("items").EnumerateArray(), p => p.GetProperty("number").GetInt32() == 7);
+    }
+
+    [Fact]
+    public async Task Sync_imports_every_pull_request_and_only_open_ones_are_tracked()
+    {
+        var (owner, _) = await Flows.Reviewed(f);
+        using (var scope = f.Services.CreateScope())
+        {
+            var git = scope.ServiceProvider.GetRequiredService<FakeGitDbContext>();
+            var repo = git.Repos.First(r => r.FullName == Flows.Repo);
+            var open = git.Pulls.First(p => p.RepoId == repo.Id);
+            foreach (var (n, state) in new[] { (21, "merged"), (22, "closed") })
+                git.Pulls.Add(new FakePull
+                {
+                    RepoId = repo.Id, Number = n, Title = $"Old {state}", AuthorLogin = open.AuthorLogin, HeadBranch = open.HeadBranch, BaseBranch = open.BaseBranch,
+                    State = state, CreatedAt = DateTimeOffset.UtcNow.AddMonths(-3), UpdatedAt = DateTimeOffset.UtcNow.AddMonths(-3),
+                });
+            await git.SaveChangesAsync();
+        }
+        var res = await (await owner.Post($"/v1/projects/{Api.DemoSeed.RepoId}/sync")).Data();
+        Assert.True(res.GetProperty("created").GetInt32() >= 2);
+        Assert.True(res.GetProperty("synced").GetInt32() > res.GetProperty("open").GetInt32());
+        var all = (await owner.GetData("/v1/pulls?state=all&pageSize=100")).GetProperty("items").EnumerateArray().ToList();
+        foreach (var n in new[] { 21, 22 })
+        {
+            var p = all.Single(x => x.GetProperty("number").GetInt32() == n);
+            Assert.False(p.GetProperty("tracked").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, p.GetProperty("review").ValueKind);
+        }
+        Assert.Equal("merged", all.Single(x => x.GetProperty("number").GetInt32() == 21).GetProperty("state").GetString());
     }
 
     [Fact]
