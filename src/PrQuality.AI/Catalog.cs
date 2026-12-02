@@ -59,11 +59,11 @@ public static class ModelCatalog
     public static readonly IReadOnlyList<ModelPreset> Presets =
     [
         new("economy", Haiku, AgentRole.All.ToDictionary(r => r.Name, _ => Haiku)),
-        new("balanced", Haiku, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? Sonnet : Haiku)),
-        new("quality", Sonnet, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? Opus : Sonnet)),
+        new("balanced", Haiku, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer || r == AgentRole.SecurityReviewer || r == AgentRole.SecurityRefuter ? Sonnet : Haiku)),
+        new("quality", Sonnet, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer || r == AgentRole.SecurityReviewer || r == AgentRole.SecurityRefuter ? Opus : Sonnet)),
         new("economy", GeminiFlashLite, AgentRole.All.ToDictionary(r => r.Name, _ => GeminiFlashLite), "gemini"),
-        new("balanced", GeminiFlashLite, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? GeminiFlash : GeminiFlashLite), "gemini"),
-        new("quality", GeminiFlash, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer ? GeminiPro : GeminiFlash), "gemini"),
+        new("balanced", GeminiFlashLite, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer || r == AgentRole.SecurityReviewer || r == AgentRole.SecurityRefuter ? GeminiFlash : GeminiFlashLite), "gemini"),
+        new("quality", GeminiFlash, AgentRole.All.ToDictionary(r => r.Name, r => r == AgentRole.Reviewer || r == AgentRole.FixProposer || r == AgentRole.SecurityReviewer || r == AgentRole.SecurityRefuter ? GeminiPro : GeminiFlash), "gemini"),
     ];
 
     /// <summary>
@@ -79,6 +79,8 @@ public static class ModelCatalog
         [AgentRole.FixProposer.Name] = new(2_000_000, 300_000),
         [AgentRole.ProjectMapper.Name] = new(2_000_000, 100_000),
         [AgentRole.RunboxEnv.Name] = new(1_500_000, 200_000),
+        [AgentRole.SecurityReviewer.Name] = new(5_000_000, 800_000),
+        [AgentRole.SecurityRefuter.Name] = new(1_500_000, 150_000),
     };
 
     /// <summary>Price of <paramref name="model"/> for a provider: its override, else the catalog, else the provider's fallback price.</summary>
