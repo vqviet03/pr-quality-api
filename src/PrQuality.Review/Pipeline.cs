@@ -1,3 +1,4 @@
+using PrQuality.Runner;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -126,7 +127,7 @@ public sealed record EvidenceRef(string Type, Guid? RunId, Guid? ScenarioId, str
 public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects, AccessDbContext access, IEnumerable<IGitHost> hosts, AgentRunner agents,
     RunService runs, ExecutionDbContext execution, IClock clock, IConfiguration config, ILogger<ReviewHandler> log,
     Projects.Git.GitTokenResolver gitTokens, IAuditSink audit, DuplicateFinder duplicates, Projects.Code.CodeIndexService codeIndex,
-    ReviewContextBuilder contextBuilder, AiDbContext ai) : IJobHandler
+    ReviewContextBuilder contextBuilder, AiDbContext ai, Projects.Code.RepoCode code) : IJobHandler
 {
     public string Kind => "review.run";
 
@@ -361,8 +362,12 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
     {
         var scenarios = await projects.Scenarios.AsNoTracking().Where(s => s.RepoId == repo.Id && s.Enabled).ToListAsync(ct);
         var reqs = await db.Requirements.Where(r => r.ReviewRunId == run.Id && r.Kind == "requirement").OrderBy(r => r.Order).ToListAsync(ct);
-        // Nothing to choose from, or every criterion already has a verdict: the planner has nothing to decide.
-        if (scenarios.Count == 0 || reqs.All(r => r.Status != CriterionStatus.Unverified))
+        // The agent may also write tests of its own and run the project on the runner, with the environment the AI set up for the repository.
+        var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id && r.Enabled, ct);
+        var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+        var generate = profile is not null && config.GetValue("Review:GenerateTests", true);
+        // Nothing to choose from or write, or every criterion already has a verdict: the planner has nothing to decide.
+        if ((scenarios.Count == 0 && !generate) || reqs.All(r => r.Status != CriterionStatus.Unverified))
         {
             foreach (var r in reqs.Where(r => r.Status == CriterionStatus.Unverified && string.IsNullOrEmpty(r.Rationale)))
                 r.Rationale = "Repository chưa bật kịch bản kiểm chứng nào nên tiêu chí này chưa được chạy thử.";
@@ -371,13 +376,35 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             await db.SaveChangesAsync(ct);
             return null;
         }
+        var tools = generate ? await code.ToolsAsync(repo, run.HeadSha, null, ct) : null;
+        const int toolCalls = 6;
+        var app = generate
+            ? $"\nThe project runs on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, viewports {Json.Serialize(rc.Viewports)}, " +
+              $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}.\n" +
+              "For each unverified criterion no scenario covers, write at most one test in generated:[{code,name,kind,...}] (6 tests at most):\n" +
+              "- kind playwright (screens): route, viewport [w,h], steps [{action:click|fill|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}] — a screenshot is always taken;\n" +
+              "- kind http (API): method, path, body (JSON), expectStatus;\n" +
+              "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
+              "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." + Projects.Code.RepoTools.Hint(toolCalls)
+            : "";
         var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
-            "Choose configured scenarios that produce evidence for each unverified criterion. Never invent scenarios; list what is missing instead. Return JSON {plan:[{code,scenarioIds,note}]}.",
+            "Choose configured scenarios that produce evidence for each unverified criterion. Never invent scenario ids; list what is missing instead. " +
+            "Return JSON {plan:[{code,scenarioIds,note}], generated:[]}." + app,
             $"Criteria:\n{string.Join("\n", reqs.Select(r => $"{r.Code} [{r.Status}]: {r.Text}"))}\nScenarios:\n{string.Join("\n", scenarios.Select(s => $"{s.Id} {s.Kind} {s.Name} tags={s.CriteriaTagsJson}"))}",
-            new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()),
-            [$"scenarios:{repo.Id}"], ct);
-        var plan = (AgentRunner.ParseJson<PlannerOutput?>(res.Text, null) ?? PlannerFixture.Plan(new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), [])))
-            .Plan.Select(p => p with { ScenarioIds = p.ScenarioIds.Where(id => scenarios.Any(s => s.Id == id)).ToList() }).ToList();
+            new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()) { Generate = generate, DefaultRoute = rc.DefaultRoute },
+            [$"scenarios:{repo.Id}"], ct,
+            options: tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls));
+        if (tools is not null) await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
+        var output = AgentRunner.ParseJson<PlannerOutput?>(res.Text, null) ?? PlannerFixture.Plan(new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), []));
+        var plan = output.Plan.Select(p => p with { ScenarioIds = p.ScenarioIds.Where(id => scenarios.Any(s => s.Id == id)).ToList() }).ToList();
+        // The agent's own tests, checked before anything runs.
+        var generated = generate ? GeneratedTests.Clean(output.Generated, reqs.Select(r => r.Code).ToHashSet(), rc) : [];
+        foreach (var g in generated)
+        {
+            var item = plan.FirstOrDefault(p => p.Code == g.Code);
+            if (item is null) plan.Add(new PlanItem(g.Code, [g.Id], null));
+            else plan[plan.IndexOf(item)] = item with { ScenarioIds = [.. item.ScenarioIds, g.Id], Note = null };
+        }
         foreach (var p in plan.Where(p => p.ScenarioIds.Count == 0 && p.Note is not null))
         {
             var r = reqs.First(x => x.Code == p.Code);
@@ -388,7 +415,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         var checks = await host.GetCheckRunsAsync(server, gref, run.HeadSha, ct);
         var toRun = new List<Guid>();
         var pendingCi = false;
-        foreach (var id in plan.SelectMany(p => p.ScenarioIds).Distinct())
+        foreach (var id in plan.SelectMany(p => p.ScenarioIds).Distinct().Where(id => generated.All(g => g.Id != id)))
         {
             var s = scenarios.First(x => x.Id == id);
             var hash = ScenarioHash(s);
@@ -416,11 +443,11 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             await db.SaveChangesAsync(ct);
             return new JobOutcome.WaitUntil(clock.UtcNow.AddMinutes(config.GetValue("Review:CiWaitMinutes", 3)), "waiting_ci");
         }
-        if (toRun.Count > 0)
+        if (toRun.Count > 0 || generated.Count > 0)
         {
-            var vr = await runs.CreateAsync(repo, pr, run.HeadSha, run.HeadSha[..7], toRun, "review", run.Id, null, null, ct);
+            var vr = await runs.CreateAsync(repo, pr, run.HeadSha, run.HeadSha[..7], toRun, "review", run.Id, null, null, ct, generated: generated);
             run.VerificationRunId = vr.Id; cp.VerificationRunId = vr.Id;
-            run.Status = "Verifying"; run.StatusDetail = $"Chạy {toRun.Count} kịch bản trên runner server";
+            run.Status = "Verifying"; run.StatusDetail = generated.Count == 0 ? $"Chạy {toRun.Count} kịch bản trên runner server" : $"Chạy {toRun.Count} kịch bản và {generated.Count} ca test agent tự viết trên runner server";
             cp.Step = "verify";
             await db.SaveChangesAsync(ct);
             return new JobOutcome.WaitUntil(clock.UtcNow.AddMinutes(2), "waiting_verification"); // lease released; run completion wakes us
@@ -493,5 +520,55 @@ public static class ReviewNoise
         if (Names.Contains(name, StringComparer.OrdinalIgnoreCase)) return true;
         if (Extensions.Any(e => name.EndsWith(e, StringComparison.OrdinalIgnoreCase))) return true;
         return Folders.Any(f => p.StartsWith(f, StringComparison.Ordinal) || p.Contains("/" + f, StringComparison.Ordinal));
+    }
+}
+
+/// <summary>Checks the tests the agent wrote before they run: known kinds and actions, paths inside the app, limits on size and count.</summary>
+public static class GeneratedTests
+{
+    private static readonly string[] Actions = ["click", "fill", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait"];
+    private static readonly string[] Methods = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+    public const int Max = 6;
+
+    public static List<GeneratedScenario> Clean(IEnumerable<GeneratedTest> tests, HashSet<string> codes, RuntimeConfig rc)
+    {
+        var list = new List<GeneratedScenario>();
+        foreach (var t in tests)
+        {
+            if (list.Count >= Max || !codes.Contains(t.Code) || string.IsNullOrWhiteSpace(t.Name)) continue;
+            var name = t.Name.Trim().Length > 120 ? t.Name.Trim()[..120] : t.Name.Trim();
+            var mocks = (t.Mocks ?? []).Where(m => rc.Mocks.Any(x => x.Id == m.Key && x.Scenarios.Any(sc => sc.Name == m.Value))).ToDictionary();
+            string? config = t.Kind switch
+            {
+                "playwright" when Route(t.Route ?? rc.DefaultRoute) is { } route => Json.Serialize(new
+                {
+                    route, viewport = t.Viewport is [var w, var h] && w is >= 240 and <= 2560 && h is >= 240 and <= 2560 ? t.Viewport : [1280, 800],
+                    steps = Steps(t.Steps),
+                }),
+                "http" when Methods.Contains((t.Method ?? "").ToUpperInvariant()) && Route(t.Path) is { } path => Json.Serialize(new
+                {
+                    method = t.Method!.ToUpperInvariant(), path, body = t.Body is { ValueKind: not System.Text.Json.JsonValueKind.Undefined and not System.Text.Json.JsonValueKind.Null } b && b.GetRawText().Length <= 20_000 ? b : (object?)null,
+                    expectStatus = t.ExpectStatus is >= 100 and <= 599 ? t.ExpectStatus : 200,
+                }),
+                "command" when !string.IsNullOrWhiteSpace(t.Command) && t.Command.Length <= 500 && !t.Command.Contains('\n') => Json.Serialize(new
+                {
+                    stdin = t.Stdin is { Length: <= 20_000 } i ? i : null, expectOutput = t.ExpectOutput is { Length: > 0 and <= 500 } o ? o : null,
+                }),
+                _ => null,
+            };
+            if (config is null) continue;
+            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {name}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks));
+        }
+        return list;
+    }
+
+    /// <summary>An app path ("/x?y"); never a full URL, so a test only talks to the project under test.</summary>
+    private static string? Route(string? p) => p is { Length: > 0 and <= 500 } && p.StartsWith('/') && !p.StartsWith("//") && !p.Contains("://") ? p : null;
+
+    private static object[] Steps(System.Text.Json.JsonElement? steps)
+    {
+        if (steps is not { ValueKind: System.Text.Json.JsonValueKind.Array } arr) return [];
+        return arr.EnumerateArray().Where(x => x.ValueKind == System.Text.Json.JsonValueKind.Object && x.TryGetProperty("action", out var a) && Actions.Contains(a.GetString()))
+            .Take(20).Select(x => (object)Json.Deserialize(x.GetRawText(), new Dictionary<string, object?>())).ToArray();
     }
 }

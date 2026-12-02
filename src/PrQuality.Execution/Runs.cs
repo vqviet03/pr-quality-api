@@ -13,6 +13,19 @@ using PrQuality.Shared.Text;
 namespace PrQuality.Execution;
 
 public sealed record StepResult(string Name, string Status, string? Error);
+
+/// <summary>
+/// A test the review agent wrote for one criterion: kind playwright (route, viewport, steps, screenshot), http (method, path,
+/// body, expected status) or command (shell command, optional input and expected output). <see cref="Mocks"/> picks a mock
+/// scenario per mock id while it runs.
+/// </summary>
+public sealed record GeneratedScenario(Guid Id, string Code, string Name, string Kind, string? Command, string ConfigJson, Dictionary<string, string>? Mocks)
+{
+    public CheckScenario ToScenario(Guid repoId) => new()
+    {
+        Id = Id, RepoId = repoId, Name = Name, Kind = Kind, Command = Command, ConfigJson = ConfigJson, CriteriaTagsJson = Json.Serialize(new[] { Code }), Required = false,
+    };
+}
 public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, string Status, long DurationMs, List<StepResult> Steps, List<Guid> EvidenceIds, string[] CriteriaTags);
 
 /// <summary>Implemented by Review: maps run results to criteria, evidence and findings.</summary>
@@ -127,10 +140,21 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                 }
                 default:
                 {
-                    var res = await runner.ExecAsync(ws, s.Command ?? "true", rc, (stream, line) => onLog(stream, stream == "stderr" ? "warn" : "info", line).GetAwaiter().GetResult(), ct);
+                    // Optional input (sent on stdin, base64 so any text is safe) and expected output for terminal programs.
+                    var input = cfg.TryGetValue("stdin", out var si) ? si.GetString() : null;
+                    var expectOutput = cfg.TryGetValue("expectOutput", out var eo) ? eo.GetString() : null;
+                    var command = s.Command ?? "true";
+                    var shell = input is null ? command : $"echo {Convert.ToBase64String(Encoding.UTF8.GetBytes(input))} | base64 -d | ( {command} )";
+                    var res = await runner.ExecAsync(ws, shell, rc, (stream, line) => onLog(stream, stream == "stderr" ? "warn" : "info", line).GetAwaiter().GetResult(), ct);
                     status = res.ExitCode == 0 ? "passed" : "failed";
-                    steps.Add(new StepResult(s.Command ?? s.Kind, status, res.TimedOut ? "Hết thời gian" : res.ExitCode == 0 ? null : $"Mã thoát {res.ExitCode}"));
-                    var logText = $"$ {s.Command}\n{res.Stdout}\n{res.Stderr}";
+                    steps.Add(new StepResult(command, status, res.TimedOut ? "Hết thời gian" : res.ExitCode == 0 ? null : $"Mã thoát {res.ExitCode}"));
+                    if (expectOutput is not null)
+                    {
+                        var found = (res.Stdout + res.Stderr).Contains(expectOutput, StringComparison.Ordinal);
+                        steps.Add(new StepResult($"Kết quả có \"{Trim(expectOutput, 80)}\"", found ? "passed" : "failed", found ? null : "Không thấy kết quả mong đợi trong output"));
+                        if (!found) status = "failed";
+                    }
+                    var logText = $"$ {command}\n" + (input is null ? "" : $"--- input ---\n{input}\n") + $"--- stdout (exit {res.ExitCode}, {res.DurationMs} ms) ---\n{res.Stdout}\n--- stderr ---\n{res.Stderr}";
                     evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "log", $"{s.Name}.log", "text/plain; charset=utf-8", new MemoryStream(Encoding.UTF8.GetBytes(logText)), sha, version, 30, ct)).Id);
                     break;
                 }
@@ -156,14 +180,14 @@ public sealed class RunService(ExecutionDbContext db, ProjectsDbContext projects
     /// user-initiated runs pass no key and always get a fresh run.
     /// </summary>
     public async Task<Run> CreateAsync(Repository repo, PullRequest? pr, string sha, string version, IEnumerable<Guid> scenarioIds, string triggeredBy,
-        Guid? reviewRunId, Guid? solutionId, int? draftVersion, CancellationToken ct, string? idempotencyKey = null)
+        Guid? reviewRunId, Guid? solutionId, int? draftVersion, CancellationToken ct, string? idempotencyKey = null, IReadOnlyList<GeneratedScenario>? generated = null)
     {
-        var ids = scenarioIds.ToList();
+        var ids = scenarioIds.Concat((generated ?? []).Select(g => g.Id)).ToList();
         var key = idempotencyKey ?? (reviewRunId is { } rr ? $"run:review:{rr}:{string.Join(',', ids.OrderBy(x => x))}" : $"run:{Guid.NewGuid()}");
         var run = new Run
         {
             Id = Guid.NewGuid(), OrgId = repo.OrgId, RepoId = repo.Id, PrId = pr?.Id, PrNumber = pr?.Number, HeadSha = sha, VersionLabel = version,
-            ScenarioIdsJson = Json.Serialize(ids), TriggeredBy = triggeredBy, ReviewRunId = reviewRunId, SolutionId = solutionId, DraftVersion = draftVersion, CreatedAt = clock.UtcNow,
+            ScenarioIdsJson = Json.Serialize(ids), GeneratedJson = Json.Serialize(generated ?? []), TriggeredBy = triggeredBy, ReviewRunId = reviewRunId, SolutionId = solutionId, DraftVersion = draftVersion, CreatedAt = clock.UtcNow,
         };
         var (job, created) = await jobs.EnqueueAsync(repo.OrgId, "run.verify", new RunPayload { RunId = run.Id }, Hashing.Sha256Hex(key), pr is null ? null : $"pr:{pr.Id}", ct: ct);
         if (!created)
@@ -195,6 +219,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == run.RepoId, ct);
         var ids = Json.Deserialize(run.ScenarioIdsJson, new List<Guid>());
         var scenarios = await projects.Scenarios.AsNoTracking().Where(s => ids.Contains(s.Id)).ToListAsync(ct);
+        var generated = Json.Deserialize(run.GeneratedJson, new List<GeneratedScenario>());
+        scenarios.AddRange(generated.Select(g => g.ToScenario(run.RepoId)));
         var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id, ct);
         var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
         var cp = ctx.Checkpoint<RunCheckpoint>();
@@ -225,8 +251,13 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {
                 ct.ThrowIfCancellationRequested();
+                // A generated test may ask for other mock data: switch the mock scenarios (re-read per request) while it runs.
+                var mocks = generated.FirstOrDefault(g => g.Id == s.Id)?.Mocks;
+                if (mocks is { Count: > 0 } && rc.Mocks.Count > 0)
+                    await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct);
                 var r = await exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct);
                 cp.Done.Add(r);
+                if (mocks is { Count: > 0 } && rc.Mocks.Count > 0) await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
                 if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
             }
             run.ResultsJson = Json.Serialize(cp.Done);
