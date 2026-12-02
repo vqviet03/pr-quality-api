@@ -343,7 +343,7 @@ public static class ExecutionEndpoints
             await events.AppendAsync(id, Channels.Env, "terminal.command", new { execId, command = req.Command, cwd = "~/workspace" }, version);
             _ = Task.Run(async () =>
             {
-                var r = await runner.ExecAsync(st.Workspace, req.Command, st.Config, (stream, line) => events.AppendAsync(id, Channels.Env, "terminal.output", new { execId, stream, text = line }, version).GetAwaiter().GetResult(), CancellationToken.None);
+                var r = await runner.ExecAsync(st.Workspace, req.Command, st.Config.With(c => c.InstallNetwork = false), (stream, line) => events.AppendAsync(id, Channels.Env, "terminal.output", new { execId, stream, text = line }, version).GetAwaiter().GetResult(), CancellationToken.None);
                 await events.AppendAsync(id, Channels.Env, "terminal.exit", new { execId, exitCode = r.ExitCode, timedOut = r.TimedOut, durationMs = r.DurationMs }, version);
             });
             return Ok(new { execId, version });

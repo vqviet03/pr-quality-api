@@ -55,6 +55,7 @@ Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log v�
 - **Cổng TCP:**
   - App nghe `127.0.0.1:$PORT`; cầu nối nội bộ chuyển socket của runner sang cổng đó.
   - Ở chế độ sandbox có network namespace, loopback được bật (cần `iproute2`, đã có trong image runner). Bên ngoài vẫn không truy cập được.
+  - Riêng bước **cài thư viện và build** được ra mạng (tải gói từ registry). App khi chạy, Terminal và kịch bản kiểm chứng vẫn bị cắt mạng. Trước đây bước cài cũng bị cắt mạng nên `npm ci` báo `EAI_AGAIN` (không phân giải được tên miền registry) trên Cloud Run gen2, nơi runner tự chọn mức cô lập `linux`.
 - **Giới hạn tài nguyên:**
   - Không giới hạn bộ nhớ ảo, vì V8 và WebAssembly (fetch, esbuild) cần nhiều.
   - Giới hạn CPU đủ cho bước cài thư viện và dev server chạy 1 giờ.

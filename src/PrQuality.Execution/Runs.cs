@@ -127,7 +127,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                 }
                 default:
                 {
-                    var res = await runner.ExecAsync(ws, s.Command ?? "true", rc, (stream, line) => onLog(stream, stream == "stderr" ? "warn" : "info", line).GetAwaiter().GetResult(), ct);
+                    var res = await runner.ExecAsync(ws, s.Command ?? "true", rc.With(c => c.InstallNetwork = false), (stream, line) => onLog(stream, stream == "stderr" ? "warn" : "info", line).GetAwaiter().GetResult(), ct);
                     status = res.ExitCode == 0 ? "passed" : "failed";
                     steps.Add(new StepResult(s.Command ?? s.Kind, status, res.TimedOut ? "Hết thời gian" : res.ExitCode == 0 ? null : $"Mã thoát {res.ExitCode}"));
                     var logText = $"$ {s.Command}\n{res.Stdout}\n{res.Stderr}";

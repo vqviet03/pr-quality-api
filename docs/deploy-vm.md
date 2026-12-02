@@ -23,7 +23,7 @@ Trình duyệt ─HTTPS─▶ Vercel (Portal; /v1 chuyển tiếp) ─▶ Caddy 
 | Thành phần | Gói miễn phí | Dùng thực tế của demo | Chi phí |
 |---|---|---|---|
 | VM e2-micro, us-west1 | 1 máy/tháng, 30 GB đĩa standard, IP ngoài | 1 máy, 30 GB | 0 đ |
-| Cloud Run runner (1 vCPU, 4 GiB) | 180.000 vCPU-giây + 360.000 GiB-giây/tháng | Khoảng 25 giờ chạy/tháng (giới hạn bởi bộ nhớ), tương đương 75 phiên Runbox 20 phút. Vượt mức thì khoảng 0,12 USD mỗi giờ chạy | 0 đ |
+| Cloud Run runner (1 vCPU, 2 GiB) | 180.000 vCPU-giây + 360.000 GiB-giây/tháng | Khoảng 50 giờ chạy/tháng, tương đương 150 phiên Runbox 20 phút | 0 đ |
 | Artifact Registry | 0,5 GB | Image runner khoảng 0,6–0,8 GB (giữ 2 bản) | khoảng 1.000–3.000 đ |
 | Băng thông ra (Standard tier) | 200 GB/tháng | Vài GB | 0 đ |
 | Neon (4 project Free) | 100 CU-giờ, 0,5 GB mỗi project | App để DB ngủ khi rảnh | 0 đ |

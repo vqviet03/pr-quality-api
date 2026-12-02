@@ -53,7 +53,7 @@ Header `Authorization` được để nguyên cho app đang thử.
 
 Runner khởi động lại thì workspace mất. API trả `409 runbox_not_running`, và lượt kiểm chứng đang chạy được retry qua hàng đợi job.
 
-`Runner:Sandbox=auto` (mặc định của image runner): dùng `linux` nếu máy cho tạo network namespace, ngược lại `linux-uid`. `/healthz` của runner báo mức cô lập thực tế.
+`Runner:Sandbox=auto` (mặc định của image runner): dùng `linux` nếu máy cho tạo network namespace, ngược lại `linux-uid`. Cloud Run gen2 cho tạo network namespace nên runner ở đó dùng `linux`. Ở mức `linux`, chỉ bước cài thư viện và build của Runbox được ra mạng. `/healthz` của runner báo mức cô lập thực tế.
 
 ## Chỉ mục code và code lặp (không dùng AI)
 
