@@ -135,12 +135,12 @@ public static class ExecutionEndpoints
         RunboxAccess.SessionAsync(db, user, auth, id, allowEnded);
 
     /// <param name="idleLeft">Seconds before the session stops for lack of activity (from the live presence when known).</param>
-    private static object SessionDto(RunboxSession s, IClock clock, int? idleLeft = null) => new
+    private static object SessionDto(RunboxSession s, IClock clock, int? idleLeft = null, string? previewBase = null) => new
     {
         s.Id, s.Code, s.RepoId, s.PrId, s.PrNumber, s.CommitSha, s.SolutionId, s.SolutionLabel, s.DraftVersion, s.WorkspaceVersion, s.Status, s.EndReason,
         s.CreatedAt, s.ExpiresAt, s.LastSeq, remainingSeconds = s.Status == "Ended" ? 0 : idleLeft ?? Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
         tools = Json.Deserialize(s.ToolsJson, Array.Empty<string>()), settings = Json.Deserialize(s.SettingsJson, new RunboxSettings()),
-        previewBase = $"/v1/runbox/{s.Id}/preview/",
+        previewBase = previewBase ?? $"/v1/runbox/{s.Id}/preview/",
     };
 
     private static void MapRunbox(RouteGroupBuilder g)
@@ -194,15 +194,19 @@ public static class ExecutionEndpoints
             return Ok(list.Select(s => SessionDto(s, clock)));
         });
 
-        g.MapGet("/{id:guid}", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock, ProjectsDbContext projects, RepoAuthorizer auth, RunboxLive live, IConfiguration config) =>
+        g.MapGet("/{id:guid}", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock, ProjectsDbContext projects, RepoAuthorizer auth, RunboxLive live, IConfiguration config, LinkSigner signer) =>
         {
             var s = await Owned(db, user, auth, id, allowEnded: true);
             var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == s.RepoId);
             var scenarios = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == s.RepoId && x.Enabled).Select(x => new { x.Id, x.Name, x.Kind }).ToListAsync();
             var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+            // Keep the URL stable across polling. The grant also expires with the portal login and Runbox.
+            var expires = new DateTimeOffset(clock.UtcNow.UtcDateTime.Date.AddDays(2));
+            var (sig, exp) = signer.Sign($"runbox-preview:{id}", user.SessionId, expires - clock.UtcNow);
+            var preview = $"/v1/runbox/{id}/preview/_grant/{user.SessionId}/{exp}/{sig}/";
             return Ok(new
             {
-                session = SessionDto(s, clock, live.Presences.ContainsKey(s.Id) ? live.IdleLeft(s.Id, RunboxOptions.Of(config).Idle, clock.UtcNow) : null), scenarios,
+                session = SessionDto(s, clock, live.Presences.ContainsKey(s.Id) ? live.IdleLeft(s.Id, RunboxOptions.Of(config).Idle, clock.UtcNow) : null, preview), scenarios,
                 config = new { source = new { commit = s.CommitSha, solution = s.SolutionLabel, draftVersion = s.DraftVersion }, rc.Routes, rc.Viewports, rc.ReadinessPath, rc.HotReloadGlobs, rc.StartCommand, rc.BuildCommand, resources = new { rc.CpuSeconds, rc.MemoryMb, rc.CommandTimeoutSeconds }, network = rc.Network, rc.AllowWriteResend, evidencePolicy = "Lưu ảnh/trace 30 ngày, log 30 ngày" },
             });
         });
@@ -396,45 +400,106 @@ public static class ExecutionEndpoints
             return Ok(arts.Select(a => ArtifactDto(a, svc, user.UserId)));
         });
 
-        // Authenticated preview: owner-only reverse proxy to the app's unix socket. HTML gets a <base> and a console bridge.
-        g.Map("/{id:guid}/preview/{**path}", async (Guid id, string? path, HttpContext http, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner) =>
+        // The opaque preview origin cannot use the portal cookie for fetch or module assets.
+        // A grant authorizes only this Runbox, and the issuing login and repo access are checked again.
+        g.Map("/{id:guid}/preview/_grant/{login:guid}/{exp:long}/{sig}/{**path}", async
+            (Guid id, Guid login, long exp, string sig, string? path, HttpContext http, ExecutionDbContext db,
+                RepoAuthorizer auth, RunboxLive live, IRunner runner, CurrentUserAccessor user, Access.SessionService sessions, LinkSigner signer) =>
         {
-            var s = await Owned(db, user, auth, id);
-            var st = live.Sessions.GetValueOrDefault(id);
-            if (st is null || s.Status is "Starting" || !st.AppStarted) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
-            var target = (path ?? "") + http.Request.QueryString;
-            using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), new Uri(target, UriKind.Relative));
-            if (http.Request.ContentLength > 0 || http.Request.Headers.TransferEncoding.Count > 0)
-            {
-                var ms = new MemoryStream(); await http.Request.Body.CopyToAsync(ms); ms.Position = 0;
-                req.Content = new StreamContent(ms);
-                if (http.Request.ContentType is { } ctype) req.Content.Headers.TryAddWithoutValidation("Content-Type", ctype);
-            }
-            HttpResponseMessage res;
-            try { res = await runner.SendToAppAsync(st.Workspace, req, http.RequestAborted); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { return Results.Content(PreviewNotReady("Restarting"), "text/html; charset=utf-8", statusCode: 503); }
-            using (res)
-            {
-                var type = res.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
-                var bytes = await res.Content.ReadAsByteArrayAsync();
-                if (type.StartsWith("text/html"))
-                {
-                    await auth.RequireAsync(s.RepoId, RepoAction.Operate);
-                    var html = Encoding.UTF8.GetString(bytes);
-                    var inject = $"<base href=\"/v1/runbox/{id}/preview/\"><script>{ConsoleBridge}</script>";
-                    html = html.Contains("<head>") ? html.Replace("<head>", "<head>" + inject) : inject + html;
-                    bytes = Encoding.UTF8.GetBytes(html);
-                }
-                http.Response.Headers["X-Runbox-Version"] = s.WorkspaceVersion.ToString();
-                http.Response.Headers.CacheControl = "no-store";
-                http.Response.StatusCode = (int)res.StatusCode;
-                return Results.Bytes(bytes, type);
-            }
+            if (!signer.Verify($"runbox-preview:{id}", login, exp, sig)) throw AppException.NotFoundOrForbidden("preview");
+            user.IsAuthenticated = false;
+            await sessions.ResolveSignedSessionAsync(login, user, http.RequestAborted);
+            return await PreviewAsync(id, path, $"/v1/runbox/{id}/preview/_grant/{login}/{exp}/{sig}/", http, db, user, auth, live, runner, true);
         });
+        g.Map("/{id:guid}/preview/{**path}", (Guid id, string? path, HttpContext http, ExecutionDbContext db,
+            ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner) =>
+            PreviewAsync(id, path, $"/v1/runbox/{id}/preview/", http, db, user, auth, live, runner, false));
+    }
+
+    private static async Task<IResult> PreviewAsync(Guid id, string? path, string previewBase, HttpContext http,
+        ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner, bool granted)
+    {
+        var s = await Owned(db, user, auth, id);
+        if (granted) await auth.RequireAsync(s.RepoId, RepoAction.Operate);
+        http.Response.Headers["Content-Security-Policy"] = "sandbox allow-scripts allow-forms; worker-src 'none'; frame-ancestors 'self'";
+        http.Response.Headers["Referrer-Policy"] = "no-referrer";
+        http.Response.Headers.CacheControl = "no-store";
+        if (granted && http.Request.Headers.Origin == "null")
+        {
+            http.Response.Headers["Access-Control-Allow-Origin"] = "null";
+            http.Response.Headers.Vary = "Origin";
+            if (HttpMethods.IsOptions(http.Request.Method) && http.Request.Headers.ContainsKey("Access-Control-Request-Method"))
+            {
+                http.Response.Headers["Access-Control-Allow-Methods"] = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+                http.Response.Headers["Access-Control-Allow-Headers"] = "*";
+                return Results.NoContent();
+            }
+        }
+        var st = live.Sessions.GetValueOrDefault(id);
+        if (st is null || s.Status is "Starting" || !st.AppStarted) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
+        var target = (path ?? "") + http.Request.QueryString;
+        using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), new Uri(target, UriKind.Relative));
+        if (http.Request.ContentLength > 0 || http.Request.Headers.TransferEncoding.Count > 0)
+        {
+            var ms = new MemoryStream(); await http.Request.Body.CopyToAsync(ms); ms.Position = 0;
+            req.Content = new StreamContent(ms);
+            if (http.Request.ContentType is { } ctype) req.Content.Headers.TryAddWithoutValidation("Content-Type", ctype);
+        }
+        HttpResponseMessage res;
+        try { res = await runner.SendToAppAsync(st.Workspace, req, http.RequestAborted); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return Results.Content(PreviewNotReady("Restarting"), "text/html; charset=utf-8", statusCode: 503); }
+        using (res)
+        {
+            var type = res.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
+            var bytes = await res.Content.ReadAsByteArrayAsync();
+            if (type.StartsWith("text/html", StringComparison.OrdinalIgnoreCase))
+            {
+                await auth.RequireAsync(s.RepoId, RepoAction.Operate);
+                var html = Encoding.UTF8.GetString(bytes);
+                var inject = $"<base href=\"{previewBase}\"><script>{ConsoleBridge}{StepBridge.Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase))}</script>";
+                html = html.Contains("<head>") ? html.Replace("<head>", "<head>" + inject) : inject + html;
+                bytes = Encoding.UTF8.GetBytes(html);
+            }
+            http.Response.Headers["X-Runbox-Version"] = s.WorkspaceVersion.ToString();
+            http.Response.Headers.CacheControl = "no-store";
+            http.Response.StatusCode = (int)res.StatusCode;
+            return Results.Bytes(bytes, type);
+        }
     }
 
     // Also tells the Runbox page when the person clicks, types or scrolls in the preview (activity keeps the session alive).
-    private const string ConsoleBridge = "(function(){['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){try{parent.postMessage({prqConsole:true,level:k,text:Array.prototype.map.call(arguments,String).join(' ')},location.origin)}catch(e){}o.apply(console,arguments)}});window.addEventListener('error',function(e){try{parent.postMessage({prqConsole:true,level:'error',text:String(e.message)},location.origin)}catch(_){}})})();(function(){var t=0;['pointerdown','keydown','wheel','touchstart'].forEach(function(e){addEventListener(e,function(){var n=Date.now();if(n-t>5000){t=n;try{parent.postMessage({prqActivity:true},'*')}catch(x){}}},{capture:true,passive:true})})})();";
+    private const string ConsoleBridge = "(function(){['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){try{parent.postMessage({prqConsole:true,level:k,text:Array.prototype.map.call(arguments,String).join(' ')},'*')}catch(e){}o.apply(console,arguments)}});window.addEventListener('error',function(e){try{parent.postMessage({prqConsole:true,level:'error',text:String(e.message)},'*')}catch(_){}})})();(function(){var t=0;['pointerdown','keydown','wheel','touchstart'].forEach(function(e){addEventListener(e,function(){var n=Date.now();if(n-t>5000){t=n;try{parent.postMessage({prqActivity:true},'*')}catch(x){}}},{capture:true,passive:true})})})();";
+
+    private const string StepBridge = """
+        const previewChannel = new MessageChannel();
+        if (parent !== window) parent.postMessage({ prqPreviewReady: PREVIEW_BASE }, location.origin, [previewChannel.port2]);
+        previewChannel.port1.onmessage = async function (event) {
+          const request = event.data?.prqPreviewCommand;
+          if (!request) return;
+          const { id, action, selector, value } = request;
+          const reply = (result) => previewChannel.port1.postMessage({ prqPreviewResult: { id, result } });
+          try {
+            if (action === 'back') { history.back(); return; }
+            if (action === 'forward') { history.forward(); return; }
+            if (action === 'reload') { location.reload(); return; }
+            let element;
+            for (let i = 0; i < 20; i++) {
+              element = selector && document.querySelector(selector);
+              if (element) break;
+              await new Promise(resolve => setTimeout(resolve, 150));
+            }
+            if (!element) { reply('missing'); return; }
+            element.scrollIntoView({ block: 'center' });
+            if (action === 'click') element.click();
+            else if (action === 'fill' || action === 'select') {
+              Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')?.set?.call(element, value ?? '');
+              element.dispatchEvent(new Event('input', { bubbles: true }));
+              element.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            reply('done');
+          } catch { reply('error'); }
+        };
+        """;
 
     private static string PreviewNotReady(string status) =>
         $"<!doctype html><meta charset=utf-8><body style='font-family:Roboto,system-ui;display:grid;place-items:center;height:90vh;color:#506985'><div><b>Môi trường đang {(status == "Failed" ? "lỗi" : "khởi động")}…</b><p>Preview tự tải lại khi readiness đạt.</p></div><script>setTimeout(function(){{location.reload()}},2000)</script></body>";

@@ -124,22 +124,39 @@ public sealed class WebhookProcessor(ProjectsDbContext db, AccessDbContext acces
         var action = root.TryGetProperty("action", out var a) ? a.GetString() : null;
         var repoName = root.TryGetProperty("repository", out var r) ? r.GetProperty("full_name").GetString() : null;
 
-        // Insert first: the primary key (server, delivery) makes redelivered webhooks a no-op.
-        var inserted = await db.Database.ExecuteSqlInterpolatedAsync($@"INSERT INTO projects.webhook_deliveries (""GitServerId"",""DeliveryId"",""Event"",""Action"",""RepoFullName"",""Outcome"",""ReceivedAt"")
-VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.UtcNow}) ON CONFLICT DO NOTHING", ct);
-        if (inserted == 0) return "duplicate";
+        // A claim survives a process crash. A later delivery can reclaim abandoned processing,
+        // and an old request cannot overwrite the outcome of the new claim.
+        var claim = Guid.NewGuid();
+        var now = clock.UtcNow;
+        var retry = await db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE projects.webhook_deliveries
+SET ""Outcome""='processing', ""Detail""=NULL, ""ClaimId""={claim}, ""ClaimedAt""={now}
+WHERE ""GitServerId""={server.Id} AND ""DeliveryId""={deliveryId}
+  AND (""Outcome""='error' OR (""Outcome""='processing' AND COALESCE(""ClaimedAt"",""ReceivedAt"") < {now.AddMinutes(-15)}))", ct) != 0;
+        if (!retry)
+        {
+            var inserted = await db.Database.ExecuteSqlInterpolatedAsync($@"INSERT INTO projects.webhook_deliveries
+(""GitServerId"",""DeliveryId"",""Event"",""Action"",""RepoFullName"",""Outcome"",""ReceivedAt"",""ClaimId"",""ClaimedAt"")
+VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{now},{claim},{now}) ON CONFLICT DO NOTHING", ct);
+            if (inserted == 0) return "duplicate";
+        }
 
         string outcome;
-        try { outcome = await RouteAsync(server, deliveryId, evt, action, repoName, root, ct); }
-        catch (Exception ex) { log.LogError(ex, "Webhook {Delivery} failed", deliveryId); outcome = "error"; await SetOutcome(server.Id, deliveryId, "error", ex.Message, ct); throw; }
-        await SetOutcome(server.Id, deliveryId, outcome, null, ct);
+        try { outcome = await RouteAsync(server, deliveryId, evt, action, repoName, root, retry, ct); }
+        catch (Exception ex)
+        {
+            log.LogError(ex, "Webhook {Delivery} failed", deliveryId);
+            await SetOutcome(server.Id, deliveryId, claim, "error", ex.Message[..Math.Min(ex.Message.Length, 512)]);
+            throw;
+        }
+        await SetOutcome(server.Id, deliveryId, claim, outcome, null);
         return outcome;
     }
 
-    private Task SetOutcome(Guid serverId, string deliveryId, string outcome, string? detail, CancellationToken ct) =>
-        db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE projects.webhook_deliveries SET ""Outcome""={outcome}, ""Detail""={detail} WHERE ""GitServerId""={serverId} AND ""DeliveryId""={deliveryId}", ct);
+    private Task SetOutcome(Guid serverId, string deliveryId, Guid claim, string outcome, string? detail) =>
+        db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE projects.webhook_deliveries SET ""Outcome""={outcome}, ""Detail""={detail}, ""ClaimId""=NULL, ""ClaimedAt""=NULL
+WHERE ""GitServerId""={serverId} AND ""DeliveryId""={deliveryId} AND ""ClaimId""={claim}", CancellationToken.None);
 
-    private async Task<string> RouteAsync(GitServer server, string deliveryId, string evt, string? action, string? repoName, JsonElement root, CancellationToken ct)
+    private async Task<string> RouteAsync(GitServer server, string deliveryId, string evt, string? action, string? repoName, JsonElement root, bool retry, CancellationToken ct)
     {
         if (repoName is null) return "ignored";
         var parts = repoName.Split('/');
@@ -189,7 +206,7 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
         var mapped = action switch { "opened" or "reopened" or "ready_for_review" => "opened", "synchronize" => "synchronize", "edited" => "edited", "labeled" => "labeled", _ => null };
         if (mapped is null || info.State != "open") return "synced";
         if (!synced.Pr.Tracked) return "untracked";
-        if (mapped == "edited" && !synced.DescriptionChanged) return "synced";
+        if (mapped == "edited" && !synced.DescriptionChanged && !retry) return "synced";
         string? label = root.TryGetProperty("label", out var lb) ? lb.GetProperty("name").GetString() : null;
         var sender = root.TryGetProperty("sender", out var snd) ? snd.GetProperty("login").GetString() ?? "" : "";
         var files = (await host.GetPullFilesAsync(server, gref, number, ct)).Select(f => f.Path).ToArray();

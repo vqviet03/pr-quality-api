@@ -39,10 +39,11 @@ public static class Hosting
     {
         if (ctx.Items.ContainsKey(PrQuality.Usage.AuditSink.AuditedKey) && status < 400) return;
         var route = (ctx.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText ?? ctx.Request.Path.Value;
+        var target = route?.Contains("/preview/") == true ? route : ctx.Request.Path.Value;
         var action = status is 401 or 403 ? "request.denied" : status >= 400 ? "request.failed" : "request.completed";
         try
         {
-            await ctx.RequestServices.GetRequiredService<IAuditSink>().WriteAsync(action, "http", ctx.Request.Path.Value,
+            await ctx.RequestServices.GetRequiredService<IAuditSink>().WriteAsync(action, "http", target,
                 new { method = ctx.Request.Method, route, status });
         }
         catch (Exception ex) { LogAuditFailure(ctx, ex); }
