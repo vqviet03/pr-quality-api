@@ -38,7 +38,12 @@ Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log v�
 
 ## Trong phiên
 
-- **Thời lượng:** mỗi phiên kéo dài 1 giờ (`Runbox:MaxMinutes`, tối đa 120), vẫn giữ heartbeat.
+- **Vòng đời phiên:**
+  - **Dừng phiên:** bấm nút Dừng.
+  - **Rời phiên:** rời màn hình Runbox hoặc đóng tab. Nếu còn tab khác hoặc người khác (có quyền chạy Runbox trên repo) đang mở đúng phiên đó, phiên vẫn chạy và chỉ dừng khi người cuối cùng rời, sau `Runbox:LeaveGraceSeconds` (20 giây, đủ để tải lại trang).
+  - **Không thao tác:** phiên tự dừng sau `Runbox:IdleMinutes` (30 phút) không có thao tác nào trong phiên (bấm hoặc gõ trong preview, chat, Terminal, HTTP, áp dụng thay đổi…), kể cả khi tab vẫn mở.
+  - Mỗi tab báo có mặt 15 giây một lần. Tab im lặng quá `Runbox:ViewerGraceSeconds` (3 phút; trình duyệt bị đóng đột ngột, máy ngủ) được coi là đã rời. Việc này chỉ nằm trong bộ nhớ, không ghi database.
+  - Không còn giới hạn cứng 1 giờ.
 - **Chỗ cần xem cho PR này:**
   - AI đọc các file PR thay đổi và liệt kê màn hình, API hoặc luồng cần kiểm tra, kèm lý do, viewport, kịch bản mock và các bước thao tác.
   - Bấm **Mở** thì Runbox tự đặt mock, route và viewport, rồi chạy các bước (click, điền, chọn, chờ) ngay trong khung xem trước.

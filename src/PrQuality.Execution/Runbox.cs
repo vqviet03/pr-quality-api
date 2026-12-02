@@ -15,6 +15,24 @@ using PrQuality.Shared.Text;
 
 namespace PrQuality.Execution;
 
+/// <summary>
+/// Who may open a Runbox session: its owner, and anyone who may run Runbox on the repository right now (live Git write and
+/// the Runbox permission), so several people can follow the same session. Everyone else gets the same answer as for a
+/// missing session.
+/// </summary>
+public static class RunboxAccess
+{
+    public static async Task<RunboxSession> SessionAsync(ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, Guid id, bool allowEnded)
+    {
+        if (!user.IsAuthenticated) throw AppException.Unauthorized();
+        var s = await db.Sessions.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phiên Runbox");
+        if (s.OwnerUserId != user.UserId && (await auth.GetAsync(s.RepoId))?.Actions().Contains("runbox") != true)
+            throw AppException.NotFoundOrForbidden("phiên Runbox");
+        if (!allowEnded && s.Status == "Ended") throw new AppException(410, "session_ended", "Phiên Runbox đã kết thúc. Mở phiên mới để tiếp tục.", new { s.EndReason });
+        return s;
+    }
+}
+
 /// <summary>The app did not start; the reason was already sent as an env.code_error or env.unresolved event.</summary>
 public sealed class RunboxBootFailed(string message) : InvalidOperationException(message);
 
@@ -54,6 +72,57 @@ public sealed class RunboxLive
         public readonly ConcurrentQueue<HttpExchangeRequest> RecentRequests = new();
     }
     public readonly ConcurrentDictionary<Guid, State> Sessions = new();
+
+    /// <summary>
+    /// Who has a session open and when someone last did something in it. Kept in memory: a heartbeat writes nothing to the
+    /// database, and sessions live in this process anyway (they end when it restarts).
+    /// </summary>
+    public sealed class Presence(DateTimeOffset opened)
+    {
+        /// <summary>Open views (a browser tab, any account) and when each last reported.</summary>
+        public readonly ConcurrentDictionary<string, DateTimeOffset> Viewers = new();
+        public DateTimeOffset LastActivity = opened;
+        /// <summary>Since when nobody has the session open (or since it was opened, before the first view reports).</summary>
+        public DateTimeOffset EmptySince = opened;
+        public bool EverViewed;
+    }
+    public readonly ConcurrentDictionary<Guid, Presence> Presences = new();
+
+    public Presence PresenceOf(Guid id, DateTimeOffset now) => Presences.GetOrAdd(id, _ => new Presence(now));
+
+    public void Touch(Guid id, DateTimeOffset now) => PresenceOf(id, now).LastActivity = now;
+
+    public void Seen(Guid id, string viewer, DateTimeOffset now)
+    {
+        var p = PresenceOf(id, now);
+        p.Viewers[viewer] = now;
+        p.EverViewed = true;
+    }
+
+    public void Left(Guid id, string? viewer, DateTimeOffset now)
+    {
+        if (!Presences.TryGetValue(id, out var p)) return;
+        if (viewer is not null) p.Viewers.TryRemove(viewer, out _);
+        else p.Viewers.Clear();   // an old client without a view id: treat as the only view
+        if (p.Viewers.IsEmpty) p.EmptySince = now;
+    }
+
+    /// <summary>Seconds before the session stops for lack of activity.</summary>
+    public int IdleLeft(Guid id, TimeSpan idle, DateTimeOffset now) =>
+        Presences.TryGetValue(id, out var p) ? Math.Max(0, (int)(idle - (now - p.LastActivity)).TotalSeconds) : (int)idle.TotalSeconds;
+
+    /// <summary>
+    /// Why a session should stop now, or null: nothing done in it for <c>idle</c> ("idle"), or every view has left — closed,
+    /// navigated away or silent for longer than the view grace — for longer than the leave grace ("left").
+    /// </summary>
+    public static string? Decide(Presence p, DateTimeOffset now, RunboxOptions.Lifecycle o)
+    {
+        foreach (var (viewer, seen) in p.Viewers)
+            if (now - seen > o.ViewerGrace && p.Viewers.TryRemove(viewer, out _) && p.Viewers.IsEmpty) p.EmptySince = now;
+        if (now - p.LastActivity > o.Idle) return "idle";
+        if (p.Viewers.IsEmpty && now - p.EmptySince > (p.EverViewed ? o.LeaveGrace : o.FirstViewGrace)) return "left";
+        return null;
+    }
 }
 
 public sealed record HttpExchangeRequest(string Method, string Path, Dictionary<string, string>? Headers, string? Body);
@@ -150,9 +219,17 @@ public sealed class FixProposerFixture : IFixtureResponder
 
 public sealed class RunboxOptions
 {
-    /// <summary>How long a Runbox session may run (default one hour, at most two).</summary>
-    public static TimeSpan MaxLifetime(IConfiguration c) => TimeSpan.FromMinutes(Math.Clamp(c.GetValue("Runbox:MaxMinutes", 60), 5, 120));
-    public static TimeSpan HeartbeatGrace(IConfiguration c) => TimeSpan.FromSeconds(c.GetValue("Runbox:HeartbeatGraceSeconds", 45));
+    /// <param name="Idle">A session stops after this long without anything done in it (default 30 minutes).</param>
+    /// <param name="ViewerGrace">A view that stops reporting (tab crashed, phone asleep) is dropped after this long.</param>
+    /// <param name="LeaveGrace">With no view left, the session stops after this long: a reload or a second tab can take over.</param>
+    /// <param name="FirstViewGrace">Time for the page that opened the session to report for the first time.</param>
+    public sealed record Lifecycle(TimeSpan Idle, TimeSpan ViewerGrace, TimeSpan LeaveGrace, TimeSpan FirstViewGrace);
+
+    public static Lifecycle Of(IConfiguration c) => new(
+        TimeSpan.FromMinutes(Math.Clamp(c.GetValue("Runbox:IdleMinutes", 30), 1, 240)),
+        TimeSpan.FromSeconds(c.GetValue("Runbox:ViewerGraceSeconds", 180)),
+        TimeSpan.FromSeconds(c.GetValue("Runbox:LeaveGraceSeconds", 20)),
+        TimeSpan.FromSeconds(c.GetValue("Runbox:FirstViewerGraceSeconds", 90)));
 }
 
 /// <summary>Runbox lifecycle on the server runner: start, apply/revert (hot reload or restart), terminal, HTTP, stop and cleanup.</summary>
@@ -320,6 +397,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             s.Status = "Ended"; s.EndReason = reason; s.EndedAt = clock.UtcNow;
             await db.SaveChangesAsync();
         }
+        live.Presences.TryRemove(sessionId, out _);
         if (live.Sessions.TryRemove(sessionId, out var st))
         {
             if (st.Workspace != "")
@@ -332,7 +410,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
     }
 }
 
-/// <summary>Reclaims sessions whose 20-minute lifetime ended or whose client stopped sending heartbeats.</summary>
+/// <summary>Stops sessions nobody has open any more (every view left) or in which nothing was done for 30 minutes.</summary>
 public sealed class RunboxReaper(IServiceScopeFactory scopes, RunboxLive live, IConfiguration config, IClock clock, ILogger<RunboxReaper> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stop)
@@ -350,27 +428,31 @@ public sealed class RunboxReaper(IServiceScopeFactory scopes, RunboxLive live, I
         }
         catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Startup cleanup failed"); }
 
-        // Sessions run in this process: with none live, check the database only occasionally (idle database can sleep).
-        var idleCheck = TimeSpan.FromMinutes(config.GetValue("Runbox:IdleCheckMinutes", 30));
+        // Presence is in memory, so the usual check touches no database; open sessions this process has no presence for
+        // (none should exist) are ended by an occasional database check.
+        var dbCheck = TimeSpan.FromMinutes(config.GetValue("Runbox:IdleCheckMinutes", 30));
         var lastCheck = clock.UtcNow;
         var tick = TimeSpan.FromSeconds(config.GetValue("Runbox:ReaperSeconds", 5));
+        var options = RunboxOptions.Of(config);
         while (!stop.IsCancellationRequested)
         {
-            if (live.Sessions.IsEmpty && clock.UtcNow - lastCheck < idleCheck)
-            {
-                await Task.Delay(tick, stop).ContinueWith(_ => { });
-                continue;
-            }
-            lastCheck = clock.UtcNow;
             try
             {
-                using var scope = scopes.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
-                var engine = scope.ServiceProvider.GetRequiredService<RunboxEngine>();
                 var now = clock.UtcNow;
-                var grace = RunboxOptions.HeartbeatGrace(config);
-                var due = await db.Sessions.AsNoTracking().Where(s => s.Status != "Ended" && (s.ExpiresAt < now || s.LastHeartbeat < now - grace)).ToListAsync(stop);
-                foreach (var s in due) await engine.StopAsync(s.Id, s.ExpiresAt < now ? "expired" : "heartbeat_lost");
+                var due = live.Presences.Select(kv => (Id: kv.Key, Reason: RunboxLive.Decide(kv.Value, now, options))).Where(x => x.Reason is not null).ToList();
+                if (due.Count > 0 || now - lastCheck >= dbCheck)
+                {
+                    using var scope = scopes.CreateScope();
+                    var engine = scope.ServiceProvider.GetRequiredService<RunboxEngine>();
+                    foreach (var (id, reason) in due) await engine.StopAsync(id, reason!);
+                    if (now - lastCheck >= dbCheck)
+                    {
+                        lastCheck = now;
+                        var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+                        var open = await db.Sessions.AsNoTracking().Where(s => s.Status != "Ended" && s.CreatedAt < now - options.FirstViewGrace).Select(s => s.Id).ToListAsync(stop);
+                        foreach (var id in open.Where(id => !live.Presences.ContainsKey(id))) await engine.StopAsync(id, "left");
+                    }
+                }
             }
             catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Reaper failed"); }
             await Task.Delay(tick, stop).ContinueWith(_ => { });
