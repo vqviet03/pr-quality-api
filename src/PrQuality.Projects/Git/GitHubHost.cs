@@ -57,7 +57,31 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         var p = repo?["permissions"];
         if (p is null) return null;
         bool B(string k) => p[k]?.GetValue<bool>() == true;
-        return B("admin") ? "admin" : B("maintain") || B("push") ? "write" : B("pull") ? "read" : null;
+        var perm = B("admin") ? "admin" : B("maintain") || B("push") ? "write" : B("pull") ? "read" : null;
+        // A public repository is readable by everyone: read access alone does not relate the user to it. Only its owner,
+        // collaborators and members of the organization or teams given access count; others do not see the project.
+        if (perm == "read" && repo?["private"]?.GetValue<bool>() == false && !await RelatedAsync(s, identity, token, r, ct)) return null;
+        return perm;
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTimeOffset At, HashSet<string> Repos)> Related = new();
+
+    /// <summary>Repositories the user owns, collaborates on, or reaches through an organization or team (cached for 5 minutes).</summary>
+    private async Task<bool> RelatedAsync(GitServer s, GitIdentity identity, string token, GitRepoRef r, CancellationToken ct)
+    {
+        if (!Related.TryGetValue(identity.Id, out var c) || DateTimeOffset.UtcNow - c.At > TimeSpan.FromMinutes(5))
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (var page = 1; page <= 10; page++)
+            {
+                var arr = (await Send(Req(HttpMethod.Get, s, $"user/repos?affiliation=owner,collaborator,organization_member&per_page=100&page={page}", token), ct))?.AsArray();
+                if (arr is null || arr.Count == 0) break;
+                foreach (var x in arr) if (x?["full_name"]?.GetValue<string>() is { } n) set.Add(n);
+                if (arr.Count < 100) break;
+            }
+            Related[identity.Id] = c = (DateTimeOffset.UtcNow, set);
+        }
+        return c.Repos.Contains(r.FullName);
     }
 
     public async Task<List<GitRepoSummary>> ListUserReposAsync(GitServer s, GitIdentity identity, CancellationToken ct)
