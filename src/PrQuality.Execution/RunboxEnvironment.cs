@@ -589,6 +589,7 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
     public async Task<JobOutcome> HandleAsync(JobContext ctx)
     {
         var p = ctx.Payload<RunboxSetupPayload>();
+        using var subject = AgentSubject.Use($"runbox_env:{p.RepoId}");
         var repo = await projects.Repos.AsNoTracking().FirstOrDefaultAsync(r => r.Id == p.RepoId, ctx.CancellationToken);
         if (repo is null) return new JobOutcome.Done(new { skipped = "repo_gone" });
         var ws = $"envsetup-{repo.Id:N}"[..30];

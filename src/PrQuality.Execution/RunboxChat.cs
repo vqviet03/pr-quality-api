@@ -30,6 +30,7 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
         var p = ctx.Payload<RunboxChatPayload>();
         var s = await db.Sessions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == p.SessionId, ctx.CancellationToken);
         if (s is null || s.Status == "Ended") return new JobOutcome.Done(new { skipped = "session_ended" });
+        using var subject = AgentSubject.Use($"runbox:{s.Id}");
 
         var files = new Dictionary<string, string>();
         var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == s.RepoId, ctx.CancellationToken);

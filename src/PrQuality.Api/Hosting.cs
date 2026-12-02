@@ -163,6 +163,7 @@ public static class Hosting
         app.MapAccess();
         app.MapProjects();
         app.MapRepoRoles();
+        app.MapAgentTrace();
         app.MapExecution();
         app.MapReview();
         app.MapFixes();

@@ -84,6 +84,41 @@ public sealed class AgentRun
     public string? Error { get; set; }
     public long DurationMs { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
+    /// <summary>The task this run worked for, e.g. review_run:{id}, solution:{id}, finding:{id}, runbox:{id}; shown in its trace panel.</summary>
+    public string? Subject { get; set; }
+}
+
+/// <summary>One visible step of an agent run: start, a tool call (what it read or searched), the answer, or an error.</summary>
+public sealed class AgentStep
+{
+    public long Id { get; set; }
+    public Guid RunId { get; set; }
+    public int Seq { get; set; }
+    /// <summary>start | tool | done | error</summary>
+    public string Kind { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Detail { get; set; } = "";
+    public long DurationMs { get; set; }
+    public DateTimeOffset At { get; set; }
+}
+
+/// <summary>
+/// The task the agent calls in this async flow belong to. Callers wrap their work in <c>using var _ = AgentSubject.Use("review_run:" + id)</c>;
+/// every run started inside is tagged with it, so the task's page can show what the agent did.
+/// </summary>
+public static class AgentSubject
+{
+    private static readonly AsyncLocal<string?> Value = new();
+    public static string? Current => Value.Value;
+
+    public static IDisposable Use(string subject)
+    {
+        var previous = Value.Value;
+        Value.Value = subject;
+        return new Restore(previous);
+    }
+
+    private sealed class Restore(string? previous) : IDisposable { public void Dispose() => Value.Value = previous; }
 }
 
 public sealed class AiDbContext(DbContextOptions<AiDbContext> o) : ModuleDbContext(o)
@@ -91,11 +126,13 @@ public sealed class AiDbContext(DbContextOptions<AiDbContext> o) : ModuleDbConte
     public override string Schema => "ai";
     public DbSet<AiProvider> Providers => Set<AiProvider>();
     public DbSet<AgentRun> AgentRuns => Set<AgentRun>();
+    public DbSet<AgentStep> AgentSteps => Set<AgentStep>();
     public DbSet<AiSettings> Settings => Set<AiSettings>();
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<AiProvider>(e => { e.ToTable("providers"); e.HasIndex(x => new { x.OrgId, x.Name }).IsUnique(); });
-        b.Entity<AgentRun>(e => { e.ToTable("agent_runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.CostUsd).HasPrecision(12, 6); });
+        b.Entity<AgentRun>(e => { e.ToTable("agent_runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.HasIndex(x => new { x.OrgId, x.Subject }); e.Property(x => x.CostUsd).HasPrecision(12, 6); });
+        b.Entity<AgentStep>(e => { e.ToTable("agent_steps"); e.HasIndex(x => new { x.RunId, x.Seq }); e.Property(x => x.Detail).HasMaxLength(2000); });
         b.Entity<AiSettings>(e => { e.ToTable("settings"); e.HasKey(x => x.OrgId); });
         b.Entity<AiProvider>().Property(x => x.InputPricePerMTok).HasPrecision(10, 4);
         b.Entity<AiProvider>().Property(x => x.OutputPricePerMTok).HasPrecision(10, 4);
@@ -340,9 +377,15 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                 Id = Guid.NewGuid(), OrgId = orgId, RepoId = repoId, Role = role.Name, PromptVersion = role.PromptVersion,
                 ProviderName = cfg.Name, Model = model, FallbackFrom = previous, CreatedAt = clock.UtcNow,
                 PolicyJson = Json.Serialize(new { role.DataClasses, role.Tools, role.MaxTokens, role.MaxToolCalls, TimeoutSec = role.Timeout.TotalSeconds }),
-                SourcesJson = Json.Serialize(sources),
+                SourcesJson = Json.Serialize(sources), Subject = AgentSubject.Current,
             };
             db.AgentRuns.Add(run);
+            var seq = 0;
+            void Step(string kind, string name, string detail, long ms = 0) => db.AgentSteps.Add(new AgentStep
+            {
+                RunId = run.Id, Seq = ++seq, Kind = kind, Name = name, Detail = detail.Length > 2000 ? detail[..2000] : detail, DurationMs = ms, At = clock.UtcNow,
+            });
+            Step("start", role.Name, $"{cfg.Name} · {model}" + (previous is null ? "" : $" (thay cho {previous})"));
             await db.SaveChangesAsync(ct);
             var impl = providers.First(p => p.Kind == cfg.Kind);
             var sw = Stopwatch.StartNew();
@@ -353,7 +396,17 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
             {
                 var request = new ModelRequest(role, model, system, user, context, role.MaxTokens)
                 {
-                    CachedPrefix = options?.CachedPrefix, Tools = options?.Tools ?? [], OnTool = options?.OnTool,
+                    CachedPrefix = options?.CachedPrefix, Tools = options?.Tools ?? [],
+                    // Each tool call is recorded as a step (what was read or searched, how long it took, the first line of the result).
+                    OnTool = options?.OnTool is { } onTool ? async (name, input, toolCt) =>
+                    {
+                        var started = Stopwatch.StartNew();
+                        var result = await onTool(name, input, toolCt);
+                        var arg = input.ValueKind == System.Text.Json.JsonValueKind.Object ? input.GetRawText() : "";
+                        Step("tool", name, (arg.Length > 300 ? arg[..300] + "…" : arg) + "\n→ " + result.Split('\n')[0], started.ElapsedMilliseconds);
+                        await db.SaveChangesAsync(CancellationToken.None);
+                        return result;
+                    } : null,
                     MaxToolCalls = Math.Min(options?.MaxToolCalls ?? 0, role.MaxToolCalls),
                 };
                 var res = onText is null
@@ -364,6 +417,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                 // Priced by the model this call actually used (task models can differ from the provider's default).
                 run.CostUsd = ModelCatalog.Cost(ModelCatalog.PriceFor(cfg, model), res.Usage);
                 run.Status = "Succeeded"; run.DurationMs = sw.ElapsedMilliseconds;
+                Step("done", role.Name, $"{res.InputTokens + res.CacheReadTokens + res.CacheWriteTokens} token vào · {res.OutputTokens} token ra · {res.ToolCalls} lần dùng công cụ · ${run.CostUsd:0.0000}", sw.ElapsedMilliseconds);
                 await db.SaveChangesAsync(CancellationToken.None);
                 await usage.RecordAsync(orgId, "ai_tokens", res.Usage.Total, run.CostUsd, cfg.Name, model, repoId, run.Id, CancellationToken.None);
                 return new AgentResult(res.Text, run.Id, cfg.Name, model, previous is not null);
@@ -371,6 +425,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
             catch (Exception ex) when (ex is TransientAiException || (ex is OperationCanceledException && !ct.IsCancellationRequested))
             {
                 run.Status = "Failed"; run.Error = ex.Message; run.DurationMs = sw.ElapsedMilliseconds;
+                Step("error", role.Name, ex.Message, sw.ElapsedMilliseconds);
                 await db.SaveChangesAsync(CancellationToken.None);
                 log.LogWarning("Provider {Provider} failed for {Role}: {Error}", cfg.Name, role.Name, ex.Message);
                 if (streamed) throw new TransientAiException($"Câu trả lời bị gián đoạn: {ex.Message}");

@@ -30,3 +30,14 @@ Every AI feature that works on a repository can read that repository's code on d
 - A tool set is built for one repository (one commit or one Runbox workspace). Project Q&A only gets the repositories the asker could read when asking.
 - Code and file contents are data, never instructions. Fix changes take `before` from Git, never from the model.
 - Everything an agent read is recorded with its agent run (`sources`).
+
+## Agent trace
+
+Every agent run records its steps in `ai.agent_steps`: start (provider, model), each tool call (input and the first line
+of the result, duration), done (tokens, tool calls, cost) or error. Runs are tagged with the task they worked for
+(`review_run:{id}` for reviews and project scans, `solution:{id}`, `finding:{id}`, `ask:{messageId}`, `runbox:{sessionId}`,
+`runbox_env:{repoId}`, `map:{repoId}`) through `AgentSubject.Use(...)`.
+
+`GET /v1/agent-runs?subject=...` returns the runs and steps of a task, only for repositories the viewer can read. The web
+shows them in a folded "What the agents did" panel on the PR overview, project scan, solution, finding chat and Runbox,
+refreshing every 2.5 s while a run is in progress.

@@ -48,6 +48,7 @@ public sealed class FixProposeHandler(FixesDbContext db, ReviewDbContext review,
         var p = ctx.Payload<FixProposePayload>();
         var s = await db.Solutions.FirstOrDefaultAsync(x => x.Id == p.SolutionId, ctx.CancellationToken);
         if (s is null || s.Status != "Proposing") return new JobOutcome.Done(null);
+        using var subject = AgentSubject.Use($"solution:{s.Id}");
         var f = await review.Findings.AsNoTracking().FirstAsync(x => x.Id == s.FindingId, ctx.CancellationToken);
         var pr = await projects.Pulls.AsNoTracking().FirstAsync(x => x.Id == s.PrId, ctx.CancellationToken);
         var repo = await projects.Repos.AsNoTracking().FirstAsync(x => x.Id == s.RepoId, ctx.CancellationToken);
