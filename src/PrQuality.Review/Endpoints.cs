@@ -114,7 +114,7 @@ public static class ReviewEndpoints
                 "findings" => desc ? rows.OrderByDescending(r => r.findings["critical"] * 1000 + r.findings["high"] * 100 + r.findingsTotal) : rows.OrderBy(r => r.findingsTotal),
                 _ => desc ? rows.OrderByDescending(r => r.UpdatedAt) : rows.OrderBy(r => r.UpdatedAt),
             }).ToList();
-            var size = Math.Clamp(pageSize ?? 20, 5, 100); var pg = Math.Max(1, page ?? 1);
+            var size = Math.Clamp(pageSize ?? 10, 5, 100); var pg = Math.Max(1, page ?? 1);
             return Ok(new { total = rows.Count, page = pg, pageSize = size, items = rows.Skip((pg - 1) * size).Take(size), authors = pulls.Select(p => p.AuthorLogin).Distinct().Order() });
         });
 
