@@ -164,6 +164,8 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
         var number = root.GetProperty("number").GetInt32();
         var info = await host.GetPullAsync(server, gref, number, ct);
         if (info is null) return "pull_not_found";
+        // A pull request closed or merged before the app knew it (e.g. older than the project) is not imported.
+        if (info.State != "open" && !await db.Pulls.AnyAsync(p => p.RepoId == repo.Id && p.Number == number, ct)) return "ignored_closed";
         var triggers = await db.Triggers.Where(t => t.RepoId == repo.Id).ToListAsync(ct);
         var cancelOld = triggers.Any(t => t.Enabled && t.CancelOnNewCommit);
         var synced = await sync.UpsertAsync(repo, info, cancelOld, ct);

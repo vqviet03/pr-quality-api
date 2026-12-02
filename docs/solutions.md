@@ -96,3 +96,23 @@ Each test may pick mock scenarios (`mocks: {mockId: scenario}`), switched while 
 ones on the runner, booted with the environment the AI set up. They are named `[AI] …`; a failing one becomes a finding.
 Before running, tests are checked: at most 6, known kinds and steps only, paths inside the app (no other host), one-line
 commands of at most 500 characters.
+
+## Scan options (what to scan)
+
+Before a scan (button **Scan now**, or saved as the default used by scheduled scans) the repository admin chooses:
+
+- **Targets**: code (potential issues), structure (the project map of the scanned commit) and requirements (read from the
+  project's documents — README, docs/, requirement/spec files — each checked against the code: passed, failed, unverified,
+  needs clarification; shown on the scan entry's Requirements tab; a failed one becomes a finding).
+- **Branch** (default branch when empty; another branch is listed from its Git tree).
+- **Paths**: folders or files to cover (whole repository when empty).
+- **Focus** (code): bugs, security, performance, error handling, duplication, leftover debug code, maintainability.
+- **Depth**: quick (100 files listed, 4 tool calls, 8 findings), standard (200, 12, 15), deep (400, 12, 25).
+
+Only the code scan waits for the code index. Closed or merged pull requests the app never saw (e.g. older than the
+project) are not imported from webhooks.
+
+## Nothing stays waiting
+
+A fix proposal that fails on its last attempt, fails unexpectedly, or is still "proposing" after 15 minutes shows as
+failed and can be run again (`POST /v1/solutions/{id}/retry`).

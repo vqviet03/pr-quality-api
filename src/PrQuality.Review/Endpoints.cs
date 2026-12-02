@@ -199,6 +199,7 @@ public static class ReviewEndpoints
             {
                 scanId = scan?.Id, canScan = a.Actions().Contains(RepoActions.Configure),
                 settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
+                options = ScanOptions.For(a.Repo, null), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
                 nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
                 runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt }),
                 findings = SeverityOrder.ToDictionary(x => x, x => counts.GetValueOrDefault(x)),
@@ -221,13 +222,18 @@ public static class ReviewEndpoints
             return Ok(new { nextRunAt = RepoScan.NextRun(repo, clock.UtcNow) });
         });
 
-        g.MapPost("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
+        g.MapPost("/repos/{id:guid}/scan", async (Guid id, ScanRequest? req, RepoAuthorizer auth, ProjectsDbContext projects, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
             if (!a.Actions().Contains("configure")) throw AppException.Forbidden("action_denied", "Chỉ người có quyền admin trên repository mới quét dự án.");
-            await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default);
-            await audit.WriteAsync("repo.scan_requested", "repository", id.ToString(), new { }, id);
-            return Results.Json(new { data = new { queued = true } }, statusCode: StatusCodes.Status202Accepted);
+            var options = ScanOptions.For(a.Repo, req?.Options);
+            if (options.Branch is { } b && await auth.HostFor(a.Server).GetBranchHeadAsync(a.Server, a.Ref, b, default) is null)
+                throw AppException.BadRequest("branch_not_found", $"Không có nhánh {b} trên Git.");
+            if (req?.SaveAsDefault == true)
+                await projects.Repos.Where(r => r.Id == id).ExecuteUpdateAsync(u => u.SetProperty(r => r.ScanOptionsJson, Json.Serialize(options)));
+            await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default, options);
+            await audit.WriteAsync("repo.scan_requested", "repository", id.ToString(), new { options }, id);
+            return Results.Json(new { data = new { queued = true, options } }, statusCode: StatusCodes.Status202Accepted);
         });
 
         g.MapGet("/pulls/{id:guid}/requirements", async (Guid id, Guid? runId, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
@@ -516,3 +522,4 @@ public static class ReviewRegistration
 }
 
 public sealed record ScanSettingsRequest(string Schedule, int Hour, int Weekday, string? TimeZone);
+public sealed record ScanRequest(ScanOptions? Options, bool SaveAsDefault = false);
