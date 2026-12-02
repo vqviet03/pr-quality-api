@@ -24,7 +24,7 @@
 | `Runner:Remote:Url`, `Runner:Remote:Token` | Địa chỉ runner service; token dùng chung nếu không dùng ID token Google (bỏ trống trên VM Google Cloud) |
 | `Runner:Service:Token`, `Runner:Service:AllowedCallers`, `Runner:Service:IdleMinutes` | Phía runner service: token dùng chung, hoặc email service account được gọi (Cloud Run IAM); xóa workspace không ai dùng sau N phút (30) |
 | `Runner:Root`, `Runner:Sandbox`, `Runner:Id` | Thư mục workspace, chế độ sandbox: `linux` (network namespace + uid riêng), `linux-uid` (uid riêng, chung mạng), `auto` (chọn `linux` nếu được), `none` (chỉ dev) |
-| `Runbox:Enabled`, `Runbox:MaxMinutes`, `Runbox:MaxActivePerUser`, `Runbox:HeartbeatGraceSeconds`, `Runbox:ReaperSeconds` | Runbox |
+| `Runbox:Enabled`, `Runbox:IdleMinutes` (30), `Runbox:MaxActivePerUser`, `Runbox:ViewerGraceSeconds` (180), `Runbox:LeaveGraceSeconds` (20), `Runbox:FirstViewerGraceSeconds` (90), `Runbox:ReaperSeconds` | Runbox: dừng sau bao lâu không thao tác, bao lâu một tab im lặng thì coi là đã rời, bao lâu sau khi người xem cuối cùng rời thì dừng |
 | `Review:CiWaitMinutes` | Thời gian chờ CI trước khi tự chạy kiểm chứng |
 | (PR đã merge/đóng) | Không tự review lại, kể cả khi có thay đổi hoặc job đang chờ; chỉ nút chạy thủ công mới chạy review. |
 | `Review:DebounceSeconds` | Review tự động (webhook) chờ chừng này giây yên tĩnh trước khi chạy (60); push liên tiếp chỉ review commit cuối. Chạy thủ công thì chạy ngay. 0 là tắt. |

@@ -1,3 +1,4 @@
+using PrQuality.Execution;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using System.Net;
@@ -14,18 +15,20 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
     public async Task Runbox_is_owner_only_applies_hot_and_restart_changes_replays_events_and_cleans_up()
     {
         var (owner, prId) = await Flows.Reviewed(f);
-        var other = await f.LoginAsync("linh-nguyen");
+        var reader = await f.LoginAsync("an-pham");     // read-only on the repository
+        var colleague = await f.LoginAsync("linh-nguyen"); // may run Runbox on the repository
         var session = await (await owner.Post("/v1/runbox", new { prId })).Data();
         var id = session.GetProperty("id").GetString()!;
-        Assert.InRange(session.GetProperty("remainingSeconds").GetInt32(), 55 * 60, 60 * 60);   // sessions last one hour
+        Assert.InRange(session.GetProperty("remainingSeconds").GetInt32(), 29 * 60, 30 * 60);   // stops after 30 minutes without activity
         using var beat = new CancellationTokenSource();
         _ = Task.Run(async () => { while (!beat.IsCancellationRequested) { try { await owner.Post($"/v1/runbox/{id}/heartbeat"); await Task.Delay(2000, beat.Token); } catch { } } });
         await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ready", 60);
 
-        // Only the owner can see, drive or preview the session.
-        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"/v1/runbox/{id}")).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"/v1/runbox/{id}/preview/exercises/new")).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await other.Post($"/v1/runbox/{id}/terminal", new { command = "ls" })).StatusCode);
+        // Someone who cannot run Runbox on the repository cannot see, drive or preview the session; a colleague who can may join it.
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/v1/runbox/{id}")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.GetAsync($"/v1/runbox/{id}/preview/exercises/new")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await reader.Post($"/v1/runbox/{id}/terminal", new { command = "ls" })).StatusCode);
+        Assert.True((await colleague.GetAsync($"/v1/runbox/{id}")).IsSuccessStatusCode);
         var html = await owner.GetStringAsync($"/v1/runbox/{id}/preview/exercises/new");
         Assert.Contains($"<base href=\"/v1/runbox/{id}/preview/\">", html);
 
@@ -91,12 +94,57 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public async Task Runbox_ends_when_heartbeats_stop()
+    public async Task Runbox_ends_when_nobody_opens_it()
     {
         var (owner, prId) = await Flows.Reviewed(f);
         var id = (await (await owner.Post("/v1/runbox", new { prId })).Data()).GetProperty("id").GetString()!;
         var ended = await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ended", 40);
-        Assert.Equal("heartbeat_lost", ended.GetProperty("session").GetProperty("endReason").GetString());
+        Assert.Equal("left", ended.GetProperty("session").GetProperty("endReason").GetString());
+    }
+
+    [Fact]
+    public async Task Runbox_keeps_running_while_any_view_is_open_and_stops_when_the_last_one_leaves()
+    {
+        var (owner, prId) = await Flows.Reviewed(f);
+        var colleague = await f.LoginAsync("linh-nguyen");
+        var id = (await (await owner.Post("/v1/runbox", new { prId })).Data()).GetProperty("id").GetString()!;
+        using var beat = new CancellationTokenSource();
+        var views = new System.Collections.Concurrent.ConcurrentDictionary<string, HttpClient>(new Dictionary<string, HttpClient> { ["tab-1"] = owner, ["tab-2"] = owner, ["other-person"] = colleague });
+        _ = Task.Run(async () =>
+        {
+            while (!beat.IsCancellationRequested)
+            {
+                foreach (var (view, c) in views) { try { await c.Post($"/v1/runbox/{id}/heartbeat?viewer={view}"); } catch { } }
+                try { await Task.Delay(1000, beat.Token); } catch { }
+            }
+        });
+        async Task Leave(string view) { views.TryRemove(view, out var c); await c!.Post($"/v1/runbox/{id}/close?viewer={view}"); }
+        string Status(System.Text.Json.JsonElement s) => s.GetProperty("session").GetProperty("status").GetString()!;
+        await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => Status(s) == "Ready", 60);
+
+        // One tab closes, then the owner's other tab: the colleague still has the session open, so it keeps running.
+        await Leave("tab-1");
+        await Leave("tab-2");
+        await Task.Delay(5000);
+        Assert.Equal("Ready", Status(await owner.GetData($"/v1/runbox/{id}")));
+        // The last view leaves: the session stops shortly after.
+        await Leave("other-person");
+        var ended = await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => Status(s) == "Ended", 30);
+        beat.Cancel();
+        Assert.Equal("left", ended.GetProperty("session").GetProperty("endReason").GetString());
+    }
+
+    [Fact]
+    public void Runbox_stops_after_thirty_minutes_without_activity_even_with_a_tab_open()
+    {
+        var o = new RunboxOptions.Lifecycle(TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(3), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(90));
+        var t0 = DateTimeOffset.UtcNow;
+        var p = new RunboxLive.Presence(t0);
+        p.Viewers["tab"] = t0.AddMinutes(31); p.EverViewed = true;   // the tab still reports, but nobody did anything
+        Assert.Null(RunboxLive.Decide(p, t0.AddMinutes(29), o));
+        Assert.Equal("idle", RunboxLive.Decide(p, t0.AddMinutes(31), o));
+        p.LastActivity = t0.AddMinutes(30);   // a click in the preview, a chat message…
+        Assert.Null(RunboxLive.Decide(p, t0.AddMinutes(31), o));
     }
 
     [Fact]

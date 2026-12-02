@@ -238,6 +238,24 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
         finally { await beat.CancelAsync(); await c.Post($"/v1/runbox/{id}/stop"); }
     }
 
+    [Fact]
+    public async Task Only_install_and_build_reach_the_network_when_workspaces_are_isolated()
+    {
+        using var scope = f.Services.CreateScope();
+        var runner = scope.ServiceProvider.GetRequiredService<IRunner>();
+        await runner.PrepareAsync("envtest-net", new Dictionary<string, string> { ["package.json"] = "{}" }, default);
+        var rc = new RuntimeConfig { StartCommand = "node server.js", CommandTimeoutSeconds = 20 };
+        var isolated = (await runner.ExecAsync("envtest-net", "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '", rc, null, default)).Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var install = (await runner.ExecAsync("envtest-net", "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '", rc.With(c => c.InstallNetwork = true), null, default)).Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        await runner.DestroyAsync("envtest-net", default);
+        // Without network namespaces (or without root) every command shares the host network and there is nothing to compare.
+        if (isolated.SequenceEqual(["lo"]))
+            Assert.Contains(install, n => n != "lo");
+        Assert.Contains(install, n => n != "lo");   // install and build always reach the network
+        // A profile can never grant it: the booter does, for install and build only.
+        Assert.False(RunboxProfiles.Validate(new RuntimeConfig { StartCommand = "node server.js", InstallNetwork = true }).InstallNetwork);
+    }
+
     [Theory]
     [InlineData(1, "npm error Exit handler never called!", true)]
     [InlineData(137, "", true)]

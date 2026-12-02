@@ -22,7 +22,7 @@ Mỗi module có `DbContext` riêng chỉ ánh xạ bảng trong schema của m�
 2. **Review** — job `review.run`: PR Reader trích yêu cầu → Reviewer tạo phát hiện có bằng chứng (file/dòng/diff) → kế hoạch kiểm chứng. Nếu CI đã chạy cùng kịch bản trên cùng commit (so `ScenarioHash` chuẩn hóa JSON) thì dùng lại, ngược lại xếp job `run.verify`.
 3. **Kiểm chứng** — API lấy đúng commit từ Git rồi gửi file sang runner. Runner tạo workspace riêng và chạy trong sandbox (`unshare -n`, `setpriv` với uid riêng mỗi workspace, `prlimit`); app web lắng nghe unix socket; Playwright (`runner-scripts/scenario.cjs`) chụp ảnh/trace và trả về dưới dạng byte. API lưu thành artifact có TTL.
 4. **Sửa** — phương án → bản nháp có `patchHash` → (1) duyệt phạm vi → (2) kiểm thử bắt buộc trước/sau (đạt khi không hồi quy + cải thiện, hoặc phát hiện tĩnh) → (3) xác nhận ghi Git. Phê duyệt gắn với repo/baseSha/nhánh/patchHash/người duyệt; bất kỳ thay đổi nào làm phê duyệt mất hiệu lực. Ghi Git idempotent và kiểm tra lại quyền Git hiện hành ngay trước khi ghi.
-5. **Runbox** — phiên 20 phút chỉ chủ sở hữu, heartbeat; Web preview cùng origin, Terminal, HTTP; sự kiện SSE có `seq` để phát lại sau khi mất kết nối.
+5. **Runbox** — phiên mở cho người tạo và người có quyền chạy Runbox trên repo; dừng khi bấm Dừng, khi người xem cuối cùng rời, hoặc sau 30 phút không thao tác; Web preview cùng origin, Terminal, HTTP; sự kiện SSE có `seq` để phát lại sau khi mất kết nối.
 
 ## Runner
 
@@ -53,7 +53,7 @@ Header `Authorization` được để nguyên cho app đang thử.
 
 Runner khởi động lại thì workspace mất. API trả `409 runbox_not_running`, và lượt kiểm chứng đang chạy được retry qua hàng đợi job.
 
-`Runner:Sandbox=auto` (mặc định của image runner): dùng `linux` nếu máy cho tạo network namespace, ngược lại `linux-uid`. `/healthz` của runner báo mức cô lập thực tế.
+`Runner:Sandbox=auto` (mặc định của image runner): dùng `linux` nếu máy cho tạo network namespace, ngược lại `linux-uid`. Cloud Run gen2 cho tạo network namespace nên runner ở đó dùng `linux`. Ở mức `linux`, chỉ bước cài thư viện và build của Runbox được ra mạng. `/healthz` của runner báo mức cô lập thực tế.
 
 ## Chỉ mục code và code lặp (không dùng AI)
 
