@@ -40,13 +40,17 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         (findings.Count == 0 ? "" :
             "\nFindings to check by running the app on its mock data (write at most one test each, with code = the finding code, only for ones visible at runtime: " +
             "a screen, an API response or a program's output). The test checks the correct behaviour, so it fails while the problem is there:\n" +
-            string.Join("\n", findings.Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title} — {f.Summary}"))) +
+            string.Join("\n", findings.Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title} — {f.Summary}" +
+                (f.Category == "security" && Json.Deserialize<SecurityDetail?>(f.SecurityJson ?? "", null) is { } sd
+                    ? $" [security {sd.Cwe}; attack: {sd.Attack}] — write an exploit test: send the attacker's input from the attack and expect the app to refuse it (e.g. 400/403/404, escaped output, no command run); it fails while the hole is open."
+                    : "")))) +
         (pages ? "\nAlso write up to 3 tests with code PAGE, kind playwright and no steps, opening the screens this code affects (route; viewport [1280,800] or [390,844]), " +
                  "so reviewers get screenshots. Write none if the project has no screens." : "");
 
     /// <summary>Open findings worth reproducing: ones the reviewer reported, at a place in the code.</summary>
     public static List<Finding> Reproducible(IEnumerable<Finding> findings) =>
-        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category != "duplication").Take(8).ToList();
+        findings.Where(f => f.Status is "open" or "fixing" && f.Origin == "ai" && f.FilePath is not null && f.Category != "duplication")
+            .OrderBy(f => f.Category == "security" ? 0 : 1).ThenBy(f => f.Severity switch { "critical" => 0, "high" => 1, "medium" => 2, _ => 3 }).Take(8).ToList();   // security holes first
 }
 
 public sealed class VerifyFindingsPayload { public Guid ReviewRunId { get; set; } }

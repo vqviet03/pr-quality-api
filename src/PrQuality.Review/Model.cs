@@ -32,6 +32,8 @@ public sealed class ReviewRun
     public string? PublishedUrl { get; set; }
     /// <summary>Screenshots of the screens this review or scan touched (<see cref="ReviewScreen"/>), taken on the app's mock data.</summary>
     public string ScreensJson { get; set; } = "[]";
+    /// <summary>What the security pass covered (<see cref="SecurityReport"/>); null when it did not run.</summary>
+    public string? SecurityJson { get; set; }
     public string? PublishMarker { get; set; }
     public bool PublishFellBack { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
@@ -86,7 +88,9 @@ public sealed class Finding
     public string Fingerprint { get; set; } = "";
     public string? GitCommentId { get; set; }
     public string? GitCommentUrl { get; set; }
-    /// <summary>ai | clone | runtime: how the finding was found (decides how a later review tells whether it is fixed).</summary>
+    /// <summary>Security details (<see cref="SecurityDetail"/>): CWE, source-to-sink trace, attack, fix, confidence; null for other findings.</summary>
+    public string? SecurityJson { get; set; }
+    /// <summary>ai | clone | runtime | rule: how the finding was found (decides how a later review tells whether it is fixed).</summary>
     public string Origin { get; set; } = "ai";
     /// <summary>Commit at which a later review found the code fixed.</summary>
     public string? ResolvedSha { get; set; }
