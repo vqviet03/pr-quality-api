@@ -501,6 +501,7 @@ public static class ReviewRegistration
         s.AddScoped<IReviewScheduler, ReviewScheduler>();
         s.AddScoped<IPrChangeListener, ReviewPrListener>();
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
+        s.AddScoped<PrQuality.Execution.IPullContextSource, ReviewPullContext>();
         s.AddScoped<IJobHandler, ReviewHandler>();
         s.AddScoped<IJobHandler, RepoScanHandler>();
         s.AddScoped<DuplicateFinder>();

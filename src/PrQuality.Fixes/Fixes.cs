@@ -654,6 +654,7 @@ public static class FixesRegistration
         s.AddScoped<FixService>();
         s.AddScoped<IJobHandler, FixProposeHandler>();
         s.AddScoped<IRunCompletionListener, FixRunListener>();
+        s.AddScoped<PrQuality.Execution.IPullContextSource, SolutionsPullContext>();
         s.AddScoped<IScanFindingsListener, ScanSolutionProposer>();
         return s;
     }

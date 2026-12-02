@@ -210,6 +210,34 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
     public void Progress_lines_show_time_memory_and_npm_activity(string probe, string expected) =>
         Assert.Equal(expected, RunboxBooter.ProgressLine("Đang cài", TimeSpan.FromSeconds(30), probe));
 
+    [Fact]
+    public async Task The_runbox_agent_can_look_up_the_pull_request_its_review_and_the_session()
+    {
+        var (c, prId) = await Flows.Reviewed(f);
+        var (id, beat) = await OpenAsync(c, prId);
+        try
+        {
+            using var scope = f.Services.CreateScope();
+            var sp = scope.ServiceProvider;
+            var db = sp.GetRequiredService<ExecutionDbContext>();
+            var session = await db.Sessions.AsNoTracking().FirstAsync(s => s.Id == Guid.Parse(id));
+            var tools = new RunboxContextTools(db, sp.GetRequiredService<ProjectsDbContext>(), sp.GetRequiredService<PrQuality.Projects.Code.RepoCode>(),
+                sp.GetServices<IPullContextSource>(), sp.GetRequiredService<RunboxLive>(), session);
+            JsonElement None() => JsonDocument.Parse("{}").RootElement;
+            var pr = await tools.RunAsync("get_pull_request", None(), default);
+            Assert.Contains($"#{session.PrNumber}", pr);
+            Assert.Contains("Changed files", pr);
+            var review = await tools.RunAsync("get_review", None(), default);
+            Assert.Contains("Criteria:", review);
+            Assert.Contains("F-01", review);
+            Assert.Contains("F-01 ·", await tools.RunAsync("get_review", JsonDocument.Parse("{\"code\":\"F-01\"}").RootElement, default));
+            Assert.Contains($"Session {session.Code}", await tools.RunAsync("get_session", None(), default));
+            await Http.Eventually(() => tools.RunAsync("get_session_logs", None(), default), l => l.Contains("[system]"), 30);
+            Assert.Contains("fix options", (await tools.RunAsync("get_solutions", None(), default)).ToLowerInvariant().Replace("no fix options", "fix options"));
+        }
+        finally { await beat.CancelAsync(); await c.Post($"/v1/runbox/{id}/stop"); }
+    }
+
     [Theory]
     [InlineData(1, "npm error Exit handler never called!", true)]
     [InlineData(137, "", true)]
