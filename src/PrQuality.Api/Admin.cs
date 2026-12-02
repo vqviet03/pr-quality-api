@@ -43,12 +43,16 @@ public static class AdminEndpoints
             return Ok(list);
         });
 
-        a.MapPut("/secrets/{name}", async (string name, SecretValueRequest req, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IAuditSink audit, CancellationToken ct) =>
+        a.MapPut("/secrets/{name}", async (string name, SecretValueRequest req, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IAuditSink audit,
+            PrQuality.Projects.WebhookInstaller webhooks, CancellationToken ct) =>
         {
             await policy.RequireAsync(Permissions.SecretsManage);
             await store.SetAsync(name, req.Value ?? "", user.UserId, ct);
             await audit.WriteAsync("secret.updated", "secret", name);
-            return Ok(await store.DescribeAsync(name, ct));
+            // A webhook secret changed: update the webhook on every repository that uses it, so Git keeps reaching the app.
+            var webhooks0 = await webhooks.SyncForSecretAsync(name, ct);
+            var info = await store.DescribeAsync(name, ct);
+            return Ok(new { info.Name, info.Source, info.Hint, info.UpdatedAt, webhooks = webhooks0 });
         });
 
         a.MapDelete("/secrets/{name}", async (string name, DbSecretStore store, AccessPolicy policy, IAuditSink audit, CancellationToken ct) =>

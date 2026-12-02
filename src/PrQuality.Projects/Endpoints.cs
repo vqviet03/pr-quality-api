@@ -167,6 +167,16 @@ public static class ProjectsEndpoints
             return Ok(new { branch = a.Repo.DefaultBranch, sha = head, checks });
         });
 
+        // Points the repository's Git webhook at the app with the current secret (after the secret changed, or a webhook was removed).
+        g.MapPost("/{id:guid}/webhook", async (Guid id, RepoAuthorizer auth, WebhookInstaller installer, IAuditSink audit) =>
+        {
+            var a = await auth.RequireAsync(id, RepoAction.Configure);
+            var result = await installer.SyncAsync(a.Repo, default);
+            await audit.WriteAsync("repo.webhook_synced", "repo", id.ToString(), new { result.Outcome, result.Error }, id);
+            if (result.Outcome == "failed") throw AppException.Conflict("webhook_sync_failed", result.Error ?? "Không cập nhật được webhook.");
+            return Ok(result);
+        });
+
         g.MapPost("/{id:guid}/sync", async (Guid id, RepoAuthorizer auth, ProjectsDbContext db, PrSyncService sync, IClock clock) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
@@ -308,6 +318,7 @@ public static class ProjectsRegistration
         s.AddScoped<IGitHost, GitHubHost>();
         s.AddScoped<RepoAuthorizer>();
         s.AddScoped<PrSyncService>();
+        s.AddScoped<WebhookInstaller>();
         s.AddScoped<WebhookProcessor>();
         s.AddScoped<MapService>();
         s.AddScoped<IJobHandler, MapIndexHandler>();

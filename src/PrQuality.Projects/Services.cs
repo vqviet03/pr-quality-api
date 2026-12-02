@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Configuration;
 using PrQuality.Access;
 using PrQuality.Projects.Git;
 using PrQuality.Shared;
@@ -240,5 +241,51 @@ WHERE ""GitServerId""={serverId} AND ""DeliveryId""={deliveryId} AND ""ClaimId""
         db.TriggerRuns.Add(run);
         await db.SaveChangesAsync(ct);
         return run.Outcome;
+    }
+}
+
+/// <summary>Outcome of pointing one repository's webhook at the app with the current secret.</summary>
+public sealed record WebhookSyncResult(Guid RepoId, string Repo, string Outcome, string? Error);
+
+/// <summary>
+/// Keeps each repository's Git webhook in step with the app: the callback URL and the current webhook secret (portal value first,
+/// then configuration). Used after the secret changes, so nobody has to edit webhooks on Git by hand.
+/// </summary>
+public sealed class WebhookInstaller(ProjectsDbContext db, AccessDbContext access, IEnumerable<IGitHost> hosts, ISecretStore secrets, IConfiguration config,
+    Microsoft.Extensions.Logging.ILogger<WebhookInstaller> log)
+{
+    public string CallbackUrl(GitServer server) => $"{(config["App:WebhookBaseUrl"] ?? config["App:PublicApiUrl"])?.TrimEnd('/')}/v1/webhooks/{server.Id}";
+
+    public async Task<WebhookSyncResult> SyncAsync(Repository repo, CancellationToken ct)
+    {
+        var name = $"{repo.Owner}/{repo.Name}";
+        var server = await access.GitServers.AsNoTracking().FirstAsync(s => s.Id == repo.GitServerId, ct);
+        var secret = secrets.Get(server.WebhookSecretRef);
+        if (string.IsNullOrEmpty(secret)) return new(repo.Id, name, "failed", $"Chưa có khóa webhook ({server.WebhookSecretRef}). Đặt khóa trong Quản trị → Khóa bí mật.");
+        try
+        {
+            var outcome = await hosts.First(h => h.Kind == server.Kind).SyncWebhookAsync(server, new GitRepoRef(repo.Owner, repo.Name), CallbackUrl(server), secret, ct);
+            await db.Repos.Where(r => r.Id == repo.Id).ExecuteUpdateAsync(u => u.SetProperty(r => r.WebhookInstalled, true), ct);
+            return new(repo.Id, name, outcome, null);
+        }
+        catch (AppException ex)
+        {
+            log.LogWarning("Webhook sync for {Repo} failed: {Error} {Detail}", name, ex.Message, ex.Details);
+            var noAdmin = ex.Code == "git_error" && (ex.Details?.ToString() ?? "").Contains("Not Found", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("403") || ex.Message.Contains("404");
+            return new(repo.Id, name, "failed", noAdmin
+                ? "Tài khoản Git dùng để cập nhật không có quyền admin trên repository (cần quyền admin để sửa webhook). Người có quyền admin đăng nhập bằng Git rồi bấm cài lại."
+                : ex.Message);
+        }
+    }
+
+    /// <summary>Every repository whose server uses the secret <paramref name="secretName"/>.</summary>
+    public async Task<List<WebhookSyncResult>> SyncForSecretAsync(string secretName, CancellationToken ct)
+    {
+        var servers = await access.GitServers.AsNoTracking().Where(s => s.WebhookSecretRef == secretName).Select(s => s.Id).ToListAsync(ct);
+        if (servers.Count == 0) return [];
+        var repos = await db.Repos.AsNoTracking().Where(r => servers.Contains(r.GitServerId)).ToListAsync(ct);
+        var results = new List<WebhookSyncResult>();
+        foreach (var r in repos) results.Add(await SyncAsync(r, ct));
+        return results;
     }
 }
