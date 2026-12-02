@@ -121,10 +121,19 @@ App__WebhookBaseUrl=https://api-cqe.eeslern.com
 
 Ảnh chụp màn hình, trace và log của các lượt chạy thử mặc định nằm trên ổ đĩa VM (`Storage__Provider=local`). Muốn lưu trên Neon:
 
-1. **Project ở vùng có Object Storage.** Neon chỉ hỗ trợ `aws-us-east-1`, `aws-us-east-2`, `aws-eu-central-1`, `aws-ap-southeast-1`. Các project `prq-*` hiện ở `aws-us-west-2` nên cần một project riêng cho file, ví dụ `prq-storage` ở `aws-us-east-2` (gần VM nhất trong các vùng hỗ trợ). Project này không cần database.
-2. **Bucket private**, ví dụ `prq-artifacts` (Neon Console → Storage, hoặc `neon buckets create prq-artifacts`).
-3. **Credential** có quyền `storage:read` và `storage:write` (Neon Console → Connect → Storage, hoặc `neon credentials create --scope storage:read --scope storage:write`). Secret chỉ hiện một lần.
-4. Thêm vào `PRQ_ENV_FILE` các dòng `Storage__Provider=s3` và `Storage__S3__*` như trong [`deploy/vm/env.example`](../deploy/vm/env.example), rồi deploy lại.
+1. **Project ở vùng có Object Storage.** Neon chỉ hỗ trợ `aws-us-east-1`, `aws-us-east-2`, `aws-eu-central-1`, `aws-ap-southeast-1`. Các project `prq-*` của database ở `aws-us-west-2` nên file nằm ở các project riêng. Gói Free cho mỗi project 5 GB Object Storage và 5 GB băng thông ra mỗi tháng, nên app chia file ra nhiều project. Đã tạo sẵn 4 project ở `aws-ap-southeast-1`, mỗi project một bucket private `prq-artifacts` trên nhánh `main`:
+
+   | Project | Tên trong app | Endpoint |
+   | --- | --- | --- |
+   | `prq-storage-1` (`sparkling-fog-26881876`) | `s1` | `https://br-wild-glitter-bin7qfbn.storage.c-5.ap-southeast-1.aws.neon.tech` |
+   | `prq-storage-2` (`fragrant-dust-13170828`) | `s2` | `https://br-wandering-pond-biwj869v.storage.c-5.ap-southeast-1.aws.neon.tech` |
+   | `prq-storage-3` (`withered-wave-73270796`) | `s3` | `https://br-soft-tooth-bimr9uw8.storage.c-5.ap-southeast-1.aws.neon.tech` |
+   | `prq-storage-4` (`snowy-union-37886585`) | `s4` | `https://br-late-union-bi2gfpq5.storage.c-5.ap-southeast-1.aws.neon.tech` |
+
+2. **Credential cho từng project** với quyền `storage:read` và `storage:write` (Neon Console → project → Connect → Storage, hoặc `neon credentials create --project-id <id> --scope storage:read --scope storage:write`). Secret chỉ hiện một lần.
+3. Thêm vào `PRQ_ENV_FILE` dòng `Storage__Provider=s3` và một nhóm `Storage__S3__Targets__<i>__*` cho mỗi project (Name, Endpoint, Region `ap-southeast-1`, Bucket `prq-artifacts`, AccessKeyId, SecretAccessKey) như trong [`deploy/vm/env.example`](../deploy/vm/env.example), rồi deploy lại.
+
+**Cách chia file.** File mới được rải đều lên các bucket theo khóa. Bucket nào từ chối ghi (đầy, hết hạn mức) thì file tự chuyển sang bucket kế tiếp. Khóa lưu trong DB có dạng `@s2/…` nên đọc và xóa luôn đúng bucket. Khi một bucket gần 5 GB, thêm `Storage__S3__Targets__<i>__ReadOnly=true` cho nó: file cũ vẫn xem được, file mới sang bucket khác. Cần thêm chỗ thì tạo project mới cùng vùng, thêm bucket và credential, rồi thêm một nhóm `Targets` với **tên mới** (không đổi tên nhóm cũ, vì khóa cũ dựa vào tên). Chỉ một bucket thì vẫn dùng được kiểu cũ `Storage__S3__Endpoint`, `Bucket`…
 
 File cũ trên ổ VM không được chuyển sang; chúng hết hạn theo chính sách lưu ở **Quản trị → Lưu bằng chứng**.
 
