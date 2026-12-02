@@ -48,4 +48,16 @@ public sealed class JobQueueTests(NoWorkerFactory f) : IClassFixture<NoWorkerFac
         Assert.Equal(job.Id, claimed!.Id);
         Assert.Equal("slow", claimed.LeaseOwner);
     }
+
+    [Fact]
+    public async Task Two_scans_requested_within_the_same_second_are_both_queued()
+    {
+        using var scope = f.Services.CreateScope();
+        var q = scope.ServiceProvider.GetRequiredService<JobQueue>();
+        var db = scope.ServiceProvider.GetRequiredService<JobsDbContext>();
+        var repo = new PrQuality.Projects.Repository { Id = Guid.NewGuid(), OrgId = DemoSeed.OrgId };
+        await PrQuality.Projects.RepoScan.QueueAsync(q, repo, "a", default);
+        await PrQuality.Projects.RepoScan.QueueAsync(q, repo, "b", default);
+        Assert.Equal(2, await db.Jobs.CountAsync(j => j.Kind == PrQuality.Projects.RepoScan.JobKind && j.GroupKey == $"repo-scan:{repo.Id}"));
+    }
 }
