@@ -18,6 +18,12 @@ public interface IPrChangeListener
     Task OnChecksUpdatedAsync(Repository repo, string sha, CancellationToken ct);
 }
 
+/// <summary>Implemented by Review: a review thread on Git was resolved or reopened by someone.</summary>
+public interface IReviewThreadListener
+{
+    Task OnThreadChangedAsync(Repository repo, int prNumber, IReadOnlyList<string> commentIds, bool resolved, CancellationToken ct);
+}
+
 /// <summary>Implemented by Review/AI: queues a review run (idempotent per PR + commit + description version).</summary>
 public interface IReviewScheduler
 {
@@ -92,7 +98,7 @@ public sealed class TriggerEvaluator
 
 /// <summary>Webhook intake: HMAC verification, delivery de-duplication, PR sync and trigger evaluation.</summary>
 public sealed class WebhookProcessor(ProjectsDbContext db, AccessDbContext access, ISecretStore secrets, PrSyncService sync,
-    IEnumerable<IGitHost> hosts, IEnumerable<IReviewScheduler> schedulers, IEnumerable<IPrChangeListener> listeners, Code.CodeIndexService codeIndex, IClock clock, ILogger<WebhookProcessor> log)
+    IEnumerable<IGitHost> hosts, IEnumerable<IReviewScheduler> schedulers, IEnumerable<IPrChangeListener> listeners, Code.CodeIndexService codeIndex, IClock clock, ILogger<WebhookProcessor> log, IEnumerable<IReviewThreadListener> threadListeners)
 {
     public static bool VerifySignature(string secret, byte[] body, string? header)
     {
@@ -147,6 +153,17 @@ VALUES ({server.Id},{deliveryId},{evt},{action},{repoName},'processing',{clock.U
             var sha = root.TryGetProperty("check_run", out var cr) ? cr.GetProperty("head_sha").GetString() : root.TryGetProperty("sha", out var s) ? s.GetString() : null;
             if (sha is not null) foreach (var l in listeners) await l.OnChecksUpdatedAsync(repo, sha, ct);
             return "checks_updated";
+        }
+        // Someone resolved or reopened a review thread on Git: the findings it belongs to follow.
+        if (evt == "pull_request_review_thread")
+        {
+            var resolvedAction = action switch { "resolved" => true, "unresolved" => false, _ => (bool?)null };
+            var prNumber = root.TryGetProperty("pull_request", out var prNode) && prNode.TryGetProperty("number", out var num) ? num.GetInt32() : 0;
+            if (resolvedAction is null || prNumber == 0) return "ignored";
+            var ids = root.TryGetProperty("thread", out var thread) && thread.TryGetProperty("comments", out var comments) && comments.ValueKind == JsonValueKind.Array
+                ? comments.EnumerateArray().Select(c => c.GetProperty("id").ToString()).ToList() : [];
+            foreach (var l in threadListeners) await l.OnThreadChangedAsync(repo, prNumber, ids, resolvedAction.Value, ct);
+            return resolvedAction.Value ? "thread_resolved" : "thread_reopened";
         }
         // A push to the default branch keeps the code index current (only the changed files are processed).
         if (evt == "push")

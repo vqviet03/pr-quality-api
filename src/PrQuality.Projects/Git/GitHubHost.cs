@@ -57,7 +57,31 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         var p = repo?["permissions"];
         if (p is null) return null;
         bool B(string k) => p[k]?.GetValue<bool>() == true;
-        return B("admin") ? "admin" : B("maintain") || B("push") ? "write" : B("pull") ? "read" : null;
+        var perm = B("admin") ? "admin" : B("maintain") || B("push") ? "write" : B("pull") ? "read" : null;
+        // A public repository is readable by everyone: read access alone does not relate the user to it. Only its owner,
+        // collaborators and members of the organization or teams given access count; others do not see the project.
+        if (perm == "read" && repo?["private"]?.GetValue<bool>() == false && !await RelatedAsync(s, identity, token, r, ct)) return null;
+        return perm;
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTimeOffset At, HashSet<string> Repos)> Related = new();
+
+    /// <summary>Repositories the user owns, collaborates on, or reaches through an organization or team (cached for 5 minutes).</summary>
+    private async Task<bool> RelatedAsync(GitServer s, GitIdentity identity, string token, GitRepoRef r, CancellationToken ct)
+    {
+        if (!Related.TryGetValue(identity.Id, out var c) || DateTimeOffset.UtcNow - c.At > TimeSpan.FromMinutes(5))
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (var page = 1; page <= 10; page++)
+            {
+                var arr = (await Send(Req(HttpMethod.Get, s, $"user/repos?affiliation=owner,collaborator,organization_member&per_page=100&page={page}", token), ct))?.AsArray();
+                if (arr is null || arr.Count == 0) break;
+                foreach (var x in arr) if (x?["full_name"]?.GetValue<string>() is { } n) set.Add(n);
+                if (arr.Count < 100) break;
+            }
+            Related[identity.Id] = c = (DateTimeOffset.UtcNow, set);
+        }
+        return c.Repos.Contains(r.FullName);
     }
 
     public async Task<List<GitRepoSummary>> ListUserReposAsync(GitServer s, GitIdentity identity, CancellationToken ct)
@@ -120,7 +144,7 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         {
             var arr = (await Send(Req(HttpMethod.Get, s, path, await Token(s, r, ct)), ct))!.AsArray();
             list.AddRange(arr.Where(c => c!["body"]?.GetValue<string>()?.Contains(marker) == true)
-                .Select(c => new GitPostedComment(c!["id"]!.ToJsonString(), c["html_url"]!.GetValue<string>(), c["path"]?.GetValue<string>(), c["line"]?.GetValue<int?>())));
+                .Select(c => new GitPostedComment(c!["id"]!.ToJsonString(), c["html_url"]!.GetValue<string>(), c["path"]?.GetValue<string>(), c["line"]?.GetValue<int?>(), c["body"]?.GetValue<string>())));
         }
         return list;
     }
@@ -211,13 +235,75 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         return new GitWriteResult(sha, p!["html_url"]!.GetValue<string>(), p["number"]!.GetValue<int>());
     }
 
+    /// <summary>Webhook events the app listens to: pull requests, CI checks, pushes to the default branch, resolved review threads.</summary>
+    private static readonly string[] Events = ["pull_request", "check_run", "push", "pull_request_review_thread"];
+
+    public async Task EnsureWebhookEventsAsync(GitServer s, GitRepoRef r, string callbackUrl, CancellationToken ct)
+    {
+        var hooks = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/hooks", await Token(s, r, ct)), ct))!.AsArray();
+        var hook = hooks.FirstOrDefault(h => h!["config"]?["url"]?.GetValue<string>() == callbackUrl);
+        if (hook is null) return;
+        var have = hook["events"]?.AsArray().Select(e => e!.GetValue<string>()).ToHashSet() ?? [];
+        var missing = Events.Where(e => !have.Contains(e)).ToArray();
+        if (missing.Length > 0)
+            await Send(Req(HttpMethod.Patch, s, $"repos/{r.FullName}/hooks/{hook["id"]!.ToJsonString()}", await Token(s, r, ct), new { add_events = missing }), ct);
+    }
+
+    public async Task ReplyToCommentAsync(GitServer s, GitRepoRef r, int n, string commentId, string body, CancellationToken ct) =>
+        await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/pulls/{n}/comments/{commentId}/replies", await Token(s, r, ct), new { body }), ct);
+
+    /// <summary>GraphQL endpoint: api.github.com/graphql, or /api/graphql on GitHub Enterprise Server (REST is /api/v3).</summary>
+    private static string GraphQl(GitServer s)
+    {
+        var api = s.ApiUrl.TrimEnd('/');
+        return api.EndsWith("/api/v3", StringComparison.OrdinalIgnoreCase) ? api[..^"/v3".Length] + "/graphql" : api + "/graphql";
+    }
+
+    private async Task<JsonNode?> Graph(GitServer s, GitRepoRef r, string query, object variables, CancellationToken ct)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Post, GraphQl(s)) { Content = JsonContent.Create(new { query, variables }) };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await Token(s, r, ct));
+        var res = await Send(req, ct);
+        if (res?["errors"] is JsonArray { Count: > 0 } errors) throw new AppException(502, "git_error", "Máy chủ Git trả lỗi GraphQL.", errors.ToJsonString());
+        return res?["data"];
+    }
+
+    private const string ThreadsQuery =
+        "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){" +
+        "reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}";
+
+    /// <summary>Review threads have no REST API: find the thread whose first comment is this one, then resolve or reopen it.</summary>
+    public async Task<bool> SetThreadResolvedAsync(GitServer s, GitRepoRef r, int n, string commentId, bool resolved, CancellationToken ct)
+    {
+        if (!long.TryParse(commentId, out var id)) return false;
+        string? after = null;
+        for (var page = 0; page < 10; page++)
+        {
+            var data = await Graph(s, r, ThreadsQuery, new { owner = r.Owner, name = r.Name, number = n, after }, ct);
+            var threads = data?["repository"]?["pullRequest"]?["reviewThreads"];
+            var thread = threads?["nodes"]?.AsArray().FirstOrDefault(t => t?["comments"]?["nodes"]?.AsArray().FirstOrDefault()?["databaseId"]?.GetValue<long>() == id);
+            if (thread is not null)
+            {
+                if (thread["isResolved"]?.GetValue<bool>() == resolved) return true;
+                var mutation = resolved
+                    ? "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
+                    : "mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}";
+                await Graph(s, r, mutation, new { id = thread["id"]!.GetValue<string>() }, ct);
+                return true;
+            }
+            if (threads?["pageInfo"]?["hasNextPage"]?.GetValue<bool>() != true) return false;
+            after = threads["pageInfo"]!["endCursor"]!.GetValue<string>();
+        }
+        return false;
+    }
+
     public async Task<bool> EnsureWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct)
     {
         var hooks = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/hooks", await Token(s, r, ct)), ct))!.AsArray();
         if (hooks.Any(h => h!["config"]?["url"]?.GetValue<string>() == callbackUrl)) return true;
         await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/hooks", await Token(s, r, ct), new
         {
-            name = "web", active = true, events = new[] { "pull_request", "check_run", "push" },
+            name = "web", active = true, events = Events,
             config = new { url = callbackUrl, content_type = "json", secret, insecure_ssl = "0" },
         }), ct);
         return true;

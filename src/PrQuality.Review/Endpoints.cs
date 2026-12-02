@@ -59,7 +59,8 @@ public static class ReviewEndpoints
     public static object FindingDto(Finding f, ReviewRun? run, PullRequest pr) => new
     {
         f.Id, f.Code, f.Title, f.Summary, f.Severity, f.Verification, f.Status, f.FilePath, f.Line, f.EndLine, f.CommitSha, f.Category, f.CreatedAt, f.RequirementId,
-        f.GitCommentUrl, stale = run is not null && (run.Status == "Stale" || run.HeadSha != pr.HeadSha), reviewRunId = f.ReviewRunId,
+        f.GitCommentUrl, f.ResolvedSha, f.ResolvedBy, gitThread = f.GitInline ? f.GitThreadState ?? "open" : null,
+        stale = run is not null && (run.Status == "Stale" || run.HeadSha != pr.HeadSha), reviewRunId = f.ReviewRunId,
     };
 
     public static void MapReview(this IEndpointRouteBuilder app)
@@ -352,13 +353,14 @@ public static class ReviewEndpoints
             });
         });
 
-        g.MapPatch("/findings/{id:guid}", async (Guid id, FindingStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit) =>
+        g.MapPatch("/findings/{id:guid}", async (Guid id, FindingStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit, ReviewThreadSync threads) =>
         {
-            var f = await db.Findings.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
-            await LoadPr(f.PrId, projects, auth, RepoAction.Operate);
+            var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
+            var (pr, a) = await LoadPr(f.PrId, projects, auth, RepoAction.Operate);
             if (req.Status is not ("open" or "fixing" or "resolved" or "dismissed")) throw AppException.BadRequest("invalid_status", "Trạng thái không hợp lệ.");
-            f.Status = req.Status;
-            await db.SaveChangesAsync();
+            // The finding is the same on every review of the pull request; its Git thread follows (resolved or reopened).
+            var copies = await threads.SetStatusAsync(f.PrId, f.Code, req.Status, "user", null, default);
+            await threads.SyncAsync(a.Server, auth.HostFor(a.Server), a.Ref, pr.Number, copies, default);
             await audit.WriteAsync("finding.status_changed", "finding", id.ToString(), new { req.Status, req.Reason }, f.RepoId);
             return Ok(new { ok = true });
         });
@@ -508,6 +510,8 @@ public static class ReviewRegistration
         s.AddScoped<IPrChangeListener, ReviewPrListener>();
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
         s.AddScoped<PrQuality.Execution.IPullContextSource, ReviewPullContext>();
+        s.AddScoped<ReviewThreadSync>();
+        s.AddScoped<IReviewThreadListener, ReviewThreadListener>();
         s.AddScoped<IJobHandler, ReviewHandler>();
         s.AddScoped<IJobHandler, RepoScanHandler>();
         s.AddScoped<DuplicateFinder>();

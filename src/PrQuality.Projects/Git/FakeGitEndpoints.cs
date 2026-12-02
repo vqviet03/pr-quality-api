@@ -104,6 +104,21 @@ public static class FakeGitEndpoints
             return new { data = await Deliver(wh, access, req.ServerId, "pull_request", new { action = req.Action, number = p.Number, repository = new { full_name = req.Repo }, sender = new { login = p.AuthorLogin } }) };
         });
 
+        // A person resolves (or reopens) a review thread on the server: the comment is marked and the webhook is delivered.
+        sim.MapPost("/resolve-thread", async (ResolveThreadRequest req, FakeGitDbContext db, WebhookProcessor wh, AccessDbContext access, ICurrentUser user) =>
+        {
+            if (!user.IsAuthenticated) throw AppException.Unauthorized();
+            var repo = await db.Repos.FirstAsync(r => r.ServerId == req.ServerId && r.FullName == req.Repo);
+            var c = await db.Comments.FirstAsync(x => x.RepoId == repo.Id && x.Number == req.Number && x.Id == req.CommentId && x.Kind == "inline");
+            c.Resolved = req.Resolved;
+            await db.SaveChangesAsync();
+            return new { data = await Deliver(wh, access, req.ServerId, "pull_request_review_thread", new
+            {
+                action = req.Resolved ? "resolved" : "unresolved", pull_request = new { number = req.Number }, repository = new { full_name = req.Repo },
+                thread = new { comments = new[] { new { id = c.Id } } }, sender = new { login = "minh-tran" },
+            }) };
+        });
+
         sim.MapPost("/grant", async (GrantRequest req, FakeGitDbContext db, ICurrentUser user) =>
         {
             if (!user.IsAuthenticated) throw AppException.Unauthorized();
@@ -163,4 +178,5 @@ public sealed record PushRequest(Guid ServerId, string Repo, string Branch, Dict
 public sealed record EditPullRequest(Guid ServerId, string Repo, int Number, string? Title, string? Body, string? AddLabel);
 public sealed record PrEventRequest(Guid ServerId, string Repo, int Number, string Action);
 public sealed record GrantRequest(Guid ServerId, string Repo, string Login, string? Permission);
+public sealed record ResolveThreadRequest(Guid ServerId, string Repo, int Number, long CommentId, bool Resolved);
 public sealed record CheckRequest(Guid ServerId, string Repo, string Sha, string Name, string Conclusion, string? ConfigHash, string? Summary);

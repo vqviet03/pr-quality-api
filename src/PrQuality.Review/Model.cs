@@ -84,6 +84,16 @@ public sealed class Finding
     public string Fingerprint { get; set; } = "";
     public string? GitCommentId { get; set; }
     public string? GitCommentUrl { get; set; }
+    /// <summary>ai | clone | runtime: how the finding was found (decides how a later review tells whether it is fixed).</summary>
+    public string Origin { get; set; } = "ai";
+    /// <summary>Commit at which a later review found the code fixed.</summary>
+    public string? ResolvedSha { get; set; }
+    /// <summary>review | user | git: who resolved it (a later review, a person in the portal, a person on Git).</summary>
+    public string? ResolvedBy { get; set; }
+    /// <summary>The Git comment is an inline review comment, i.e. a thread that can be resolved on Git.</summary>
+    public bool GitInline { get; set; }
+    /// <summary>open | resolved: state last set on the Git thread (null: never set).</summary>
+    public string? GitThreadState { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
 }
 
