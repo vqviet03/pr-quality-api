@@ -103,6 +103,19 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
     public async Task<List<GitPullInfo>> ListOpenPullsAsync(GitServer s, GitRepoRef r, CancellationToken ct) =>
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls?state=open&per_page=50", await Token(s, r, ct)), ct))!.AsArray().Select(p => MapPull(p!)).ToList();
 
+    public async Task<List<GitPullInfo>> ListAllPullsAsync(GitServer s, GitRepoRef r, int max, CancellationToken ct)
+    {
+        var token = await Token(s, r, ct);
+        var list = new List<GitPullInfo>();
+        for (var page = 1; list.Count < max; page++)
+        {
+            var arr = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}", token), ct))!.AsArray();
+            list.AddRange(arr.Select(p => MapPull(p!)));
+            if (arr.Count < 100) break;
+        }
+        return list.Take(max).ToList();
+    }
+
     public async Task<GitPullInfo?> GetPullAsync(GitServer s, GitRepoRef r, int n, CancellationToken ct)
     {
         var p = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls/{n}", await Token(s, r, ct)), ct, allow404: true);
