@@ -26,7 +26,7 @@ public sealed record GitChangedFile(string Path, string Status, int Additions, i
 public sealed record GitTreeEntry(string Path, string Sha, long Size);
 public sealed record GitCheckRun(string Name, string Status, string? Conclusion, string? DetailsUrl, string? ConfigHash, DateTimeOffset? CompletedAt, string? Summary);
 public sealed record GitInlineComment(string Path, int Line, string Body);
-public sealed record GitPostedComment(string Id, string Url, string? Path, int? Line);
+public sealed record GitPostedComment(string Id, string Url, string? Path, int? Line, string? Body = null);
 public sealed record GitReviewResult(string? ReviewId, string? ReviewUrl, List<GitPostedComment> Comments, bool InlineFellBackToSummary);
 public sealed record GitBranchPolicy(bool Exists, bool Protected, bool AllowForcePush, string? HeadSha);
 public sealed record GitWriteResult(string Sha, string Url, int? PullNumber);
@@ -59,6 +59,35 @@ public interface IGitHost
     Task<GitWriteResult?> FindPullByHeadAsync(GitServer server, GitRepoRef repo, string headBranch, CancellationToken ct);
     Task<GitWriteResult> CreateDraftPullAsync(GitServer server, GitRepoRef repo, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct);
     Task<bool> EnsureWebhookAsync(GitServer server, GitRepoRef repo, string callbackUrl, string secret, CancellationToken ct);
+    /// <summary>Adds the events this version listens to (review threads) to an existing webhook; no-op when there is none.</summary>
+    Task EnsureWebhookEventsAsync(GitServer server, GitRepoRef repo, string callbackUrl, CancellationToken ct);
+    /// <summary>Replies in the thread of an inline review comment.</summary>
+    Task ReplyToCommentAsync(GitServer server, GitRepoRef repo, int number, string commentId, string body, CancellationToken ct);
+    /// <summary>Resolves (or reopens) the review thread of an inline comment. False when the server cannot.</summary>
+    Task<bool> SetThreadResolvedAsync(GitServer server, GitRepoRef repo, int number, string commentId, bool resolved, CancellationToken ct);
+}
+
+/// <summary>The lines of the new version a pull request diff shows (added and context lines), i.e. where inline comments may go.</summary>
+public static class DiffLines
+{
+    public static HashSet<int> Right(string? patch)
+    {
+        var lines = new HashSet<int>();
+        if (string.IsNullOrEmpty(patch)) return lines;
+        var n = 0;
+        foreach (var raw in patch.Split('\n'))
+        {
+            if (raw.StartsWith("@@"))
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(raw, @"\+(\d+)");
+                n = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                continue;
+            }
+            if (n == 0 || raw.Length == 0 || raw.StartsWith('-') || raw.StartsWith('\\')) continue;
+            lines.Add(n++);
+        }
+        return lines;
+    }
 }
 
 public static class GitLinks
