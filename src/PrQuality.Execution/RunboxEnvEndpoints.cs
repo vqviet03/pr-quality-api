@@ -147,13 +147,8 @@ public static class RunboxEnvEndpoints
         });
     }
 
-    private static async Task<RunboxSession> Owned(ExecutionDbContext db, ICurrentUser user, Guid id)
-    {
-        if (!user.IsAuthenticated) throw AppException.Unauthorized();
-        var s = await db.Sessions.FirstOrDefaultAsync(x => x.Id == id && x.OwnerUserId == user.UserId) ?? throw AppException.NotFoundOrForbidden("phiên Runbox");
-        if (s.Status == "Ended") throw new AppException(410, "session_ended", "Phiên Runbox đã kết thúc. Mở phiên mới để tiếp tục.", new { s.EndReason });
-        return s;
-    }
+    private static Task<RunboxSession> Owned(ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, Guid id) =>
+        RunboxAccess.SessionAsync(db, user, auth, id, false);
 
     private static RunboxLive.State Live(RunboxLive live, Guid id) =>
         live.Sessions.GetValueOrDefault(id) is { Workspace.Length: > 0 } st ? st : throw AppException.Conflict("runbox_not_running", "Môi trường của phiên không chạy trên runner này.");
@@ -161,15 +156,15 @@ public static class RunboxEnvEndpoints
     /// <summary>Guide (places to check) and mocks of a running session.</summary>
     public static void MapRunboxGuide(RouteGroupBuilder g)
     {
-        g.MapGet("/{id:guid}/guide", async (Guid id, ExecutionDbContext db, ICurrentUser user) =>
+        g.MapGet("/{id:guid}/guide", async (Guid id, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             return Ok(Json.Deserialize(s.GuideJson, new RunboxGuide()));
         });
 
-        g.MapPost("/{id:guid}/guide/regenerate", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine) =>
+        g.MapPost("/{id:guid}/guide/regenerate", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine, RepoAuthorizer auth) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             if (s.Status != "Ready") throw AppException.Conflict("runbox_not_ready", "Đợi ứng dụng khởi động xong.");
             s.GuideJson = Json.Serialize(new RunboxGuide { Status = "generating" });
             await db.SaveChangesAsync();
@@ -179,9 +174,9 @@ public static class RunboxEnvEndpoints
 
         // Opens a place to check: serves the mock scenarios it needs (no restart), points the preview at its route and viewport,
         // and returns the steps the preview runs for the user.
-        g.MapPost("/{id:guid}/guide/{targetId}/apply", async (Guid id, string targetId, ExecutionDbContext db, ICurrentUser user, RunboxLive live, IRunner runner, RunboxEvents events, IClock clock) =>
+        g.MapPost("/{id:guid}/guide/{targetId}/apply", async (Guid id, string targetId, ExecutionDbContext db, ICurrentUser user, RunboxLive live, IRunner runner, RunboxEvents events, IClock clock, RepoAuthorizer auth) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             var target = Json.Deserialize(s.GuideJson, new RunboxGuide()).Targets.FirstOrDefault(t => t.Id == targetId) ?? throw AppException.NotFoundOrForbidden("mục cần xem");
             var st = Live(live, id);
             if (target.Mocks.Count > 0)
@@ -199,9 +194,9 @@ public static class RunboxEnvEndpoints
             return Ok(new { target, settings });
         });
 
-        g.MapGet("/{id:guid}/mocks", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxLive live, IRunner runner) =>
+        g.MapGet("/{id:guid}/mocks", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxLive live, IRunner runner, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, id);
+            await Owned(db, user, auth, id);
             var st = Live(live, id);
             var mocks = await ReadMocksAsync(runner, st);
             var hits = new List<JsonObject>();
@@ -224,9 +219,9 @@ public static class RunboxEnvEndpoints
             });
         });
 
-        g.MapPut("/{id:guid}/mocks/{mockId}", async (Guid id, string mockId, MockScenarioRequest req, ExecutionDbContext db, ICurrentUser user, RunboxLive live, IRunner runner, RunboxEvents events) =>
+        g.MapPut("/{id:guid}/mocks/{mockId}", async (Guid id, string mockId, MockScenarioRequest req, ExecutionDbContext db, ICurrentUser user, RunboxLive live, IRunner runner, RunboxEvents events, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, id);
+            await Owned(db, user, auth, id);
             var st = Live(live, id);
             var mocks = await ReadMocksAsync(runner, st);
             var m = mocks.FirstOrDefault(x => x.Id == mockId) ?? throw AppException.NotFoundOrForbidden("mock");

@@ -131,27 +131,34 @@ public static class ExecutionEndpoints
         app.MapRunboxEnvironments();
     }
 
-    private static async Task<RunboxSession> Owned(ExecutionDbContext db, ICurrentUser user, Guid id, bool allowEnded = false)
-    {
-        if (!user.IsAuthenticated) throw AppException.Unauthorized();
-        // Non-owners get the same answer as a missing session.
-        var s = await db.Sessions.FirstOrDefaultAsync(x => x.Id == id && x.OwnerUserId == user.UserId) ?? throw AppException.NotFoundOrForbidden("phiên Runbox");
-        if (!allowEnded && s.Status == "Ended") throw new AppException(410, "session_ended", "Phiên Runbox đã kết thúc. Mở phiên mới để tiếp tục.", new { s.EndReason });
-        return s;
-    }
+    private static Task<RunboxSession> Owned(ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, Guid id, bool allowEnded = false) =>
+        RunboxAccess.SessionAsync(db, user, auth, id, allowEnded);
 
-    private static object SessionDto(RunboxSession s, IClock clock) => new
+    /// <param name="idleLeft">Seconds before the session stops for lack of activity (from the live presence when known).</param>
+    private static object SessionDto(RunboxSession s, IClock clock, int? idleLeft = null) => new
     {
         s.Id, s.Code, s.RepoId, s.PrId, s.PrNumber, s.CommitSha, s.SolutionId, s.SolutionLabel, s.DraftVersion, s.WorkspaceVersion, s.Status, s.EndReason,
-        s.CreatedAt, s.ExpiresAt, s.LastSeq, remainingSeconds = Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
+        s.CreatedAt, s.ExpiresAt, s.LastSeq, remainingSeconds = s.Status == "Ended" ? 0 : idleLeft ?? Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
         tools = Json.Deserialize(s.ToolsJson, Array.Empty<string>()), settings = Json.Deserialize(s.SettingsJson, new RunboxSettings()),
         previewBase = $"/v1/runbox/{s.Id}/preview/",
     };
 
     private static void MapRunbox(RouteGroupBuilder g)
     {
+        // Anything a person does in a session (chat, terminal, HTTP, changes, settings…) keeps it alive. Reporting presence,
+        // leaving and the app's own preview traffic do not; clicks inside the preview are reported by the page with the heartbeat.
+        g.AddEndpointFilter(async (ctx, next) =>
+        {
+            var result = await next(ctx);
+            var req = ctx.HttpContext.Request;
+            if (!HttpMethods.IsGet(req.Method) && !HttpMethods.IsHead(req.Method) && req.RouteValues.TryGetValue("id", out var raw) && Guid.TryParse(raw?.ToString(), out var sid)
+                && !req.Path.Value!.Contains("/preview/") && !req.Path.Value.EndsWith("/heartbeat") && !req.Path.Value.EndsWith("/close"))
+                ctx.HttpContext.RequestServices.GetRequiredService<RunboxLive>().Touch(sid, ctx.HttpContext.RequestServices.GetRequiredService<IClock>().UtcNow);
+            return result;
+        });
+
         g.MapPost("", async (OpenRunboxRequest req, RepoAuthorizer auth, ProjectsDbContext projects, ExecutionDbContext db, WorkspaceBuilder builder,
-            IEnumerable<IDraftSource> drafts, RunboxEngine engine, RunboxEvents events, ICurrentUser user, IClock clock, IConfiguration config, IAuditSink audit, IRunner runner) =>
+            IEnumerable<IDraftSource> drafts, RunboxEngine engine, RunboxLive live, RunboxEvents events, ICurrentUser user, IClock clock, IConfiguration config, IAuditSink audit, IRunner runner) =>
         {
             var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
             var a = await auth.RequireAsync(pr.RepoId, RepoAction.Operate);
@@ -168,11 +175,12 @@ public static class ExecutionEndpoints
             {
                 Id = Guid.NewGuid(), Code = $"RB-{Random.Shared.Next(100, 999)}{Random.Shared.Next(0, 9)}", OrgId = a.Repo.OrgId, OwnerUserId = user.UserId, RepoId = pr.RepoId,
                 PrId = pr.Id, PrNumber = pr.Number, CommitSha = seed?.BaseSha ?? pr.HeadSha, SolutionId = seed?.SolutionId, SolutionLabel = seed?.Label, DraftVersion = seed?.Version,
-                ToolsJson = profile.ToolsJson, CreatedAt = now, ExpiresAt = now + RunboxOptions.MaxLifetime(config), LastHeartbeat = now, RunnerId = runner.Id,
+                ToolsJson = profile.ToolsJson, CreatedAt = now, ExpiresAt = now + RunboxOptions.Of(config).Idle, LastHeartbeat = now, RunnerId = runner.Id,
                 SettingsJson = Json.Serialize(new RunboxSettings { Route = rc.DefaultRoute, Viewport = rc.Viewports.FirstOrDefault() ?? [1280, 800] }),
             };
             db.Sessions.Add(s);
             await db.SaveChangesAsync();
+            live.PresenceOf(s.Id, now);
             await audit.WriteAsync("runbox.opened", "runbox", s.Id.ToString(), new { s.Code, pr.Number, s.SolutionLabel, s.DraftVersion }, pr.RepoId);
             var files = await builder.FilesAsync(a.Repo, s.CommitSha, seed?.Changes, default);
             _ = Task.Run(() => engine.StartAsync(s.Id, files, rc));
@@ -186,46 +194,51 @@ public static class ExecutionEndpoints
             return Ok(list.Select(s => SessionDto(s, clock)));
         });
 
-        g.MapGet("/{id:guid}", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock, ProjectsDbContext projects) =>
+        g.MapGet("/{id:guid}", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock, ProjectsDbContext projects, RepoAuthorizer auth, RunboxLive live, IConfiguration config) =>
         {
-            var s = await Owned(db, user, id, allowEnded: true);
+            var s = await Owned(db, user, auth, id, allowEnded: true);
             var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == s.RepoId);
             var scenarios = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == s.RepoId && x.Enabled).Select(x => new { x.Id, x.Name, x.Kind }).ToListAsync();
             var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
             return Ok(new
             {
-                session = SessionDto(s, clock), scenarios,
+                session = SessionDto(s, clock, live.Presences.ContainsKey(s.Id) ? live.IdleLeft(s.Id, RunboxOptions.Of(config).Idle, clock.UtcNow) : null), scenarios,
                 config = new { source = new { commit = s.CommitSha, solution = s.SolutionLabel, draftVersion = s.DraftVersion }, rc.Routes, rc.Viewports, rc.ReadinessPath, rc.HotReloadGlobs, rc.StartCommand, rc.BuildCommand, resources = new { rc.CpuSeconds, rc.MemoryMb, rc.CommandTimeoutSeconds }, network = rc.Network, rc.AllowWriteResend, evidencePolicy = "Lưu ảnh/trace 30 ngày, log 30 ngày" },
             });
         });
 
-        g.MapPatch("/{id:guid}", async (Guid id, RunboxSettings req, ExecutionDbContext db, ICurrentUser user, IClock clock) =>
+        g.MapPatch("/{id:guid}", async (Guid id, RunboxSettings req, ExecutionDbContext db, ICurrentUser user, IClock clock, RepoAuthorizer auth) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             s.SettingsJson = Json.Serialize(req);
             await db.SaveChangesAsync();
             return Ok(SessionDto(s, clock));
         });
 
-        g.MapPost("/{id:guid}/heartbeat", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock) =>
+        // Each open view (tab) reports every 15 s, saying whether the person did something since the last report. Nothing
+        // is written to the database.
+        g.MapPost("/{id:guid}/heartbeat", async (Guid id, string? viewer, bool? active, ExecutionDbContext db, ICurrentUser user, IClock clock, RepoAuthorizer auth, RunboxLive live, IConfiguration config) =>
         {
-            var s = await Owned(db, user, id);
-            s.LastHeartbeat = clock.UtcNow;
-            await db.SaveChangesAsync();
-            return Ok(new { s.Status, s.ExpiresAt, remainingSeconds = (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds, s.LastSeq });
+            var s = await Owned(db, user, auth, id);
+            var now = clock.UtcNow;
+            live.Seen(s.Id, string.IsNullOrEmpty(viewer) ? $"user:{user.UserId}" : viewer[..Math.Min(64, viewer.Length)], now);
+            if (active == true) live.Touch(s.Id, now);
+            var left = live.IdleLeft(s.Id, RunboxOptions.Of(config).Idle, now);
+            return Ok(new { s.Status, expiresAt = now.AddSeconds(left), remainingSeconds = left, s.LastSeq });
         });
 
-        // Called with navigator.sendBeacon when the tab closes (no custom header possible; CSRF-exempt, owner-only).
-        g.MapPost("/{id:guid}/close", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine) =>
+        // A view leaves: its tab closed (navigator.sendBeacon, so no custom header: CSRF-exempt) or the person left the Runbox
+        // screen. The session stops shortly after the last view leaves, unless another tab or person still has it open.
+        g.MapPost("/{id:guid}/close", async (Guid id, string? viewer, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IClock clock) =>
         {
-            var s = await Owned(db, user, id, allowEnded: true);
-            await engine.StopAsync(s.Id, "tab_closed");
+            var s = await Owned(db, user, auth, id, allowEnded: true);
+            live.Left(s.Id, string.IsNullOrEmpty(viewer) ? null : viewer, clock.UtcNow);
             return Ok(new { ok = true });
         });
 
-        g.MapPost("/{id:guid}/stop", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine, IAuditSink audit) =>
+        g.MapPost("/{id:guid}/stop", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine, IAuditSink audit, RepoAuthorizer auth) =>
         {
-            var s = await Owned(db, user, id, allowEnded: true);
+            var s = await Owned(db, user, auth, id, allowEnded: true);
             await engine.StopAsync(s.Id, "stopped_by_owner");
             await audit.WriteAsync("runbox.stopped", "runbox", s.Id.ToString(), new { s.Code }, s.RepoId);
             return Ok(new { ok = true });
@@ -234,7 +247,7 @@ public static class ExecutionEndpoints
         // Realtime: SSE with per-session sequence numbers. Reconnect with Last-Event-ID (or ?after=) replays what was missed.
         g.MapGet("/{id:guid}/events", async (Guid id, long? after, HttpContext http, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, Notifier notifier) =>
         {
-            var s = await Owned(db, user, id, allowEnded: true);
+            var s = await Owned(db, user, auth, id, allowEnded: true);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var last = after ?? (long.TryParse(http.Request.Headers["Last-Event-ID"], out var l) ? l : 0);
             http.Response.Headers.ContentType = "text/event-stream";
@@ -258,9 +271,9 @@ public static class ExecutionEndpoints
             }
         });
 
-        g.MapGet("/{id:guid}/events/history", async (Guid id, long? after, ExecutionDbContext db, ICurrentUser user) =>
+        g.MapGet("/{id:guid}/events/history", async (Guid id, long? after, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, id, allowEnded: true);
+            await Owned(db, user, auth, id, allowEnded: true);
             return Ok(await db.Events.AsNoTracking().Where(e => e.SessionId == id && e.Seq > (after ?? 0)).OrderBy(e => e.Seq).Take(1000)
                 .Select(e => new { e.Seq, e.Channel, e.Type, e.Version, e.CreatedAt, payload = e.PayloadJson }).ToListAsync());
         });
@@ -268,7 +281,7 @@ public static class ExecutionEndpoints
         // The answer streams on the chat channel from a background job; the request returns at once with the message id.
         g.MapPost("/{id:guid}/chat", async (Guid id, ChatRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEvents events, JobQueue jobs) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             // The Runbox chat asks the AI to change code.
             await auth.RequireAsync(s.RepoId, RepoAction.AiEdit);
@@ -280,9 +293,9 @@ public static class ExecutionEndpoints
             return Results.Json(new { data = new { messageId = msgId, status = "answering" } }, statusCode: StatusCodes.Status202Accepted);
         });
 
-        g.MapGet("/{id:guid}/changes", async (Guid id, ExecutionDbContext db, ICurrentUser user) =>
+        g.MapGet("/{id:guid}/changes", async (Guid id, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, id, allowEnded: true);
+            await Owned(db, user, auth, id, allowEnded: true);
             var list = await db.Changes.AsNoTracking().Where(c => c.SessionId == id).OrderBy(c => c.CreatedAt).ToListAsync();
             return Ok(list.Select(c => new
             {
@@ -292,9 +305,9 @@ public static class ExecutionEndpoints
             }));
         });
 
-        g.MapPost("/{id:guid}/changes", async (Guid id, UserChangeRequest req, ExecutionDbContext db, ICurrentUser user, RunboxEvents events, IClock clock) =>
+        g.MapPost("/{id:guid}/changes", async (Guid id, UserChangeRequest req, ExecutionDbContext db, ICurrentUser user, RunboxEvents events, IClock clock, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, id);
+            await Owned(db, user, auth, id);
             if (req.Kind is not ("code" or "test" or "mock" or "fixture" or "request")) throw AppException.BadRequest("invalid_kind", "Loại thay đổi không hợp lệ.");
             var change = new RunboxChange { Id = Guid.NewGuid(), SessionId = id, Code = $"C-{await db.Changes.CountAsync(c => c.SessionId == id) + 1}", Kind = req.Kind, Title = req.Title, ProposedBy = "user", ChangesJson = Json.Serialize(req.Changes ?? []), RequestJson = req.Request is null ? null : Json.Serialize(req.Request), CreatedAt = clock.UtcNow };
             db.Changes.Add(change);
@@ -305,7 +318,7 @@ public static class ExecutionEndpoints
 
         g.MapPost("/{id:guid}/changes/{cid:guid}/{op}", async (Guid id, Guid cid, string op, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEngine engine, RunboxEvents events, IServiceScopeFactory scopes) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var c = await db.Changes.FirstOrDefaultAsync(x => x.Id == cid && x.SessionId == id) ?? throw AppException.NotFoundOrForbidden("thay đổi");
             var files = Json.Deserialize(c.ChangesJson, new List<FileChange>());
@@ -334,7 +347,7 @@ public static class ExecutionEndpoints
 
         g.MapPost("/{id:guid}/terminal", async (Guid id, TerminalRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner, RunboxEvents events) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var st = live.Sessions.GetValueOrDefault(id) ?? throw AppException.Conflict("runbox_not_running", "Môi trường chưa sẵn sàng.");
             if (string.IsNullOrWhiteSpace(req.Command) || req.Command.Length > 2000) throw AppException.BadRequest("invalid_command", "Lệnh trống hoặc quá dài.");
@@ -351,7 +364,7 @@ public static class ExecutionEndpoints
 
         g.MapPost("/{id:guid}/http", async (Guid id, HttpToolRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner, RunboxEvents events) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var st = live.Sessions.GetValueOrDefault(id) ?? throw AppException.Conflict("runbox_not_running", "Môi trường chưa sẵn sàng.");
             var result = await RunboxHttp.SendAsync(runner, st, req);
@@ -363,22 +376,22 @@ public static class ExecutionEndpoints
 
         g.MapPost("/{id:guid}/rerun", async (Guid id, RerunRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, IServiceScopeFactory scopes) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             _ = Task.Run(() => RunboxTests.RerunAsync(scopes, id, req.Target, "chạy lại thủ công"));
             return Ok(new { queued = true, version = s.WorkspaceVersion });
         });
 
-        g.MapPost("/{id:guid}/screenshot", async (Guid id, ScreenshotRequest req, ExecutionDbContext db, ICurrentUser user, IServiceScopeFactory scopes) =>
+        g.MapPost("/{id:guid}/screenshot", async (Guid id, ScreenshotRequest req, ExecutionDbContext db, ICurrentUser user, IServiceScopeFactory scopes, RepoAuthorizer auth) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             _ = Task.Run(() => RunboxTests.ScreenshotAsync(scopes, id, req.Route, req.Viewport));
             return Ok(new { queued = true, version = s.WorkspaceVersion });
         });
 
-        g.MapGet("/{id:guid}/artifacts", async (Guid id, ExecutionDbContext db, ICurrentUser user, ArtifactService svc) =>
+        g.MapGet("/{id:guid}/artifacts", async (Guid id, ExecutionDbContext db, ICurrentUser user, ArtifactService svc, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, id, allowEnded: true);
+            await Owned(db, user, auth, id, allowEnded: true);
             var arts = await db.Artifacts.AsNoTracking().Where(a => a.SessionId == id).OrderByDescending(a => a.CreatedAt).ToListAsync();
             return Ok(arts.Select(a => ArtifactDto(a, svc, user.UserId)));
         });
@@ -386,7 +399,7 @@ public static class ExecutionEndpoints
         // Authenticated preview: owner-only reverse proxy to the app's unix socket. HTML gets a <base> and a console bridge.
         g.Map("/{id:guid}/preview/{**path}", async (Guid id, string? path, HttpContext http, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner) =>
         {
-            var s = await Owned(db, user, id);
+            var s = await Owned(db, user, auth, id);
             var st = live.Sessions.GetValueOrDefault(id);
             if (st is null || s.Status is "Starting" || !st.AppStarted) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
             var target = (path ?? "") + http.Request.QueryString;
@@ -420,7 +433,8 @@ public static class ExecutionEndpoints
         });
     }
 
-    private const string ConsoleBridge = "(function(){['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){try{parent.postMessage({prqConsole:true,level:k,text:Array.prototype.map.call(arguments,String).join(' ')},location.origin)}catch(e){}o.apply(console,arguments)}});window.addEventListener('error',function(e){try{parent.postMessage({prqConsole:true,level:'error',text:String(e.message)},location.origin)}catch(_){}})})();";
+    // Also tells the Runbox page when the person clicks, types or scrolls in the preview (activity keeps the session alive).
+    private const string ConsoleBridge = "(function(){['log','info','warn','error','debug'].forEach(function(k){var o=console[k];console[k]=function(){try{parent.postMessage({prqConsole:true,level:k,text:Array.prototype.map.call(arguments,String).join(' ')},location.origin)}catch(e){}o.apply(console,arguments)}});window.addEventListener('error',function(e){try{parent.postMessage({prqConsole:true,level:'error',text:String(e.message)},location.origin)}catch(_){}})})();(function(){var t=0;['pointerdown','keydown','wheel','touchstart'].forEach(function(e){addEventListener(e,function(){var n=Date.now();if(n-t>5000){t=n;try{parent.postMessage({prqActivity:true},'*')}catch(x){}}},{capture:true,passive:true})})})();";
 
     private static string PreviewNotReady(string status) =>
         $"<!doctype html><meta charset=utf-8><body style='font-family:Roboto,system-ui;display:grid;place-items:center;height:90vh;color:#506985'><div><b>Môi trường đang {(status == "Failed" ? "lỗi" : "khởi động")}…</b><p>Preview tự tải lại khi readiness đạt.</p></div><script>setTimeout(function(){{location.reload()}},2000)</script></body>";
