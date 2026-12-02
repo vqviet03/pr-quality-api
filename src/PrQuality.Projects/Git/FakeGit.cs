@@ -15,7 +15,7 @@ public sealed class FakeRepo { public Guid Id { get; set; } public Guid ServerId
 public sealed class FakeCommit { public string Sha { get; set; } = ""; public Guid RepoId { get; set; } public string? ParentSha { get; set; } public string Message { get; set; } = ""; public string FilesJson { get; set; } = "{}"; public string Author { get; set; } = ""; public DateTimeOffset CreatedAt { get; set; } }
 public sealed class FakeRef { public Guid RepoId { get; set; } public string Branch { get; set; } = ""; public string Sha { get; set; } = ""; public bool Protected { get; set; } public bool AllowForcePush { get; set; } = true; }
 public sealed class FakePull { public Guid RepoId { get; set; } public int Number { get; set; } public string Title { get; set; } = ""; public string Body { get; set; } = ""; public string AuthorLogin { get; set; } = ""; public string HeadBranch { get; set; } = ""; public string BaseBranch { get; set; } = ""; public string State { get; set; } = "open"; public bool Draft { get; set; } public string LabelsJson { get; set; } = "[]"; public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset UpdatedAt { get; set; } }
-public sealed class FakeComment { public long Id { get; set; } public Guid RepoId { get; set; } public int Number { get; set; } public string Body { get; set; } = ""; public string? Path { get; set; } public int? Line { get; set; } public string CommitSha { get; set; } = ""; public string Author { get; set; } = ""; public string Kind { get; set; } = "issue"; public DateTimeOffset CreatedAt { get; set; } }
+public sealed class FakeComment { public long Id { get; set; } public Guid RepoId { get; set; } public int Number { get; set; } public string Body { get; set; } = ""; public string? Path { get; set; } public int? Line { get; set; } public string CommitSha { get; set; } = ""; public string Author { get; set; } = ""; public string Kind { get; set; } = "issue"; public DateTimeOffset CreatedAt { get; set; } public bool Resolved { get; set; } public long? ReplyTo { get; set; } }
 public sealed class FakeCheck { public long Id { get; set; } public Guid RepoId { get; set; } public string Sha { get; set; } = ""; public string Name { get; set; } = ""; public string Status { get; set; } = "completed"; public string? Conclusion { get; set; } public string? ConfigHash { get; set; } public string? Summary { get; set; } public DateTimeOffset CompletedAt { get; set; } }
 public sealed class FakeGrant { public Guid RepoId { get; set; } public string UserId { get; set; } = ""; public string Permission { get; set; } = "read"; }
 public sealed class FakeOAuthCode { public string Code { get; set; } = ""; public Guid ServerId { get; set; } public string UserId { get; set; } = ""; public DateTimeOffset ExpiresAt { get; set; } }
@@ -203,7 +203,7 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
     {
         var repo = await Repo(s, r, ct);
         var list = await db.Comments.AsNoTracking().Where(c => c.RepoId == repo.Id && c.Number == n && c.Body.Contains(marker)).ToListAsync(ct);
-        return list.Select(c => new GitPostedComment(c.Id.ToString(), CommentUrl(s, repo, c), c.Path, c.Line)).ToList();
+        return list.Select(c => new GitPostedComment(c.Id.ToString(), CommentUrl(s, repo, c), c.Path, c.Line, c.Body)).ToList();
     }
 
     public async Task<GitReviewResult> PostReviewAsync(GitServer s, GitRepoRef r, int n, string sha, string summary, IReadOnlyList<GitInlineComment> inline, string marker, CancellationToken ct)
@@ -230,7 +230,7 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
         await db.SaveChangesAsync(ct);
         var review = result[0];
         return new GitReviewResult(review.Id.ToString(), CommentUrl(s, repo, review),
-            result.Where(c => c.Path is not null).Select(c => new GitPostedComment(c.Id.ToString(), CommentUrl(s, repo, c), c.Path, c.Line)).ToList(), !valid && inline.Count > 0);
+            result.Where(c => c.Path is not null).Select(c => new GitPostedComment(c.Id.ToString(), CommentUrl(s, repo, c), c.Path, c.Line, c.Body)).ToList(), !valid && inline.Count > 0);
     }
 
     public async Task<GitBranchPolicy> GetBranchPolicyAsync(GitServer s, GitRepoRef r, string branch, CancellationToken ct)
@@ -296,6 +296,27 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
     }
 
     public Task<bool> EnsureWebhookAsync(GitServer s, GitRepoRef r, string callbackUrl, string secret, CancellationToken ct) => Task.FromResult(true);
+    public Task EnsureWebhookEventsAsync(GitServer s, GitRepoRef r, string callbackUrl, CancellationToken ct) => Task.CompletedTask;
+
+    public async Task ReplyToCommentAsync(GitServer s, GitRepoRef r, int n, string commentId, string body, CancellationToken ct)
+    {
+        var repo = await Repo(s, r, ct);
+        var parent = await db.Comments.FirstAsync(c => c.RepoId == repo.Id && c.Number == n && c.Id == long.Parse(commentId), ct);
+        db.Comments.Add(new FakeComment { RepoId = repo.Id, Number = n, Body = body, Path = parent.Path, Line = parent.Line, CommitSha = parent.CommitSha,
+            Author = await Actor(s, r, repo, "read", ct), Kind = "reply", ReplyTo = parent.Id, CreatedAt = clock.UtcNow });
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<bool> SetThreadResolvedAsync(GitServer s, GitRepoRef r, int n, string commentId, bool resolved, CancellationToken ct)
+    {
+        if (!(await ProbeAsync(s, ct)).InlineComments || !long.TryParse(commentId, out var id)) return false;
+        var repo = await Repo(s, r, ct);
+        var c = await db.Comments.FirstOrDefaultAsync(x => x.RepoId == repo.Id && x.Number == n && x.Id == id && x.Kind == "inline", ct);
+        if (c is null) return false;
+        c.Resolved = resolved;
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
 
     public Task<bool> HasCommitMessageAsync(string sha, string marker) => db.Commits.AsNoTracking().AnyAsync(c => c.Sha == sha && c.Message.Contains(marker));
 

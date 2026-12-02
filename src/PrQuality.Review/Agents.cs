@@ -10,7 +10,15 @@ public sealed record ExtractedRequirement(string Text, string Kind, string Sourc
 public sealed record ReaderOutput(string Summary, List<ExtractedRequirement> Requirements, string? TestGuide);
 
 public sealed record ReviewFile(string Path, string? Before, string? After);
-public sealed record ReviewerContext(List<(string Code, string Text)> Requirements, List<ReviewFile> Files);
+public sealed record ReviewerContext(List<(string Code, string Text)> Requirements, List<ReviewFile> Files)
+{
+    /// <summary>Findings an earlier review of this pull request reported that are still open.</summary>
+    public List<PreviousFinding> Previous { get; init; } = [];
+}
+/// <summary>A still-open finding of an earlier review, shown to the reviewer so it says whether the new code fixed it.</summary>
+public sealed record PreviousFinding(string Code, string Title, string Summary, string? Path, int? Line);
+/// <summary>The reviewer's answer for an earlier finding: fixed | still_open | unclear, with its current place when still open.</summary>
+public sealed record PreviousStatus(string Code, string Status, string? Path, int? Line);
 public sealed record SourceRef(string Path, int Line, int? EndLine = null, string? Sha = null);
 public sealed record Verdict(string Code, string Status, string Rationale, List<SourceRef> Sources);
 public sealed record ProposedFinding(string Title, string Summary, string Severity, string Category, string? Path, int? Line, string? RequirementCode, string? Condition, string? Impact, string Verification)
@@ -18,7 +26,10 @@ public sealed record ProposedFinding(string Title, string Summary, string Severi
     /// <summary>Last line of the flagged block (inclusive); the block is just <see cref="Line"/> when absent.</summary>
     public int? EndLine { get; init; }
 }
-public sealed record ReviewerOutput(string Summary, List<Verdict> Verdicts, List<ProposedFinding> Findings);
+public sealed record ReviewerOutput(string Summary, List<Verdict> Verdicts, List<ProposedFinding> Findings)
+{
+    public List<PreviousStatus>? Previous { get; init; }
+}
 
 public sealed record PlannerScenario(Guid Id, string Name, string Kind, string[] Tags);
 public sealed record PlannerContext(List<(string Code, string Text, string Status)> Requirements, List<PlannerScenario> Scenarios)
@@ -126,7 +137,16 @@ public sealed class ReviewerFixture : IFixtureResponder
                 verdicts.Add(new Verdict(code, CriterionStatus.Unverified, sources.Count > 0 ? "Có mã liên quan trong diff; cần bằng chứng chạy thực tế." : "Chưa tìm thấy mã liên quan trong diff; cần bằng chứng chạy thực tế.", sources));
         }
         var summary = $"{c.Files.Count} file thay đổi, {c.Requirements.Count} tiêu chí, {findings.Count} phát hiện từ đọc mã.";
-        return new ReviewerOutput(summary, verdicts, findings);
+        // An earlier finding is still open when the same problem shows up again (same title and file), otherwise it was fixed.
+        var previous = new List<PreviousStatus>();
+        foreach (var p in c.Previous)
+        {
+            var again = findings.FirstOrDefault(f => f.Title == p.Title && f.Path == p.Path);
+            if (again is null) { previous.Add(new PreviousStatus(p.Code, "fixed", null, null)); continue; }
+            findings.Remove(again);
+            previous.Add(new PreviousStatus(p.Code, "still_open", again.Path, again.Line));
+        }
+        return new ReviewerOutput(summary, verdicts, findings) { Previous = previous };
     }
 
     /// <summary>Finds code in the changed files that matches quoted phrases or distinctive words of the requirement.</summary>
