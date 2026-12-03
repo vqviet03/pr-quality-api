@@ -21,7 +21,7 @@ public sealed class AiContractRulesTests
         var schema = AiSchema.For<EnvProposal>();
         Assert.True(AiSchema.IsOpen(schema));
         Assert.False(AiSchema.IsOpen(AiSchema.For<GuideAnswer>()));
-        Assert.Empty(AiSchema.Check(System.Text.Json.JsonDocument.Parse("""{"profile":{"any":1},"supported":true,"reason":null}""").RootElement, schema));
+        Assert.Empty(AiSchema.Check(System.Text.Json.JsonDocument.Parse("""{"profile":{"any":1},"supported":true,"reason":null,"requiredVariables":null}""").RootElement, schema));
     }
 
     [Fact]
@@ -44,6 +44,9 @@ public sealed class AiContractRulesTests
         Assert.Contains(EnvRules.Doctor(new EnvDiagnosis { Kind = "code", Summary = "" }, p), e => e.StartsWith("summary"));
         Assert.Contains(EnvRules.Doctor(new EnvDiagnosis { Kind = "environment", Summary = "x", Patch = new JsonObject { ["startCommand"] = "" } }, p), e => e.Contains("không hợp lệ"));
         Assert.Empty(EnvRules.Doctor(new EnvDiagnosis { Kind = "environment", Summary = "x", Patch = new JsonObject { ["startCommand"] = "node app.js" } }, p));
+        var missing = new EnvDiagnosis { Kind = "environment", Summary = "x", MissingVariables = ["DATABASE_URL"] };
+        Assert.Empty(EnvRules.Doctor(missing, p, configured: true));
+        Assert.Contains(EnvRules.Doctor(missing, p), e => e.Contains("patch"));
     }
 
     [Fact]
