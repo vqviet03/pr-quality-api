@@ -32,7 +32,7 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         if (env.Status is "failed" or "code_error" or "setting_up")
             return (State.Unavailable, rc, "Môi trường chạy thử của repository chưa thiết lập được; xem trang Môi trường Runbox của dự án.");
         await jobs.EnqueueAsync(repo.OrgId, RunboxSetupHandler.JobKind, new RunboxSetupPayload { RepoId = repo.Id, RequestedBy = by, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repo.Id}:auto:{sha}", null, null, 3, ct);
-        return (State.Pending, rc, "Repository chưa có môi trường chạy thử: AI đang thiết lập (cài đặt, lệnh chạy, mock).");
+        return (State.Pending, rc, "Đang thiết lập môi trường chạy thử cho repository (cài đặt, lệnh chạy, mock).");
     }
 
     /// <summary>How the repository's app runs (start command, routes, mocks); empty when it has no environment yet.</summary>

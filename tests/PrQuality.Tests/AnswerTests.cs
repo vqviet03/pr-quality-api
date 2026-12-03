@@ -72,5 +72,11 @@ public sealed class AnswerTests(ApiFactory f) : IClassFixture<ApiFactory>
         var history = await Http.Eventually(() => owner.GetData("/v1/ask/history"),
             h => h.EnumerateArray().Any(m => m.GetProperty("id").GetString() == reply && m.GetProperty("status").GetString() == "done"));
         Assert.Contains(history.EnumerateArray(), m => m.GetProperty("role").GetString() == "user");
+        var tracePath = $"/v1/agent-runs?subject=ask:{reply}";
+        var trace = await owner.GetData(tracePath);
+        var explainer = Assert.Single(trace.EnumerateArray());
+        Assert.Equal("explainer", explainer.GetProperty("role").GetString());
+        Assert.Contains(explainer.GetProperty("steps").EnumerateArray(), step => step.GetProperty("kind").GetString() == "activity");
+        Assert.Empty((await colleague.GetData(tracePath)).EnumerateArray());
     }
 }

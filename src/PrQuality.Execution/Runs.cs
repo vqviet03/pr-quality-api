@@ -1,3 +1,4 @@
+using PrQuality.AI;
 using System.Diagnostics;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
@@ -294,6 +295,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         var run = await db.Runs.FirstOrDefaultAsync(r => r.Id == ctx.Payload<RunPayload>().RunId, ct);
         if (run is null) return clock.UtcNow - ctx.Job.CreatedAt < TimeSpan.FromMinutes(1) ? new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(1), "awaiting_record") : new JobOutcome.Fail("run missing");
         if (ctx.Job.CancelRequested) { run.Status = "Cancelled"; await db.SaveChangesAsync(ct); return new JobOutcome.Cancelled(); }
+        using var subject = AgentSubject.Use($"run:{run.Id}");
         var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == run.RepoId, ct);
         var ids = Json.Deserialize(run.ScenarioIdsJson, new List<Guid>());
         var snapshot = Json.Deserialize<RunSnapshot?>(run.SnapshotJson, null);
@@ -343,6 +345,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {
                 ct.ThrowIfCancellationRequested();
+                await Log(run.Id, "system", "info", s.Name, $"Đang chạy kịch bản {s.Name}.", ct);
                 // A generated test may ask for other mock data: switch the mock scenarios (re-read per request) while it runs.
                 var mocks = generated.FirstOrDefault(g => g.Id == s.Id)?.Mocks;
                 if (mocks is { Count: > 0 } && rc.Mocks.Count > 0)
@@ -351,6 +354,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 cp.Done.Add(r);
                 if (mocks is { Count: > 0 } && rc.Mocks.Count > 0) await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
                 if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
+                run.ResultsJson = Json.Serialize(cp.Done);
+                await db.SaveChangesAsync(ct);
             }
             if (cp.Done.Count != ids.Count || !ids.ToHashSet().SetEquals(cp.Done.Select(d => d.ScenarioId)))
                 throw new InvalidOperationException("Lượt chạy chưa có đủ kết quả cho các kịch bản đã yêu cầu.");

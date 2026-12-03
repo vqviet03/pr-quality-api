@@ -416,7 +416,7 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         var guidance = vm
             ? " An optional VM runner can be requested with profile.runnerKind set to vm for workloads requiring its preinstalled tooling. Never request sudo or host credentials. Use default when the repository runs on the standard runner."
             : " Use profile.runnerKind default.";
-        var proposal = (await agents.RunStructuredAsync<EnvProposal>(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance, user.ToString(), ctx, ctx.Files.Keys, ct,
+        var proposal = (await agents.RunStructuredAsync<EnvProposal>(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance, user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "prepare_environment"),
             validate: EnvRules.Setup)).Value;
         if (!vm && proposal.Profile is { } profile) profile["runnerKind"] = "default";
         return proposal;
@@ -426,7 +426,7 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
     {
         var user = new StringBuilder($"Profile:\n{Json.Serialize(RunboxProfiles.Public(ctx.Profile))}\nFailed step: {ctx.Failure.Step} — {ctx.Failure.Message}\nLast output:\n{ctx.Failure.LogTail}\n");
         foreach (var (path, content) in ctx.Files) user.Append($"\n--- {path} ---\n{content}\n");
-        return (await agents.RunStructuredAsync<EnvDiagnosis>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt, user.ToString(), ctx, ctx.Files.Keys, ct,
+        return (await agents.RunStructuredAsync<EnvDiagnosis>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt, user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "diagnose_environment"),
             validate: d => EnvRules.Doctor(d, ctx.Profile))).Value;
     }
 
@@ -434,7 +434,7 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
     {
         var user = new StringBuilder($"Pull request: {ctx.PrTitle}\n{ctx.PrBody}\nRoutes: {string.Join(", ", ctx.Profile.Routes)}\nMocks: {Json.Serialize(ctx.Profile.Mocks.Select(m => new { m.Id, m.Name, m.Method, m.Path, scenarios = m.Scenarios.Select(s => s.Name) }))}\nChanged files: {string.Join(", ", ctx.ChangedFiles)}\n");
         foreach (var (path, content) in ctx.ChangedContent) user.Append($"\n--- {path} ---\n{content}\n");
-        var answer = await agents.RunStructuredAsync<GuideAnswer>(orgId, repoId, AgentRole.RunboxEnv, GuidePrompt, user.ToString(), ctx, ctx.ChangedContent.Keys, ct,
+        var answer = await agents.RunStructuredAsync<GuideAnswer>(orgId, repoId, AgentRole.RunboxEnv, GuidePrompt, user.ToString(), ctx, ctx.ChangedContent.Keys, ct, new AgentCallOptions(Activity: "guide_environment"),
             validate: a => EnvRules.Guide(a, ctx));
         return EnvRules.ToTargets(answer.Value);
     }
@@ -703,7 +703,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 await onEvent("env.diagnosing", new { message, step = last.Step });
                 continue;
             }
-            await onEvent("env.diagnosing", new { message = "AI đang chẩn đoán lỗi khởi động", step = last.Step, error = last.Message });
+            await onEvent("env.diagnosing", new { message = "Tôi đang chẩn đoán lỗi khởi động", step = last.Step, error = last.Message });
             try { diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id, new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), last, RunboxEnvironments.DoctorFiles(files, rc, last.LogTail)), ct); }
             catch (Exception ex) when (ex is TransientAiException or AppException)
             {
@@ -825,7 +825,7 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
     public static async Task<RuntimeConfig?> Propose(RunboxEnvironments envs, RunboxEnvAgent agent, Repository repo, Dictionary<string, string> files, Guid? by, CancellationToken ct)
     {
         var env = await envs.GetAsync(repo, ct);
-        await envs.RecordAsync(repo.Id, "setup", true, "analyze", "AI đang đọc repository để đề xuất cách chạy", null, by, "setting_up", null, null, ct);
+        await envs.RecordAsync(repo.Id, "setup", true, "analyze", "Tôi đang đọc repository để xác định cách chạy", null, by, "setting_up", null, null, ct);
         var context = RunboxEnvironments.SetupContext(repo, files);
         EnvProposal proposal;
         try { proposal = await agent.ProposeAsync(repo.OrgId, repo.Id, context, ct); }
@@ -833,7 +833,7 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
         {
             var (profile, saved) = await envs.ProfileAsync(repo.Id, ct);
             if (!RunboxProfiles.IsConfigured(profile.ConfigJson)) throw;
-            await envs.RecordAsync(repo.Id, "setup", true, "profile", "AI tạm thời không trả về hồ sơ hợp lệ; thử lại hồ sơ đã có.", null, by, null, null, null, ct);
+            await envs.RecordAsync(repo.Id, "setup", true, "profile", "Chưa tạo được hồ sơ hợp lệ. Tôi sẽ thử lại với hồ sơ đã lưu.", null, by, null, null, null, ct);
             return saved;
         }
         catch (AiOutputException ex)

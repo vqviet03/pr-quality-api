@@ -284,6 +284,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
 {
     public async Task StartAsync(Guid sessionId, Dictionary<string, string> files, RuntimeConfig rc)
     {
+        using var subject = AgentSubject.Use($"runbox:{sessionId}");
         var st = live.Sessions.GetOrAdd(sessionId, _ => new RunboxLive.State());
         st.Config = rc;
         st.Files = files;
@@ -313,7 +314,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                 // First Runbox of the repository: the agent sets the environment up once; later sessions reuse it.
                 if (env.Status != "ready" && !RunboxProfiles.IsConfigured(profile.ConfigJson))
                 {
-                    await events.AppendAsync(sessionId, Channels.Env, "env.setup", new { message = "Lần đầu chạy repository này: AI đang đọc dự án để thiết lập môi trường (cài đặt, lệnh chạy, mock)." });
+                    await events.AppendAsync(sessionId, Channels.Env, "env.setup", new { message = "Tôi đang đọc dự án để thiết lập môi trường chạy thử lần đầu." });
                     if (env.Status == "setting_up" && env.SetupStartedAt > clock.UtcNow.AddMinutes(-30))
                         throw new RunnerBusyException();
                     env.Status = "setting_up";
