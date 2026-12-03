@@ -1,3 +1,4 @@
+using PrQuality.Runner;
 using System.ComponentModel.DataAnnotations;
 
 namespace PrQuality.Review;
@@ -137,4 +138,121 @@ public static class ReaderRules
         foreach (var g in a.Requirements.GroupBy(r => r.Text.Trim().ToLowerInvariant()).Where(g => g.Count() > 1)) errors.Add($"requirements: \"{g.First().Text}\" bị lặp.");
         return errors;
     }
+}
+
+/// <summary>A verification plan: configured scenarios per criterion, and the tests the agent writes itself.</summary>
+public sealed record PlannerAnswer(List<PlanAnswer> Plan, List<GeneratedAnswer> Generated)
+{
+    public PlannerOutput ToOutput() => new(Plan.Select(p => new PlanItem(p.Code, p.ScenarioIds.Select(Guid.Parse).ToList(), string.IsNullOrWhiteSpace(p.Note) ? null : p.Note.Trim())).ToList())
+    { Generated = Generated.Select(g => g.ToTest()).ToList() };
+}
+public sealed record PlanAnswer(string Code, List<string> ScenarioIds, string? Note);
+public sealed record GeneratedAnswer(string Code, string Name, [property: AllowedValues("playwright", "http", "command")] string Kind, string? Route, List<int>? Viewport, string? Role,
+    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks)
+{
+    public GeneratedTest ToTest() => new(Code, Name.Trim(), Kind, Route, Viewport?.ToArray(),
+        Steps.Count == 0 ? null : System.Text.Json.JsonSerializer.SerializeToElement(Steps.Select(s => s.ToObject()).ToList(), PrQuality.Shared.Json.Options),
+        Method, Path, string.IsNullOrWhiteSpace(Body) ? null : System.Text.Json.JsonDocument.Parse(Body).RootElement.Clone(), ExpectStatus, Command, Stdin, ExpectOutput,
+        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role);
+}
+public sealed record StepAnswer([property: AllowedValues("click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait")] string Action,
+    string? Selector, string? Value, string? Text, string? Pattern, string? Level, int? Ms, string Name)
+{
+    public Dictionary<string, object?> ToObject()
+    {
+        var o = new Dictionary<string, object?> { ["action"] = Action, ["name"] = Name };
+        if (Selector is not null) o["selector"] = Selector;
+        if (Value is not null) o["value"] = Value;
+        if (Text is not null) o["text"] = Text;
+        if (Pattern is not null) o["pattern"] = Pattern;
+        if (Level is not null) o["level"] = Level;
+        if (Ms is not null) o["ms"] = Ms;
+        return o;
+    }
+}
+public sealed record MockChoice(string MockId, string Scenario);
+
+/// <summary>The app's rules for a plan and the tests in it (what <see cref="GeneratedTests.Clean"/> would otherwise drop silently).</summary>
+public sealed class PlannerRules
+{
+    /// <summary>Criteria that need a plan entry (exactly one each).</summary>
+    public IReadOnlyCollection<string> Criteria { get; init; } = [];
+    /// <summary>Codes a written test may carry (criteria, findings to reproduce, PAGE for a screenshot).</summary>
+    public IReadOnlyCollection<string> TestCodes { get; init; } = [];
+    public IReadOnlyCollection<Guid> Scenarios { get; init; } = [];
+    public RuntimeConfig? Runtime { get; init; }
+    public int MaxTests { get; init; } = GeneratedTests.Max;
+
+    public const string Format =
+        " Rules for the answer: plan: exactly one entry per criterion code listed; scenarioIds only from the listed scenarios (else []); note: what is missing when no scenario and no test covers it, else null. " +
+        "generated: tests you write (or []); each test: code (a listed criterion or finding code, or PAGE for a screenshot only), name, kind playwright|http|command, and only the fields of its kind (others null): " +
+        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), steps (action, selector for click|fill|select|expectHidden|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
+        "http: method GET|POST|PUT|PATCH|DELETE, path (app path), body (a JSON text or null), expectStatus 100-599; command: command (one line), stdin or null, expectOutput or null. " +
+        "mocks: [{mockId, scenario}] only from the listed mocks, else [].";
+
+    private static readonly string[] NeedSelector = ["click", "fill", "select", "expectHidden", "expectVisibleInViewport"];
+
+    public List<string> Check(PlannerAnswer a)
+    {
+        var errors = new List<string>();
+        var criteria = Criteria.ToHashSet();
+        foreach (var g in a.Plan.GroupBy(p => p.Code))
+        {
+            if (!criteria.Contains(g.Key)) errors.Add($"plan: \"{g.Key}\" không phải tiêu chí cần kế hoạch ({(criteria.Count == 0 ? "không có" : string.Join(", ", criteria))}).");
+            else if (g.Count() > 1) errors.Add($"plan: {g.Key} xuất hiện {g.Count()} lần, chỉ được một.");
+        }
+        foreach (var missing in criteria.Except(a.Plan.Select(p => p.Code))) errors.Add($"plan: thiếu mục cho tiêu chí {missing}.");
+        foreach (var p in a.Plan)
+        {
+            foreach (var id in p.ScenarioIds)
+                if (!Guid.TryParse(id, out var g) || !Scenarios.Contains(g)) errors.Add($"plan {p.Code}: scenarioId \"{id}\" không có trong danh sách kịch bản (không được tự đặt id).");
+            if (p.ScenarioIds.Count == 0 && !a.Generated.Any(t => t.Code == p.Code) && string.IsNullOrWhiteSpace(p.Note))
+                errors.Add($"plan {p.Code}: không có kịch bản hay test nào, cần note nói còn thiếu gì.");
+        }
+        if (a.Generated.Count > MaxTests) errors.Add($"generated: tối đa {MaxTests} test, đang có {a.Generated.Count}.");
+        var codes = TestCodes.ToHashSet();
+        var rc = Runtime ?? new RuntimeConfig();
+        for (var i = 0; i < a.Generated.Count; i++)
+        {
+            var t = a.Generated[i];
+            var at = $"generated[{i}] \"{t.Name}\"";
+            if (!codes.Contains(t.Code)) errors.Add($"{at}: code \"{t.Code}\" phải là một mã được liệt kê ({string.Join(", ", codes)}).");
+            if (string.IsNullOrWhiteSpace(t.Name) || t.Name.Length > 120) errors.Add($"{at}: name cần 1-120 ký tự.");
+            foreach (var m in t.Mocks.Where(m => !rc.Mocks.Any(x => x.Id == m.MockId && x.Scenarios.Any(s => s.Name == m.Scenario))))
+                errors.Add($"{at}: mock {m.MockId}/{m.Scenario} không có trong danh sách mock.");
+            switch (t.Kind)
+            {
+                case "playwright":
+                    if (!AppPath(t.Route)) errors.Add($"{at}: route phải là đường dẫn trong app, bắt đầu bằng / (không phải URL đầy đủ).");
+                    if (t.Viewport is not { Count: 2 } vp || vp.Any(v => v is < 240 or > 2560)) errors.Add($"{at}: viewport phải là [rộng, cao] trong 240-2560.");
+                    if (t.Role is { } role && !rc.BrowserRoles.ContainsKey(role)) errors.Add($"{at}: role \"{role}\" không có (dùng null hoặc {string.Join(", ", rc.BrowserRoles.Keys)}).");
+                    if (t.Steps.Count > 20) errors.Add($"{at}: tối đa 20 bước.");
+                    for (var k = 0; k < t.Steps.Count; k++)
+                    {
+                        var s = t.Steps[k];
+                        if (NeedSelector.Contains(s.Action) && string.IsNullOrWhiteSpace(s.Selector)) errors.Add($"{at}.steps[{k}] {s.Action}: cần selector.");
+                        if (s.Action is "fill" or "select" && s.Value is null) errors.Add($"{at}.steps[{k}] {s.Action}: cần value.");
+                        if (s.Action == "expectText" && string.IsNullOrWhiteSpace(s.Text)) errors.Add($"{at}.steps[{k}] expectText: cần text.");
+                        if (string.IsNullOrWhiteSpace(s.Name)) errors.Add($"{at}.steps[{k}]: cần name mô tả bước.");
+                    }
+                    break;
+                case "http":
+                    if (t.Method is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE")) errors.Add($"{at}: method phải là GET|POST|PUT|PATCH|DELETE.");
+                    if (!AppPath(t.Path)) errors.Add($"{at}: path phải là đường dẫn trong app, bắt đầu bằng /.");
+                    if (t.ExpectStatus is not (>= 100 and <= 599)) errors.Add($"{at}: expectStatus phải trong 100-599.");
+                    if (!string.IsNullOrWhiteSpace(t.Body))
+                    {
+                        if (t.Body.Length > 20_000) errors.Add($"{at}: body tối đa 20000 ký tự.");
+                        else try { System.Text.Json.JsonDocument.Parse(t.Body).Dispose(); } catch (System.Text.Json.JsonException) { errors.Add($"{at}: body phải là chuỗi JSON hợp lệ."); }
+                    }
+                    break;
+                case "command":
+                    if (string.IsNullOrWhiteSpace(t.Command) || t.Command.Length > 500 || t.Command.Contains('\n')) errors.Add($"{at}: command cần một dòng, tối đa 500 ký tự.");
+                    break;
+            }
+        }
+        return errors;
+    }
+
+    private static bool AppPath(string? p) => p is { Length: > 0 and <= 500 } && p.StartsWith('/') && !p.StartsWith("//") && !p.Contains("://");
 }

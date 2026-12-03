@@ -93,19 +93,20 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         var findings = FindingVerification.Reproducible(await db.Findings.Where(f => f.ReviewRunId == run.Id).OrderBy(f => f.Code).ToListAsync(ct));
         var tools = await code.ToolsAsync(repo, run.HeadSha, null, ct);
         const int toolCalls = 6;
-        var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
+        var rules = new PlannerRules { Runtime = rc, TestCodes = findings.Select(f => f.Code).Append(GeneratedTests.Page).ToList() };
+        var planned = await agents.RunStructuredAsync<PlannerAnswer>(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
             $"Write tests that run the project on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, " +
-            $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}. " +
-            "Return JSON {plan:[], generated:[{code,name,kind,route,viewport,role,steps,method,path,body,expectStatus,command,stdin,expectOutput,mocks}]}; " +
-            $"kind playwright (route, viewport, optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}], steps of click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait; a screenshot is always taken), http (method, path, body, expectStatus) " +
-            "or command (command, stdin, expectOutput). Read the code first to use real selectors, routes and commands." + FindingVerification.Prompt(findings, true) + RepoTools.Hint(toolCalls),
+            $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}, roles [{string.Join(", ", rc.BrowserRoles.Keys)}]. " +
+            "There are no criteria: plan is []. A playwright test always takes a screenshot. Read the code first to use real selectors, routes and commands." +
+            PlannerRules.Format + FindingVerification.Prompt(findings, true) + RepoTools.Hint(toolCalls),
             $"Repository {repo.FullName} at {run.HeadSha[..7]} ({entry.HeadBranch}).",
             new PlannerContext([], []) { Generate = true, DefaultRoute = rc.DefaultRoute, Findings = findings.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = true },
-            [$"findings:{run.Id}"], ct, options: new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls));
+            [$"findings:{run.Id}"], ct, new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls), a => rules.Check(a));
+        var res = planned.Last;
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
-        var output = AgentRunner.ParseJson<PlannerOutput?>(res.Text, null) ?? new PlannerOutput([]);
+        var output = planned.Value.ToOutput();
         var generated = GeneratedTests.Clean(output.Generated, findings.Select(f => f.Code).Append(GeneratedTests.Page).ToHashSet(), rc);
-        run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId));
+        run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Concat(planned.RunIds));
         if (generated.Count == 0)
         {
             run.VerificationDetail = "Không có phát hiện nào chạy thử được."; run.Verifying = false;

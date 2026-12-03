@@ -354,7 +354,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
             {
                 Effort = r.Role.LightReasoning ? Effort.Low : Effort.Medium,
                 // Structured outputs: the answer must follow the contract's JSON Schema.
-                Format = r.OutputSchema is { } schema && !NoSchema.ContainsKey(r.Model)
+                Format = r.OutputSchema is { } schema && !AiSchema.IsOpen(schema) && !NoSchema.ContainsKey(r.Model)
                     ? new JsonOutputFormat { Schema = schema.ToDictionary(kv => kv.Key, kv => System.Text.Json.JsonSerializer.SerializeToElement(kv.Value)) }
                     : null,
             },
@@ -429,6 +429,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
     public async Task RecordRejectedAsync(Guid runId, IReadOnlyList<string> errors, bool retrying, CancellationToken ct)
     {
         var seq = await db.AgentSteps.Where(x => x.RunId == runId).Select(x => (int?)x.Seq).MaxAsync(ct) ?? 0;
+        log.LogWarning("AI run {Run} answer rejected ({Retrying}): {Errors}", runId, retrying ? "retrying" : "final", string.Join(" | ", errors.Take(10)));
         var detail = (retrying ? "Kết quả không đúng mẫu, đã yêu cầu AI làm lại:\n" : "Kết quả không đúng mẫu, hết lượt làm lại:\n") + string.Join("\n", errors.Take(20).Select(e => "- " + e));
         db.AgentSteps.Add(new AgentStep { RunId = runId, Seq = seq + 1, Kind = "error", Name = "invalid_output", Detail = detail.Length > 2000 ? detail[..2000] : detail, At = clock.UtcNow });
         if (await db.AgentRuns.FirstOrDefaultAsync(x => x.Id == runId, ct) is { } run) run.Error = detail.Length > 2000 ? detail[..2000] : detail;

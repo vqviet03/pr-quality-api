@@ -177,7 +177,12 @@ public sealed class ReviewerFixture : IFixtureResponder
         return result.Take(5).ToList();
     }
 
-    public string Respond(ModelRequest r) => Json.Serialize(Review((ReviewerContext)r.Context!));
+    public string Respond(ModelRequest r)
+    {
+        var o = Review((ReviewerContext)r.Context!);
+        // Asked for verdicts only (a scan's requirements), it leaves findings out, as the prompt says.
+        return Json.Serialize(r.System.Contains("findings and previous are empty") ? o with { Findings = [] } : o);
+    }
 }
 
 public sealed class PlannerFixture : IFixtureResponder
@@ -242,7 +247,7 @@ public sealed class ExplainerFixture : IFixtureResponder
             o = o with { Answer = o.Answer + "\n\n```html-visual\n<div style=\"display:flex;gap:8px\"><div style=\"padding:8px;border:1px solid #c62828;border-radius:6px\">Trước: có log debug</div>" +
                 "<div style=\"padding:8px;border:1px solid #2e7d32;border-radius:6px\">Sau: không còn log</div></div>\n```" };
         return r.System.Contains(AgentAnswerHandler.Marker)
-            ? $"{o.Answer}\n{AgentAnswerHandler.Marker}\n{Json.Serialize(new { kind = o.Kind, sources = o.Sources, requestChange = o.RequestChange })}"
+            ? $"{o.Answer}\n{AgentAnswerHandler.Marker}\n{Json.Serialize(new { kind = o.Kind, sources = o.Sources.Select(x => new { path = x.Path, line = (int?)x.Line, sha = x.Sha }), requestChange = o.RequestChange })}"
             : Json.Serialize(o);
     }
 

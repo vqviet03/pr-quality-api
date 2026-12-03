@@ -722,16 +722,24 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
               "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." +
               FindingVerification.Prompt(toReproduce, true) + Projects.Code.RepoTools.Hint(toolCalls)
             : "";
-        var res = await agents.RunAsync(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
-            "Choose configured scenarios that produce evidence for each unverified criterion. Never invent scenario ids; list what is missing instead. " +
-            "Return JSON {plan:[{code,scenarioIds,note}], generated:[]}." + app,
-            $"Criteria:\n{string.Join("\n", reqs.Select(r => $"{r.Code} [{r.Status}]: {r.Text}"))}\nScenarios:\n{string.Join("\n", scenarios.Select(s => $"{s.Id} {s.Kind} {s.Name} tags={s.CriteriaTagsJson}"))}",
+        var unverified = reqs.Where(r => r.Status == CriterionStatus.Unverified).Select(r => r.Code).ToList();
+        var plannerRules = new PlannerRules
+        {
+            Criteria = unverified, Scenarios = scenarios.Select(s => s.Id).ToList(), Runtime = rc,
+            TestCodes = generate ? unverified.Concat(toReproduce.Select(f => f.Code)).Append(GeneratedTests.Page).ToList() : [],
+            MaxTests = generate ? GeneratedTests.Max : 0,
+        };
+        var planned = await agents.RunStructuredAsync<PlannerAnswer>(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
+            "Choose configured scenarios that produce evidence for each unverified criterion. Never invent scenario ids; list what is missing instead." +
+            (generate ? "" : " Write no tests: generated is [].") + PlannerRules.Format + app,
+            $"Criteria (plan the unverified ones):\n{string.Join("\n", reqs.Select(r => $"{r.Code} [{r.Status}]: {r.Text}"))}\nScenarios:\n{string.Join("\n", scenarios.Select(s => $"{s.Id} {s.Kind} {s.Name} tags={s.CriteriaTagsJson}"))}",
             new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()) { Generate = generate, DefaultRoute = rc.DefaultRoute, Findings = toReproduce.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = generate },
             [$"scenarios:{repo.Id}"], ct,
-            options: tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls));
+            tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls),
+            a => plannerRules.Check(a));
+        var res = planned.Last;
         if (tools is not null) await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
-        var output = AgentRunner.ParseJson<PlannerOutput?>(res.Text, null, r => r?.Plan is not null)
-            ?? throw new TransientAiException("AI không trả về kế hoạch kiểm chứng hợp lệ.");
+        var output = planned.Value.ToOutput();
         var codes = reqs.Where(r => r.Status == CriterionStatus.Unverified).Select(r => r.Code).ToHashSet();
         var plan = output.Plan.Where(p => codes.Contains(p.Code)).GroupBy(p => p.Code)
             .Select(group => new PlanItem(group.Key, group.SelectMany(p => p.ScenarioIds ?? [])

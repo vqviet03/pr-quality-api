@@ -59,6 +59,7 @@ public static class InfraFailure
 public sealed class EnvDiagnosis
 {
     /// <summary>environment (fixable in the profile), code (the repository's code fails) or unknown.</summary>
+    [System.ComponentModel.DataAnnotations.AllowedValues("environment", "code", "unknown")]
     public string Kind { get; set; } = "unknown";
     public string Summary { get; set; } = "";
     public string? Explanation { get; set; }
@@ -74,6 +75,107 @@ public sealed class EnvProposal
     public JsonObject? Profile { get; set; }
     public bool Supported { get; set; } = true;
     public string? Reason { get; set; }
+}
+
+/// <summary>The guide agent's answer: places to check (mocks as a list of mock id → scenario pairs).</summary>
+public sealed record GuideAnswer(List<GuideTargetAnswer> Targets);
+public sealed record GuideTargetAnswer(string Id, string Title, string Why,
+    [property: System.ComponentModel.DataAnnotations.AllowedValues("page", "api", "flow")] string Kind,
+    string Route, int[]? Viewport, List<GuideMockAnswer> Mocks, List<GuideStepAnswer> Steps, string Expect, string[] Files);
+public sealed record GuideMockAnswer(string Mock, string? Scenario);
+public sealed record GuideStepAnswer([property: System.ComponentModel.DataAnnotations.AllowedValues("goto", "click", "fill", "select", "wait")] string Action,
+    string? Selector, string? Value, string? Note);
+
+/// <summary>The app's rules for the environment agent's answers (checked before anything is used; a failing answer is sent back).</summary>
+public static class EnvRules
+{
+    public static IReadOnlyList<string> Setup(EnvProposal a)
+    {
+        var e = new List<string>();
+        if (!a.Supported)
+        {
+            if (string.IsNullOrWhiteSpace(a.Reason)) e.Add("supported=false thì phải ghi reason (vì sao dự án không chạy được chỉ với Node.js).");
+            if (a.Profile is not null) e.Add("supported=false thì profile phải là null.");
+            return e;
+        }
+        if (a.Profile is null) { e.Add("supported=true thì phải có profile."); return e; }
+        // No field the app would otherwise fill in silently: the start command must come from the AI's reading of the repository.
+        if (a.Profile.FirstOrDefault(kv => kv.Key.Equals("startCommand", StringComparison.OrdinalIgnoreCase)).Value is not JsonValue sc || string.IsNullOrWhiteSpace(sc.ToString()))
+            e.Add("profile.startCommand: thiếu lệnh khởi động (lấy từ package.json/scripts của repository).");
+        try
+        {
+            var rc = RunboxProfiles.FromJson(a.Profile, new RuntimeConfig());
+            if (!rc.StartCommand.Contains("$PORT") && rc.Listen == "tcp") e.Add("profile.startCommand phải cho app nghe ở 127.0.0.1:$PORT (listen=tcp).");
+            foreach (var m in rc.Mocks.Where(m => string.IsNullOrWhiteSpace(m.Description))) e.Add($"mock {m.Id}: thiếu description (mock thay cho API nào, dùng ở đâu).");
+            if (rc.Env.Values.Any(v => v?.Contains("{{mock}}") == true) && rc.Mocks.Count == 0) e.Add("env trỏ tới {{mock}} nhưng không có mock nào.");
+        }
+        catch (Exception ex) when (ex is AppException or ArgumentException or JsonException or InvalidOperationException)
+        {
+            e.Add("profile không hợp lệ: " + ex.Message);
+        }
+        return e;
+    }
+
+    public static IReadOnlyList<string> Doctor(EnvDiagnosis d, RuntimeConfig profile)
+    {
+        var e = new List<string>();
+        if (string.IsNullOrWhiteSpace(d.Summary)) e.Add("summary: phải tóm tắt nguyên nhân.");
+        switch (d.Kind)
+        {
+            case "environment":
+                if (d.Patch is null || d.Patch.Count == 0) { e.Add("kind=environment thì patch phải ghi các trường hồ sơ cần đổi."); break; }
+                try { RunboxProfiles.Apply(profile, d.Patch); }
+                catch (Exception ex) when (ex is AppException or ArgumentException or JsonException or InvalidOperationException) { e.Add("patch làm hồ sơ không hợp lệ: " + ex.Message); }
+                break;
+            case "code":
+                if (d.Patch is not null) e.Add("kind=code thì patch phải là null (lỗi nằm trong code, không sửa bằng hồ sơ).");
+                if (string.IsNullOrWhiteSpace(d.Suggestion)) e.Add("kind=code thì phải có suggestion (cách sửa code).");
+                if (d.Line is < 1) e.Add("line phải ≥ 1 hoặc null.");
+                break;
+            default:
+                if (d.Patch is not null) e.Add("kind=unknown thì patch phải là null.");
+                break;
+        }
+        return e;
+    }
+
+    public static IReadOnlyList<string> Guide(GuideAnswer a, EnvGuideContext ctx)
+    {
+        var e = new List<string>();
+        if (a.Targets.Count > 12) e.Add($"tối đa 12 chỗ cần xem (đang có {a.Targets.Count}).");
+        foreach (var dup in a.Targets.GroupBy(t => t.Id).Where(g => g.Count() > 1)) e.Add($"id \"{dup.Key}\" bị trùng.");
+        foreach (var (t, i) in a.Targets.Select((t, i) => (t, i)))
+        {
+            var at = $"targets[{i}]";
+            if (string.IsNullOrWhiteSpace(t.Id)) e.Add($"{at}.id: không được rỗng.");
+            if (string.IsNullOrWhiteSpace(t.Title)) e.Add($"{at}.title: không được rỗng.");
+            if (string.IsNullOrWhiteSpace(t.Why)) e.Add($"{at}.why: phải nói vì sao chỗ này liên quan tới thay đổi.");
+            if (!t.Route.StartsWith('/') || t.Route.StartsWith("//") || t.Route.Contains("://")) e.Add($"{at}.route: phải là đường dẫn trong app, bắt đầu bằng / (\"{t.Route}\").");
+            if (t.Viewport is { } v && (v.Length != 2 || v.Any(x => x is < 200 or > 4000))) e.Add($"{at}.viewport: phải là [rộng, cao] trong 200–4000 hoặc null.");
+            foreach (var m in t.Mocks)
+            {
+                var mock = ctx.Profile.Mocks.FirstOrDefault(x => x.Id == m.Mock);
+                if (mock is null) e.Add($"{at}.mocks: không có mock \"{m.Mock}\" trong hồ sơ (có: {string.Join(", ", ctx.Profile.Mocks.Select(x => x.Id))}).");
+                else if (m.Scenario is { } sc && mock.Scenarios.All(x => x.Name != sc)) e.Add($"{at}.mocks: mock {m.Mock} không có kịch bản \"{sc}\".");
+            }
+            foreach (var (st, j) in t.Steps.Select((st, j) => (st, j)))
+            {
+                if (st.Action is "click" or "fill" or "select" && string.IsNullOrWhiteSpace(st.Selector)) e.Add($"{at}.steps[{j}]: {st.Action} cần selector.");
+                if (st.Action is "fill" or "select" && st.Value is null) e.Add($"{at}.steps[{j}]: {st.Action} cần value.");
+                if (st.Action == "goto" && st.Value?.StartsWith('/') != true) e.Add($"{at}.steps[{j}]: goto cần value là đường dẫn bắt đầu bằng /.");
+            }
+            foreach (var f in t.Files.Where(f => !ctx.ChangedFiles.Contains(f))) e.Add($"{at}.files: \"{f}\" không nằm trong các file PR đã đổi.");
+        }
+        return e;
+    }
+
+    public static List<GuideTarget> ToTargets(GuideAnswer a) => a.Targets.Select(t => new GuideTarget
+    {
+        Id = t.Id, Title = t.Title, Why = t.Why, Kind = t.Kind, Route = t.Route, Viewport = t.Viewport,
+        Mocks = t.Mocks.GroupBy(m => m.Mock).ToDictionary(g => g.Key, g => g.Last().Scenario),
+        Steps = t.Steps.Select(s => new GuideStep { Action = s.Action, Selector = s.Selector, Value = s.Value, Note = s.Note }).ToList(),
+        Expect = t.Expect, Files = t.Files,
+    }).ToList();
 }
 
 /// <summary>A place to check for a pull request: which screen or API, why, which mock data, and how to get there.</summary>
@@ -314,10 +416,8 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         var guidance = vm
             ? " An optional VM runner can be requested with profile.runnerKind set to vm for workloads requiring its preinstalled tooling. Never request sudo or host credentials. Use default when the repository runs on the standard runner."
             : " Use profile.runnerKind default.";
-        var r = await agents.RunAsync(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance, user.ToString(), ctx, ctx.Files.Keys, ct);
-        var proposal = AgentRunner.ParseJson<EnvProposal?>(r.Text, null, candidate => candidate is not null &&
-            (candidate.Supported ? candidate.Profile is not null : !string.IsNullOrWhiteSpace(candidate.Reason)))
-            ?? throw new TransientAiException("AI không trả về hồ sơ hợp lệ.");
+        var proposal = (await agents.RunStructuredAsync<EnvProposal>(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance, user.ToString(), ctx, ctx.Files.Keys, ct,
+            validate: EnvRules.Setup)).Value;
         if (!vm && proposal.Profile is { } profile) profile["runnerKind"] = "default";
         return proposal;
     }
@@ -326,19 +426,17 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
     {
         var user = new StringBuilder($"Profile:\n{Json.Serialize(RunboxProfiles.Public(ctx.Profile))}\nFailed step: {ctx.Failure.Step} — {ctx.Failure.Message}\nLast output:\n{ctx.Failure.LogTail}\n");
         foreach (var (path, content) in ctx.Files) user.Append($"\n--- {path} ---\n{content}\n");
-        var r = await agents.RunAsync(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt, user.ToString(), ctx, ctx.Files.Keys, ct);
-        return AgentRunner.ParseJson(r.Text, new EnvDiagnosis { Kind = "unknown", Summary = "AI không chẩn đoán được." });
+        return (await agents.RunStructuredAsync<EnvDiagnosis>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt, user.ToString(), ctx, ctx.Files.Keys, ct,
+            validate: d => EnvRules.Doctor(d, ctx.Profile))).Value;
     }
 
     public async Task<List<GuideTarget>> GuideAsync(Guid orgId, Guid repoId, EnvGuideContext ctx, CancellationToken ct)
     {
         var user = new StringBuilder($"Pull request: {ctx.PrTitle}\n{ctx.PrBody}\nRoutes: {string.Join(", ", ctx.Profile.Routes)}\nMocks: {Json.Serialize(ctx.Profile.Mocks.Select(m => new { m.Id, m.Name, m.Method, m.Path, scenarios = m.Scenarios.Select(s => s.Name) }))}\nChanged files: {string.Join(", ", ctx.ChangedFiles)}\n");
         foreach (var (path, content) in ctx.ChangedContent) user.Append($"\n--- {path} ---\n{content}\n");
-        var r = await agents.RunAsync(orgId, repoId, AgentRole.RunboxEnv, GuidePrompt, user.ToString(), ctx, ctx.ChangedContent.Keys, ct);
-        var parsed = AgentRunner.ParseJson(r.Text, new RunboxGuide());
-        var i = 0;
-        foreach (var t in parsed.Targets) { if (string.IsNullOrWhiteSpace(t.Id)) t.Id = $"t{++i}"; if (!t.Route.StartsWith('/')) t.Route = "/" + t.Route; }
-        return parsed.Targets.Take(12).ToList();
+        var answer = await agents.RunStructuredAsync<GuideAnswer>(orgId, repoId, AgentRole.RunboxEnv, GuidePrompt, user.ToString(), ctx, ctx.ChangedContent.Keys, ct,
+            validate: a => EnvRules.Guide(a, ctx));
+        return EnvRules.ToTargets(answer.Value);
     }
 }
 
@@ -612,6 +710,11 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 log.LogWarning("Runbox doctor unavailable: {Error}", ex.Message);
                 diagnosis = new EnvDiagnosis { Kind = "unknown", Summary = "Không gọi được AI để chẩn đoán: " + ex.Message };
             }
+            catch (AiOutputException ex)
+            {
+                // Nothing of an answer that breaks the rules is used: the start stays failed, with the reasons visible.
+                diagnosis = new EnvDiagnosis { Kind = "unknown", Summary = $"AI chẩn đoán không đúng mẫu sau {ex.Attempts} lần: {string.Join("; ", ex.Errors.Take(3))}" };
+            }
             if (diagnosis.Kind == "code")
             {
                 var codeError = new { diagnosis.Summary, diagnosis.Explanation, diagnosis.File, diagnosis.Line, diagnosis.Suggestion, step = last.Step };
@@ -732,6 +835,11 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
             if (!RunboxProfiles.IsConfigured(profile.ConfigJson)) throw;
             await envs.RecordAsync(repo.Id, "setup", true, "profile", "AI tạm thời không trả về hồ sơ hợp lệ; thử lại hồ sơ đã có.", null, by, null, null, null, ct);
             return saved;
+        }
+        catch (AiOutputException ex)
+        {
+            await envs.RecordAsync(repo.Id, "setup", false, "analyze", $"AI đề xuất hồ sơ không đúng yêu cầu sau {ex.Attempts} lần: {string.Join("; ", ex.Errors.Take(5))}", null, by, "failed", null, null, ct);
+            return null;
         }
         if (!proposal.Supported || proposal.Profile is null)
         {
