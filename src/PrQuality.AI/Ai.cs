@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Anthropic;
 using Anthropic.Models.Messages;
 using Microsoft.EntityFrameworkCore;
@@ -460,13 +463,36 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
         }
     }
 
-    /// <summary>Extracts the first JSON object/array from model text (models may wrap JSON in prose or fences).</summary>
-    public static T ParseJson<T>(string text, T fallback)
+    /// <summary>Finds a complete JSON value even when prose or Markdown fences surround it.</summary>
+    public static T ParseJson<T>(string text, T fallback, Func<T, bool>? accepts = null)
     {
-        var start = text.IndexOfAny(['{', '[']);
-        var end = Math.Max(text.LastIndexOf('}'), text.LastIndexOf(']'));
-        if (start < 0 || end <= start) return fallback;
-        try { return Json.Deserialize(text[start..(end + 1)], fallback); } catch { return fallback; }
+        foreach (Match fence in Regex.Matches(text, @"(?im)^[ \t]*```json[ \t]*\r?\n(?<json>[\s\S]*?)^[ \t]*```[ \t]*\r?$"))
+            if (TryDeserialize(fence.Groups["json"].Value, out var fenced)) return fenced;
+
+        var bytes = Encoding.UTF8.GetBytes(text);
+        for (var offset = 0; offset < bytes.Length; offset++)
+        {
+            if (bytes[offset] is not ((byte)'{' or (byte)'[')) continue;
+            try
+            {
+                var reader = new Utf8JsonReader(bytes.AsSpan(offset));
+                using var document = JsonDocument.ParseValue(ref reader);
+                offset += (int)reader.BytesConsumed - 1;
+                if (TryDeserialize(document.RootElement.GetRawText(), out var result)) return result;
+            }
+            catch (JsonException) { }
+        }
+        return fallback;
+
+        bool TryDeserialize(string candidate, out T result)
+        {
+            try
+            {
+                result = Json.Deserialize(candidate, fallback);
+                return result is not null && (accepts is null || accepts(result));
+            }
+            catch (JsonException) { result = fallback; return false; }
+        }
     }
 }
 

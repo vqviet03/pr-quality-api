@@ -201,7 +201,7 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
     {
         var repo = await Repo(s, r, ct);
         return await db.Checks.AsNoTracking().Where(c => c.RepoId == repo.Id && c.Sha == sha)
-            .Select(c => new GitCheckRun(c.Name, c.Status, c.Conclusion, $"{s.WebUrl}/{repo.FullName}/checks/{c.Id}", c.ConfigHash, c.CompletedAt, c.Summary)).ToListAsync(ct);
+            .Select(c => new GitCheckRun(c.Name, c.Status, c.Conclusion, $"{s.WebUrl}/{repo.FullName}/checks/{c.Id}", c.ConfigHash, c.CompletedAt, c.Summary, sha)).ToListAsync(ct);
     }
 
     private static string CommentUrl(GitServer s, FakeRepo repo, FakeComment c) =>

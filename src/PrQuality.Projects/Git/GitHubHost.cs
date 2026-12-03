@@ -98,7 +98,7 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         p["head"]!["ref"]!.GetValue<string>(), p["base"]!["ref"]!.GetValue<string>(), p["head"]!["sha"]!.GetValue<string>(), p["base"]!["sha"]!.GetValue<string>(),
         p["merged_at"] is not null ? "merged" : p["state"]!.GetValue<string>(), p["draft"]?.GetValue<bool>() ?? false,
         DateTimeOffset.Parse(p["created_at"]!.GetValue<string>()), DateTimeOffset.Parse(p["updated_at"]!.GetValue<string>()),
-        p["html_url"]!.GetValue<string>(), p["labels"]?.AsArray().Select(l => l!["name"]!.GetValue<string>()).ToArray() ?? []);
+        p["html_url"]!.GetValue<string>(), p["labels"]?.AsArray().Select(l => l!["name"]!.GetValue<string>()).ToArray() ?? [], p["changed_files"]?.GetValue<int>());
 
     public async Task<List<GitPullInfo>> ListOpenPullsAsync(GitServer s, GitRepoRef r, CancellationToken ct) =>
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls?state=open&per_page=50", await Token(s, r, ct)), ct))!.AsArray().Select(p => MapPull(p!)).ToList();
@@ -122,9 +122,21 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         return p is null ? null : MapPull(p);
     }
 
-    public async Task<List<GitChangedFile>> GetPullFilesAsync(GitServer s, GitRepoRef r, int n, CancellationToken ct) =>
-        (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls/{n}/files?per_page=100", await Token(s, r, ct)), ct))!.AsArray()
-        .Select(f => new GitChangedFile(f!["filename"]!.GetValue<string>(), f["status"]!.GetValue<string>(), f["additions"]!.GetValue<int>(), f["deletions"]!.GetValue<int>(), f["patch"]?.GetValue<string>())).ToList();
+    public async Task<List<GitChangedFile>> GetPullFilesAsync(GitServer s, GitRepoRef r, int n, CancellationToken ct)
+    {
+        var token = await Token(s, r, ct);
+        var files = new List<GitChangedFile>();
+        // GitHub returns at most 3,000 files per pull request.
+        for (var page = 1; page <= 30; page++)
+        {
+            var batch = (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/pulls/{n}/files?per_page=100&page={page}", token), ct))!.AsArray();
+            files.AddRange(batch.Select(f => new GitChangedFile(f!["filename"]!.GetValue<string>(),
+                f["status"]!.GetValue<string>(), f["additions"]!.GetValue<int>(), f["deletions"]!.GetValue<int>(),
+                f["patch"]?.GetValue<string>(), f["previous_filename"]?.GetValue<string>())));
+            if (batch.Count < 100) break;
+        }
+        return files;
+    }
 
     public async Task<string?> GetFileAsync(GitServer s, GitRepoRef r, string sha, string path, CancellationToken ct)
     {
@@ -148,7 +160,7 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
     public async Task<List<GitCheckRun>> GetCheckRunsAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/commits/{sha}/check-runs?per_page=50", await Token(s, r, ct)), ct))!["check_runs"]!.AsArray()
         .Select(c => new GitCheckRun(c!["name"]!.GetValue<string>(), c["status"]!.GetValue<string>(), c["conclusion"]?.GetValue<string>(), c["details_url"]?.GetValue<string>(),
-            c["external_id"]?.GetValue<string>(), c["completed_at"] is null ? null : DateTimeOffset.Parse(c["completed_at"]!.GetValue<string>()), c["output"]?["summary"]?.GetValue<string>())).ToList();
+            c["external_id"]?.GetValue<string>(), c["completed_at"] is null ? null : DateTimeOffset.Parse(c["completed_at"]!.GetValue<string>()), c["output"]?["summary"]?.GetValue<string>(), c["head_sha"]?.GetValue<string>())).ToList();
 
     public async Task<List<GitPostedComment>> FindCommentsByMarkerAsync(GitServer s, GitRepoRef r, int n, string marker, CancellationToken ct)
     {

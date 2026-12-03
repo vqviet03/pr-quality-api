@@ -128,7 +128,7 @@ public sealed class FixesDbContext(DbContextOptions<FixesDbContext> o) : ModuleD
     public DbSet<SolutionComment> Comments => Set<SolutionComment>();
     protected override void OnModelCreating(ModelBuilder b)
     {
-        b.Entity<Solution>(e => { e.ToTable("solutions"); e.HasIndex(x => new { x.FindingId, x.Label }).IsUnique(); e.Property(x => x.Rationale).HasMaxLength(4000); e.Property(x => x.Instruction).HasMaxLength(4000); });
+        b.Entity<Solution>(e => { e.ToTable("solutions"); e.HasIndex(x => new { x.FindingId, x.Label }).IsUnique(); e.Property(x => x.Instruction).HasMaxLength(4000); });
         b.Entity<Draft>(e => { e.ToTable("drafts"); e.HasIndex(x => new { x.SolutionId, x.Version }).IsUnique(); });
         b.Entity<ScopeApproval>(e => e.ToTable("scope_approvals"));
         b.Entity<SolutionComment>(e => { e.ToTable("solution_comments"); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });

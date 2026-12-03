@@ -20,11 +20,13 @@ public sealed record PreviousFinding(string Code, string Title, string Summary, 
 /// <summary>The reviewer's answer for an earlier finding: fixed | still_open | unclear, with its current place when still open.</summary>
 public sealed record PreviousStatus(string Code, string Status, string? Path, int? Line);
 public sealed record SourceRef(string Path, int Line, int? EndLine = null, string? Sha = null);
+public sealed record ChangeAnchor(string Path, int Line, string? Side, string? Reason);
 public sealed record Verdict(string Code, string Status, string Rationale, List<SourceRef> Sources);
 public sealed record ProposedFinding(string Title, string Summary, string Severity, string Category, string? Path, int? Line, string? RequirementCode, string? Condition, string? Impact, string Verification)
 {
     /// <summary>Last line of the flagged block (inclusive); the block is just <see cref="Line"/> when absent.</summary>
     public int? EndLine { get; init; }
+    public ChangeAnchor? Change { get; init; }
 }
 public sealed record ReviewerOutput(string Summary, List<Verdict> Verdicts, List<ProposedFinding> Findings)
 {
