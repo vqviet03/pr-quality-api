@@ -12,8 +12,9 @@ NAME=$(md instance/name)
 IP=$(md instance/network-interfaces/0/ip)
 DATA=/var/lib/prq-runner
 RELEASE=${IMAGE##*:}
+BOOT_ATTEMPT=$(md instance/attributes/prq-runner-boot-attempt 2>/dev/null || true)
 STAGE=docker-setup
-trap 'log "startup-failed release=$RELEASE stage=$STAGE (exit $?)"' ERR
+trap 'log "startup-failed release=$RELEASE attempt=$BOOT_ATTEMPT stage=$STAGE (exit $?)"' ERR
 
 # Repository code runs in containers: they must not reach the metadata server (Google credentials, the runner token).
 # The rule is in place before Docker starts any container, on every boot.
@@ -43,11 +44,13 @@ fi
 
 mkdir -p "$DATA"
 # Keep the 10 GB disk usable: drop old images and, when it is over 85% full, the dependency caches.
-docker image prune -af --filter "until=24h" >/dev/null 2>&1 || true
-if [ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -gt 85 ]; then
+disk_pressure() { [ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -gt 85 ]; }
+clear_cache() {
   log "disk over 85%: clearing caches"
   rm -rf "$DATA"/.cache 2>/dev/null || true
-fi
+}
+docker image prune -af --filter "until=24h" >/dev/null 2>&1 || true
+if disk_pressure; then clear_cache; fi
 
 # Options of the runner container. Bump RUN_CONFIG when they change, so the next boot recreates the container.
 # SYS_ADMIN lets the runner give each workspace its own network namespace (unshare -n; Docker's default seccomp profile
@@ -63,8 +66,33 @@ if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
   log "pulling $IMAGE"
   md "instance/service-accounts/default/token" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' \
     | docker login -u oauth2accesstoken --password-stdin "https://${IMAGE%%/*}" >/dev/null
-  docker pull -q "$IMAGE" >/dev/null
   docker rm -f prq-runner >/dev/null 2>&1 || true
+  pull_runner() {
+    if pull_error=$(docker pull -q "$IMAGE" 2>&1); then return 0; fi
+    if grep -Fqi 'no space left on device' <<<"$pull_error"; then return 2; fi
+    echo "Docker runner pull failed: $pull_error" >&2
+    return 1
+  }
+  pull_status=0
+  pull_runner || pull_status=$?
+  if [ "$pull_status" = 2 ]; then
+    # After removing the stopped runner container, discard unused runner releases, even recent ones.
+    # The bind-mounted workspace and saved account configuration are independent of Docker images.
+    log 'image pull ran out of disk space: clearing unused runner images and dependency caches'
+    docker image ls --format '{{.Repository}}:{{.Tag}}' "${IMAGE%:*}" \
+      | while IFS= read -r old; do
+          if [ "$old" != "$IMAGE" ]; then docker image rm "$old" >/dev/null 2>&1 || true; fi
+        done
+    docker image prune -f >/dev/null 2>&1 || true
+    rm -rf "$DATA"/.cache 2>/dev/null || true
+    pull_status=0
+    pull_runner || pull_status=$?
+  fi
+  if [ "$pull_status" = 2 ]; then
+    log "disk-full release=$RELEASE attempt=$BOOT_ATTEMPT"
+    exit 1
+  fi
+  [ "$pull_status" = 0 ]
   docker run -d --name prq-runner --restart on-failure:3 --user 0:0 \
     --label "prq-runner-config=$RUN_CONFIG" \
     --cap-add SYS_ADMIN --cap-add NET_ADMIN \
@@ -85,14 +113,14 @@ for _ in $(seq 1 60); do
   if health=$(curl -fsS --max-time 3 "http://$IP:8080/healthz" 2>/dev/null); then
     # The API only uses a runner that isolates each workspace's network; say so here instead of on the first session.
     if grep -q '"isolation":"linux"' <<<"$health"; then
-      log "ready release=$RELEASE"
+      log "ready release=$RELEASE attempt=$BOOT_ATTEMPT"
       exit 0
     fi
     # Print only the kernel/tool diagnostic, never the token or the container environment.
     diagnostic=$(docker exec prq-runner unshare -n sh -c 'ip link set lo up' 2>&1) || true
-    log "isolation-failed release=$RELEASE ${diagnostic:0:300}"
+    log "isolation-failed release=$RELEASE attempt=$BOOT_ATTEMPT ${diagnostic:0:300}"
     exit 1
   fi
   sleep 2
 done
-log "startup-failed release=$RELEASE runner did not answer"; exit 1
+log "startup-failed release=$RELEASE attempt=$BOOT_ATTEMPT runner did not answer"; exit 1
