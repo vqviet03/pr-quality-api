@@ -106,7 +106,7 @@ public static class SolutionCheckEndpoints
                     check.Id, Status = check.Status == "Passed" && !check.HasRuntimeEvidence ? "Unverified" : check.Status, check.Stage, check.Round, maxRounds = SolutionCheck.MaxRounds, check.DraftVersion, check.Summary, check.EnvNote, check.BeforeRunId, check.AfterRunId,
                     check.CreatedAt, check.UpdatedAt, check.CompletedAt, approved = approver is null || !check.HasRuntimeEvidence ? null : new { name = approver, at = check.ApprovedAt, byTrust = check.ApprovedByTrust },
                     impacts = impacts.Select(i => new { i.Id, i.Kind, i.Target, i.Why, i.Status, i.Note, before = Ev(i.Before), after = Ev(i.After), replay = Replay(i.Id) }),
-                    log = Json.Deserialize(check.LogJson, new List<CheckLogEntry>()),
+                    log = Json.Deserialize(check.LogJson, new List<CheckLogEntry>()).Select(l => l.Kind == "agent" ? l with { Text = AiText.Readable(l.Text) } : l),
                     latent = check.LatentJson is null ? null : Json.Deserialize(check.LatentJson, new LatentReview("", [])),
                 },
                 trustAi = trust,
@@ -231,8 +231,9 @@ public static class SolutionCheckEndpoints
                 $"Question: {text}\n\nFinding {f.Code}: {f.Title}\nCheck: {check.Status}, round {check.Round}. {check.Summary}\nImpacts:\n" +
                 string.Join("\n", impacts.Select(i => $"- {i.Id} {i.Kind} {i.Target}: {i.Status} {i.Note}")) + $"\nSteps so far:\n{string.Join("\n", log.TakeLast(20).Select(l => $"- {l.Text}"))}\n\nThe fix:\n{d.PatchText}",
                 new ExplainContext(text, f.Title, f.Summary, f.Condition, f.Impact, f.Verification, [], log.TakeLast(20).Select(l => l.Text).ToList(), []), [$"check:{check.Id}"], default,
-                validate: x => string.IsNullOrWhiteSpace(x.Answer) || x.Answer.Length > 4000 ? ["answer: cần 1-4000 ký tự."] : []);
-            var answer = asked.Value.Answer.Trim();
+                validate: x => string.IsNullOrWhiteSpace(x.Answer) || x.Answer.Length > 4000 ? ["answer: cần 1-4000 ký tự."]
+                    : AiText.EchoesJson(x.Answer) ? ["answer: chỉ chứa câu trả lời cho người đọc, không chép lại JSON."] : []);
+            var answer = AiText.Readable(asked.Value.Answer).Trim();
             check = await db.Checks.FirstAsync(x => x.Id == check.Id);
             SolutionCheckHandler.Step(check, "agent", answer.Length > 2000 ? answer[..2000] : answer, null);
             check.UpdatedAt = clock.UtcNow;

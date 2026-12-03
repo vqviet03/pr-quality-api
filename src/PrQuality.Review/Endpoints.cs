@@ -444,8 +444,8 @@ public static class ReviewEndpoints
         {
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
             await LoadPr(f.PrId, projects, auth);
-            return Ok(await db.Messages.AsNoTracking().Where(m => m.ScopeType == "finding" && m.ScopeId == id).OrderBy(m => m.CreatedAt)
-                .Select(m => new { m.Id, m.Role, m.Text, m.Kind, m.Status, m.RequestChange, sources = m.SourcesJson, m.CreatedAt }).ToListAsync());
+            return Ok((await db.Messages.AsNoTracking().Where(m => m.ScopeType == "finding" && m.ScopeId == id).OrderBy(m => m.CreatedAt).ToListAsync())
+                .Select(m => new { m.Id, m.Role, Text = m.Role == "agent" ? AiText.Readable(m.Text) : m.Text, m.Kind, m.Status, m.RequestChange, sources = m.SourcesJson, m.CreatedAt }));
         });
 
         // Returns at once; the reply streams to the asker and is saved by the agent.answer job.
@@ -476,7 +476,7 @@ public static class ReviewEndpoints
             if (!user.IsAuthenticated) throw AppException.Unauthorized();
             var items = await db.Messages.AsNoTracking().Where(m => m.ScopeType == "ask" && m.UserId == user.UserId && m.OrgId == user.OrgId).OrderByDescending(m => m.CreatedAt).Take(40).ToListAsync();
             var links = items.Any(m => m.RepoId is not null) ? (await auth.ReadableAsync()).ToDictionary(a => a.Repo.Id, a => GitLinks.Base(a.Server, a.Ref)) : [];
-            return Ok(items.Select(m => new { m.Id, m.Role, m.Text, m.Kind, m.Status, sources = m.SourcesJson, m.CreatedAt, m.RepoId,
+            return Ok(items.Select(m => new { m.Id, m.Role, Text = m.Role == "agent" ? AiText.Readable(m.Text) : m.Text, m.Kind, m.Status, sources = m.SourcesJson, m.CreatedAt, m.RepoId,
                 repoWebUrl = m.RepoId is { } rid && links.TryGetValue(rid, out var url) ? url : null }));
         });
 
