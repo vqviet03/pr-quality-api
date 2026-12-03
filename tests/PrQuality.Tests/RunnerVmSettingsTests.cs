@@ -24,6 +24,11 @@ public sealed class RunnerVmSettingsTests(NoWorkerFactory f) : IClassFixture<NoW
         Assert.Null(await settings.IdleMinutesAsync(default));   // cached for a few seconds
         settings.Forget();
         Assert.Equal(0, await settings.IdleMinutesAsync(default));
+        Assert.Null(await settings.MaxSessionsAsync(default));
+        db.RunnerSettings.Single().MaxSessions = 3;
+        await db.SaveChangesAsync();
+        settings.Forget();
+        Assert.Equal(3, await settings.MaxSessionsAsync(default));
     }
 
     [Fact]

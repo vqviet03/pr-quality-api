@@ -500,7 +500,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                 var delay = delays[attempt - 1];
                 var why = ex is RunnerUnavailableException { Status: System.Net.HttpStatusCode.TooManyRequests } ? "Runner đang quá tải" :
                     ex is WorkspaceGoneException ? "Runner vừa khởi động lại nên mất môi trường đang dựng" :
-                    ex is RunnerBusyException ? "Máy chạy thử đang bận" : "Runner tạm gián đoạn";
+                    ex is RunnerBusyException ? ex.Message.TrimEnd('.') :
+                    ex is RunnerUnavailableException ? ex.Message.TrimEnd('.') : $"Runner tạm gián đoạn ({ex.Message.Split('\n')[0]})";
                 await events.AppendAsync(sessionId, Channels.Env, "env.restarting",
                     new { message = $"{why}. Tôi dựng lại sau {delay.TotalSeconds:0} giây (lần {attempt}/{delays.Length})." });
                 await Task.Delay(delay, ct);
