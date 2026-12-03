@@ -279,6 +279,9 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
         var impacts = Json.Deserialize(check.ImpactsJson, new List<CheckImpact>());
         var failing = impacts.Where(i => i.Status == "fail").ToList();
         var problems = failing.Count > 0 ? string.Join("\n", failing.Select(i => $"- {i.Target}: {i.Note}")) : $"- Vấn đề gốc \"{f.Title}\" vẫn còn.";
+        // Tasks people gave the agent during the check.
+        var tasks = Json.Deserialize(check.LogJson, new List<CheckLogEntry>()).Where(l => l.Kind == "task").Select(l => l.Text).ToList();
+        if (tasks.Count > 0) problems += "\nYêu cầu của người dùng:\n" + string.Join("\n", tasks.Select(t => $"- {t}"));
         Step(check, "fix", $"Vòng {check.Round}: sửa tiếp\n{problems}", "Còn chỗ chưa đạt, tôi sửa tiếp.");
         await SaveAsync(check);
         var draft = await db.Drafts.AsNoTracking().FirstAsync(x => x.SolutionId == s.Id && x.Version == check.DraftVersion, ct);

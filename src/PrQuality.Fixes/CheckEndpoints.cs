@@ -15,6 +15,7 @@ using PrQuality.Shared.Text;
 namespace PrQuality.Fixes;
 
 public sealed record ReworkRequest(string? Note);
+public sealed record CheckAskRequest(string? Text, bool Task = false);
 public sealed record FixSettingsRequest(bool TrustAi);
 public sealed class SolutionReworkPayload { public Guid SolutionId { get; set; } public string Instruction { get; set; } = ""; public Guid By { get; set; } }
 
@@ -74,6 +75,29 @@ public static class SolutionCheckEndpoints
                 e.RunId, e.Status, e.Error,
                 images = e.ArtifactIds.Where(arts.ContainsKey).Select(x => arts[x]).Where(x => x.Kind == "screenshot").Select(x => new { x.Id, x.Name, url = artifacts.SignedUrl(x, user.UserId) }),
             };
+            // Replay: for each impact, the scenarios run on the fix (and the old code) step by step, with frames, where the cursor
+            // acted, and the API exchange or terminal output, so people can follow what the agent did.
+            var runIds = new[] { check.BeforeRunId, check.AfterRunId }.Where(x => x is not null).Select(x => x!.Value).ToList();
+            var runs = await execution.Runs.AsNoTracking().Where(r => runIds.Contains(r.Id)).ToListAsync();
+            var frameIds = runs.SelectMany(r => Json.Deserialize(r.ResultsJson, new List<ScenarioResult>())).SelectMany(r => r.Steps.Select(x => x.Frame).OfType<Guid>().Concat(r.EvidenceIds)).Distinct().ToList();
+            var frameArts = await execution.Artifacts.AsNoTracking().Where(x => frameIds.Contains(x.Id) && x.DeletedAt == null).ToDictionaryAsync(x => x.Id);
+            string? Url(Guid? x) => x is { } g && frameArts.TryGetValue(g, out var art) ? artifacts.SignedUrl(art, user.UserId) : null;
+            object Replay(string code) => runs.OrderBy(r => r.Id == check.AfterRunId).SelectMany(run =>
+            {
+                var side = run.Id == check.AfterRunId ? "after" : "before";
+                var gen = Json.Deserialize(run.GeneratedJson, new List<GeneratedScenario>()).Where(g => g.Code == code).ToDictionary(g => g.Id);
+                return Json.Deserialize(run.ResultsJson, new List<ScenarioResult>()).Where(r => gen.ContainsKey(r.ScenarioId)).Select(r =>
+                {
+                    var cfg = Json.Deserialize(gen[r.ScenarioId].ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
+                    var viewport = cfg.TryGetValue("viewport", out var vp) ? System.Text.Json.JsonSerializer.Deserialize<int[]>(vp.GetRawText()) : null;
+                    return (object)new
+                    {
+                        side, r.Name, r.Kind, r.Status, viewport, route = cfg.TryGetValue("route", out var rt) ? rt.GetString() : null,
+                        steps = r.Steps.Select(x => new { x.Name, x.Status, x.Error, x.Action, x.Box, frame = Url(x.Frame) }),
+                        exchange = r.EvidenceIds.Where(frameArts.ContainsKey).Select(x => frameArts[x]).Where(x => x.Kind is "http" or "log").Select(x => new { x.Kind, url = artifacts.SignedUrl(x, user.UserId) }).FirstOrDefault(),
+                    };
+                });
+            }).ToList();
             var approver = check.ApprovedBy is { } ab ? await access.Users.AsNoTracking().Where(u => u.Id == ab).Select(u => u.DisplayName).FirstOrDefaultAsync() : null;
             return Ok(new
             {
@@ -81,7 +105,7 @@ public static class SolutionCheckEndpoints
                 {
                     check.Id, check.Status, check.Stage, check.Round, maxRounds = SolutionCheck.MaxRounds, check.DraftVersion, check.Summary, check.EnvNote, check.BeforeRunId, check.AfterRunId,
                     check.CreatedAt, check.UpdatedAt, check.CompletedAt, approved = approver is null ? null : new { name = approver, at = check.ApprovedAt, byTrust = check.ApprovedByTrust },
-                    impacts = impacts.Select(i => new { i.Id, i.Kind, i.Target, i.Why, i.Status, i.Note, before = Ev(i.Before), after = Ev(i.After) }),
+                    impacts = impacts.Select(i => new { i.Id, i.Kind, i.Target, i.Why, i.Status, i.Note, before = Ev(i.Before), after = Ev(i.After), replay = Replay(i.Id) }),
                     log = Json.Deserialize(check.LogJson, new List<CheckLogEntry>()),
                     latent = check.LatentJson is null ? null : Json.Deserialize(check.LatentJson, new LatentReview("", [])),
                 },
@@ -164,6 +188,37 @@ public static class SolutionCheckEndpoints
             await FixesEndpoints.AddEventAsync(db, id, user, "đã yêu cầu làm lại với giải pháp bổ sung", clock);
             await audit.WriteAsync("fix.rework_requested", "solution", id.ToString(), new { issues = issues.Count, failing = failing.Count, note }, a.Repo.Id);
             return Results.Json(new { data = new { s.Status } }, statusCode: StatusCodes.Status202Accepted);
+        });
+
+        // People talk to the agent during or after the check: a question gets a short answer (Markdown, optionally a small HTML
+        // visual); a task is noted and the agent's next fix takes it into account.
+        g.MapPost("/solutions/{id:guid}/check/ask", async (Guid id, CheckAskRequest req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth,
+            AgentRunner agents, ICurrentUser user, IClock clock) =>
+        {
+            var (s, f, _, a) = await Load(id, db, review, projects, auth, req.Task ? RepoAction.Operate : RepoAction.AiChat);
+            var text = req.Text?.Trim();
+            if (string.IsNullOrEmpty(text) || text.Length > 2000) throw AppException.BadRequest("invalid_text", "Nội dung từ 1 đến 2000 ký tự.");
+            var check = await db.Checks.Where(x => x.SolutionId == id).OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync() ?? throw AppException.Conflict("no_check", "Chưa có lượt kiểm tra.");
+            SolutionCheckHandler.Step(check, req.Task ? "task" : "user", $"{user.DisplayName}: {text}", null);
+            check.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync();
+            using var subject = AgentSubject.Use($"solution:{id}");
+            var log = Json.Deserialize(check.LogJson, new List<CheckLogEntry>());
+            var impacts = Json.Deserialize(check.ImpactsJson, new List<CheckImpact>());
+            var d = await db.Drafts.AsNoTracking().FirstAsync(x => x.SolutionId == id && x.Version == check.DraftVersion);
+            var res = await agents.RunAsync(a.Repo.OrgId, a.Repo.Id, AgentRole.Explainer,
+                "You are the agent checking a code fix; answer the developer in their language, briefly (a few short sentences; Markdown allowed). " +
+                (req.Task ? "They give you a task: say in one or two sentences how you will take it into account in the next fix. " : "") +
+                AiFormats.VisualHint + " Return JSON {answer, kind:'conclusion'|'hypothesis', sources:[], requestChange:false}.",
+                $"Question: {text}\n\nFinding {f.Code}: {f.Title}\nCheck: {check.Status}, round {check.Round}. {check.Summary}\nImpacts:\n" +
+                string.Join("\n", impacts.Select(i => $"- {i.Id} {i.Kind} {i.Target}: {i.Status} {i.Note}")) + $"\nSteps so far:\n{string.Join("\n", log.TakeLast(20).Select(l => $"- {l.Text}"))}\n\nThe fix:\n{d.PatchText}",
+                new ExplainContext(text, f.Title, f.Summary, f.Condition, f.Impact, f.Verification, [], log.TakeLast(20).Select(l => l.Text).ToList(), []), [$"check:{check.Id}"], default);
+            var answer = AgentRunner.ParseJson<ExplainOutput?>(res.Text, null)?.Answer ?? res.Text;
+            check = await db.Checks.FirstAsync(x => x.Id == check.Id);
+            SolutionCheckHandler.Step(check, "agent", answer.Length > 2000 ? answer[..2000] : answer, null);
+            check.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync();
+            return Ok(new { answer });
         });
 
         // Each user's trust setting: with it, the agent goes on without stopping until the final confirmation of the Git write.

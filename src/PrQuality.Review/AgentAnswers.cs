@@ -30,7 +30,7 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
     public const string Marker = "<<<DETAILS>>>";
     public string Kind => JobKind;
 
-    private const string Format = " Write the answer for the developer in Markdown first. Use fenced code blocks with language labels for code. Then write a line containing exactly " + Marker +
+    private const string Format = " Write the answer for the developer in Markdown first. Use fenced code blocks with language labels for code. " + AiFormats.VisualHint + " Then write a line containing exactly " + Marker +
         " followed by JSON {\"kind\":\"conclusion|hypothesis|request_change\",\"sources\":[{\"path\":\"\",\"line\":1,\"sha\":null}],\"requestChange\":false}.";
 
     public async Task<JobOutcome> HandleAsync(JobContext ctx)

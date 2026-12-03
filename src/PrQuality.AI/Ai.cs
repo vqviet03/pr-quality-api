@@ -164,6 +164,17 @@ public sealed record ModelRequest(AgentRole Role, string Model, string System, s
     public IReadOnlyList<ModelImage> Images { get; init; } = [];
 }
 
+/// <summary>How answers shown in a chat may be formatted.</summary>
+public static class AiFormats
+{
+    /// <summary>
+    /// Lets the model add one small visual when it helps (a diagram, a before/after comparison, a mini chart). The page shows it
+    /// in an isolated frame without network access, so it must be self-contained.
+    /// </summary>
+    public const string VisualHint = "When a picture explains better than words, you may add one fenced code block with the language html-visual holding a small, " +
+        "self-contained HTML fragment (inline CSS and SVG only; no external files, links, forms or network requests; at most about 60 lines).";
+}
+
 /// <summary>An image given to the model, with a caption saying what it shows (e.g. "before · /groups · 390px").</summary>
 public sealed record ModelImage(string MediaType, byte[] Data, string Caption);
 
