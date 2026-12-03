@@ -18,14 +18,17 @@ public sealed class HybridRunner : BackgroundService, IRunner
     private readonly SemaphoreSlim slot = new(1, 1);
     private readonly SemaphoreSlim lifecycle = new(1, 1);
     private readonly TimeSpan idle;
+    private readonly IRunnerVmSettings? settings;
+    public const int MaxIdleMinutes = 60;
     private volatile string? vmWorkspace;
     private DateTimeOffset idleSince = DateTimeOffset.UtcNow;
     private bool stopPending = true;
     private readonly bool primary;
 
-    public HybridRunner(IConfiguration config, ILogger<RemoteRunner> remoteLog, ILogger<HybridRunner> log, ComputeVm vm)
+    public HybridRunner(IConfiguration config, ILogger<RemoteRunner> remoteLog, ILogger<HybridRunner> log, ComputeVm vm, IRunnerVmSettings? settings = null)
     {
         this.log = log;
+        this.settings = settings;
         this.vm = vm;
         cloud = new RemoteRunner(config, remoteLog);
         var vmUrl = config["Runner:Vm:Url"] ?? throw new InvalidOperationException("Runner:Vm:Url is required.");
@@ -40,8 +43,26 @@ public sealed class HybridRunner : BackgroundService, IRunner
             ["Runner:Remote:Token"] = token,
             ["Runner:Id"] = "managed-vm",
         }).Build(), remoteLog);
-        idle = TimeSpan.FromMinutes(Math.Clamp(config.GetValue("Runner:Vm:IdleMinutes", 5), 1, 30));
+        idle = TimeSpan.FromMinutes(Math.Clamp(config.GetValue("Runner:Vm:IdleMinutes", 5), 0, MaxIdleMinutes));
         primary = config.GetValue("Runner:Vm:Primary", false);
+    }
+
+    /// <summary>The configured default for how long the VM stays on after its last workspace ended.</summary>
+    public TimeSpan DefaultIdle => idle;
+
+    /// <summary>Whether a workspace is on the VM right now, and since when it has been idle.</summary>
+    public (bool Busy, DateTimeOffset IdleSince) Usage => (vmWorkspace is not null, idleSince);
+
+    public string VmName => vm.InstanceName;
+
+    public Task<string> VmStatusAsync(CancellationToken ct) => vm.StatusAsync(ct);
+
+    /// <summary>The owner's setting when there is one (0 = stop as soon as the last workspace ends), else the configured default.</summary>
+    internal async Task<TimeSpan> IdleAsync(CancellationToken ct)
+    {
+        if (settings is null) return idle;
+        try { return await settings.IdleMinutesAsync(ct) is { } m ? TimeSpan.FromMinutes(Math.Clamp(m, 0, MaxIdleMinutes)) : idle; }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { log.LogDebug(ex, "Runner VM settings unavailable"); return idle; }
     }
 
     /// <summary>Plain HTTP is accepted only inside the VPC (RFC 1918), where only the controller may reach the runner port.</summary>
@@ -181,7 +202,7 @@ public sealed class HybridRunner : BackgroundService, IRunner
             await lifecycle.WaitAsync(stoppingToken);
             try
             {
-                if (stopPending && vmWorkspace is null && DateTimeOffset.UtcNow - idleSince >= idle)
+                if (stopPending && vmWorkspace is null && DateTimeOffset.UtcNow - idleSince >= await IdleAsync(stoppingToken))
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     timeout.CancelAfter(TimeSpan.FromMinutes(3));
