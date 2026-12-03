@@ -14,7 +14,14 @@ public sealed class StuckProposalTests(ApiFactory f) : IClassFixture<ApiFactory>
         var finding = (await owner.GetData($"/v1/pulls/{prId}/findings")).GetProperty("items")[0].GetProperty("id").GetString()!;
         var sols = await Http.Eventually(() => owner.GetData($"/v1/findings/{finding}/solutions"), l => l.GetArrayLength() > 0 && l[0].GetProperty("status").GetString() != "Proposing");
         var id = Guid.Parse(sols[0].GetProperty("id").GetString()!);
-        Assert.Equal("not_failed", await (await owner.Post($"/v1/solutions/{id}/retry")).ErrorCode());
+        // Making it again is allowed at any time before Git is written, but not while it is being written by the AI.
+        using (var scope = f.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PrQuality.Fixes.FixesDbContext>();
+            await db.Solutions.Where(s => s.Id == id).ExecuteUpdateAsync(u => u.SetProperty(s => s.Status, "Published"));
+            Assert.Equal("not_regenerable", await (await owner.Post($"/v1/solutions/{id}/retry")).ErrorCode());
+            await db.Solutions.Where(s => s.Id == id).ExecuteUpdateAsync(u => u.SetProperty(s => s.Status, "Proposed"));
+        }
 
         // Its job ended without updating it, an hour ago.
         using (var scope = f.Services.CreateScope())
