@@ -44,8 +44,13 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 new AgentCallOptions(Images: images.Select((data, i) => new ModelImage("image/png", data, $"Ảnh {i + 1} · {actualRoute} · {viewport[0]}×{viewport[1]}")).ToList(),
                     Activity: "inspect_screenshot"), validate: a => Check(a, images.Count), maxRepairs: 1);
             var answer = result.Value;
-            return (new VisualEvidence(answer.Status, answer.Caption.Trim(), actualRoute, viewport, purpose, answer.Issues, answer.Candidate),
-                answer.Candidate is { } number ? images[number - 1] : null);
+            if (answer.Candidate is not { } number)
+                return (Missing(answer.Status, answer.Caption.Trim()), null);
+            var measured = steps.Where(s => s.Action == "expectVisibleInViewport" && s.Status == "failed" && !string.IsNullOrWhiteSpace(s.Error))
+                .Select(s => s.Error!).Distinct().ToList();
+            var issues = measured.Concat(answer.Issues).Distinct().Take(8).ToArray();
+            var status = issues.Length == 0 ? "ready" : "issues";
+            return (new VisualEvidence(status, answer.Caption.Trim(), actualRoute, viewport, purpose, issues, number), images[number - 1]);
         }
         catch (Exception ex) when (ex is AiOutputException or TransientAiException or AppException)
         {

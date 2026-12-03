@@ -24,7 +24,7 @@ public sealed class RunDataIsolationTests(ApiFactory factory) : IClassFixture<Ap
                 if (req.url === '/health') { res.end('ready'); return; }
                 if (req.url === '/api/dependency') { res.writeHead(503).end(); return; }
                 res.setHeader('content-type', 'text/html');
-                res.end('<div id="shell"></div><script>fetch("/api/dependency").then(r=>r.json()).then(rows=>{setTimeout(()=>{const el=document.createElement("div");el.id="output";el.textContent=rows[0].title;document.querySelector("#shell").append(el)},1250)})</script>');
+                res.end('<div id="shell"></div><script>fetch("/api/dependency").then(r=>r.json()).then(rows=>{setTimeout(()=>{const el=document.createElement("div");el.id="output";el.textContent=rows[0].title;const offscreen=document.createElement("button");offscreen.id="offscreen";offscreen.style="position:absolute;left:2000px";offscreen.textContent="Control";el.append(offscreen);document.querySelector("#shell").append(el)},1250)})</script>');
             }).listen(process.env.PORT);
             """;
         commit.FilesJson = JsonSerializer.Serialize(files);
@@ -42,6 +42,17 @@ public sealed class RunDataIsolationTests(ApiFactory factory) : IClassFixture<Ap
             Assert.Equal("ready", image.GetProperty("visual").GetProperty("status").GetString());
             Assert.Contains("Trial playwright", image.GetProperty("visual").GetProperty("purpose").GetString());
             Assert.Contains("Trial playwright", image.GetProperty("visual").GetProperty("caption").GetString());
+
+            var layout = await ScenarioAsync(scope, "playwright", new
+            {
+                route = "/", readySelector = "#output", dataTimeoutMs = 5000,
+                steps = new[] { new { action = "expectVisibleInViewport", selector = "#offscreen" } },
+            });
+            var layoutRun = await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { layout } })).Data();
+            var layoutResult = await UntilAsync(owner, layoutRun.GetProperty("id").GetString(), "Passed", "Error", "Failed");
+            var visual = layoutResult.GetProperty("run").GetProperty("results")[0].GetProperty("visual");
+            Assert.Equal("issues", visual.GetProperty("status").GetString());
+            Assert.Contains(visual.GetProperty("issues").EnumerateArray(), issue => issue.GetString()!.Contains("viewport"));
 
             var incomplete = await ScenarioAsync(scope, "playwright", new { route = "/", readySelector = "#never-ready", dataTimeoutMs = 5000 });
             var blocked = await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { incomplete } })).Data();

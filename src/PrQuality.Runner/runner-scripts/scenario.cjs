@@ -58,7 +58,7 @@ async function main() {
         };
         const text = (document.body?.innerText || '').trim();
         const elements = document.querySelectorAll('img,canvas,svg,input,button,table,[role=list]');
-        const busy = [...document.querySelectorAll('[aria-busy=true],[role=progressbar],[data-loading=true],[class*=skeleton i]')].some(visible);
+        const busy = [...document.querySelectorAll('[aria-busy=true],[role=progressbar]:not([aria-valuenow]),[data-loading=true],[class*=skeleton i]')].some(visible);
         const target = !selector || [...document.querySelectorAll(selector)].some(visible);
         return {
           content: text.length > 0 || [...elements].some(visible),
@@ -235,16 +235,23 @@ async function main() {
   }
   fs.mkdirSync(cfg.outDir, { recursive: true });
   let captureError = null;
+  let firstRoute;
+  const routeNow = () => {
+    const url = new URL(page.url());
+    return url.origin === base ? url.pathname + url.search + url.hash : null;
+  };
   if (cfg.capture !== false && steps.some((step) => step.action === 'open' && step.status === 'passed')) {
     try {
       const ready = cfg.evidence?.readySelector || null;
       captureError = cfg.evidence ? await settle(dataMs, ready, 800) : null;
       if (!captureError) {
+        firstRoute = routeNow();
+        if (!firstRoute) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
         await page.screenshot({ path: path.join(cfg.outDir, 'screenshot.png'), animations: 'disabled', timeout: remaining(8_000) });
         if (cfg.evidence) {
           await page.waitForTimeout(remaining(2_000));
           const lateError = await settle(Math.min(dataMs, 15_000), ready, 800);
-          if (!lateError)
+          if (!lateError && routeNow() === firstRoute)
             await page.screenshot({ path: path.join(cfg.outDir, 'screenshot-later.png'), animations: 'disabled', timeout: remaining(8_000) });
         }
       }
@@ -254,8 +261,7 @@ async function main() {
   }
   let trace = null;
   if (tracing) { trace = path.join(cfg.outDir, 'trace.zip'); await context.tracing.stop({ path: trace }).catch(() => { trace = null; }); }
-  const finalUrl = new URL(page.url());
-  const pageRoute = finalUrl.origin === base ? finalUrl.pathname + finalUrl.search + finalUrl.hash : null;
+  const pageRoute = firstRoute || routeNow();
   await browser.close();
   forwarder.close();
   console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: consoleLines, captureError, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute }));
