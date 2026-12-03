@@ -43,7 +43,7 @@ mkdir -p "$DATA"
 docker image prune -af --filter "until=24h" >/dev/null 2>&1 || true
 if [ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -gt 85 ]; then
   log "disk over 85%: clearing caches"
-  rm -rf "$DATA"/cache "$DATA"/.npm 2>/dev/null || true
+  rm -rf "$DATA"/.cache 2>/dev/null || true
 fi
 
 if [ "$(docker inspect -f '{{.Config.Image}}' prq-runner 2>/dev/null || true)" != "$IMAGE" ]; then
