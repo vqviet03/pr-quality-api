@@ -46,14 +46,23 @@ if [ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -gt 85 ]; then
   rm -rf "$DATA"/.cache 2>/dev/null || true
 fi
 
-if [ "$(docker inspect -f '{{.Config.Image}}' prq-runner 2>/dev/null || true)" != "$IMAGE" ]; then
+# Options of the runner container. Bump RUN_CONFIG when they change, so the next boot recreates the container.
+# SYS_ADMIN lets the runner give each workspace its own network namespace (unshare -n; Docker's default seccomp profile
+# allows it with this capability); NET_ADMIN brings loopback up inside it. Commands of repository code drop both: they run
+# as an unprivileged per-workspace uid.
+RUN_CONFIG=netns-1
+CURRENT="$(docker inspect -f '{{.Config.Image}} {{index .Config.Labels "prq-runner-config"}}' prq-runner 2>/dev/null || true)"
+if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
   log "pulling $IMAGE"
   md "instance/service-accounts/default/token" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' \
     | docker login -u oauth2accesstoken --password-stdin "https://${IMAGE%%/*}" >/dev/null
   docker pull -q "$IMAGE" >/dev/null
   docker rm -f prq-runner >/dev/null 2>&1 || true
   docker run -d --name prq-runner --restart unless-stopped \
+    --label "prq-runner-config=$RUN_CONFIG" \
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN \
     -p "$IP:8080:8080" \
+    -e Runner__Sandbox=linux \
     -e Runner__Service__Token="$TOKEN" -e Runner__Id="vm:$NAME" \
     -e Runner__CacheMaxMb=1500 -e Runner__CacheEntries=3 \
     -v "$DATA:/tmp/prq-runner" \
@@ -65,8 +74,10 @@ else
 fi
 
 for _ in $(seq 1 60); do
-  if curl -fsS -o /dev/null "http://$IP:8080/healthz" 2>/dev/null; then
-    log "ready"; exit 0
+  if health=$(curl -fsS "http://$IP:8080/healthz" 2>/dev/null); then
+    # The API only uses a runner that isolates each workspace's network; say so here instead of on the first session.
+    if grep -q '"isolation":"linux"' <<<"$health"; then log "ready"; exit 0; fi
+    log "runner started without network isolation: $health"; exit 1
   fi
   sleep 2
 done

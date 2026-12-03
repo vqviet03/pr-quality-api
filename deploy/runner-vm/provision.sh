@@ -30,9 +30,18 @@ if gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE"
   TOKEN=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
     --format 'value(metadata.items.filter(key:prq-runner-token).extract(value).flatten())')
   [ -n "$TOKEN" ] || TOKEN=$(openssl rand -hex 32)
+  OLD_SCRIPT=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" \
+    --format 'value(metadata.items.filter(key:startup-script).extract(value).flatten())')
   echo "› Updating $NAME ($ZONE): runner image and startup script" >&2
   gcloud compute instances add-metadata "$NAME" --project "$PROJECT" --zone "$ZONE" \
     --metadata "prq-runner-image=$IMAGE,prq-runner-token=$TOKEN" --metadata-from-file "startup-script=$HERE/startup.sh" >/dev/null
+  # The startup script only runs at boot. When it changed, a running VM keeps the old container settings until it
+  # restarts: stop it now (the API starts it again for the next session, which then runs the new script).
+  STATUS=$(gcloud compute instances describe "$NAME" --project "$PROJECT" --zone "$ZONE" --format 'value(status)')
+  if [ "$STATUS" = RUNNING ] && [ "$OLD_SCRIPT" != "$(cat "$HERE/startup.sh")" ]; then
+    echo "› Startup script changed: stopping $NAME so its next start applies it" >&2
+    gcloud compute instances stop "$NAME" --project "$PROJECT" --zone "$ZONE" --quiet >/dev/null
+  fi
 else
   TOKEN=$(openssl rand -hex 32)
   echo "› Creating $NAME ($MACHINE, ${DISK_GB} GB, spot=$SPOT, $ZONE)" >&2
@@ -50,7 +59,7 @@ else
   for _ in $(seq 1 90); do
     out=$(gcloud compute instances get-serial-port-output "$NAME" --project "$PROJECT" --zone "$ZONE" 2>/dev/null || true)
     if grep -q "prq-runner: ready" <<<"$out"; then READY=1; break; fi
-    if grep -q "prq-runner: runner did not answer" <<<"$out"; then break; fi
+    if grep -qE "prq-runner: (runner did not answer|runner started without network isolation)" <<<"$out"; then break; fi
     sleep 10
   done
   [ "${READY:-}" = 1 ] || { echo "::error::Runner VM did not become ready; see: gcloud compute instances get-serial-port-output $NAME --zone $ZONE" >&2; exit 1; }
