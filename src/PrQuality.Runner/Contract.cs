@@ -168,7 +168,7 @@ public static partial class Workspaces
 /// <summary>Raised when a workspace no longer exists on the runner (for example after the runner restarted).</summary>
 public sealed class WorkspaceGoneException(string workspace) : Exception($"Workspace {workspace} no longer exists on the runner.");
 
-public sealed class RunnerBusyException() : InvalidOperationException("Runner VM đang chạy một workspace khác.");
+public sealed class RunnerBusyException(string? message = null) : InvalidOperationException(message ?? "Runner VM đang chạy một workspace khác.");
 
 /// <summary>
 /// Short notes about the runner for the person waiting (starting the VM, using the fallback runner). The caller sets where
@@ -210,4 +210,7 @@ public interface IRunnerVmSettings
 {
     /// <summary>Minutes the VM stays on after the last workspace on it ended (0 = stop at once); null = use the configured default.</summary>
     Task<int?> IdleMinutesAsync(CancellationToken ct);
+
+    /// <summary>How many workspaces the VM runs at once (1–4); null = use the configured default.</summary>
+    Task<int?> MaxSessionsAsync(CancellationToken ct) => Task.FromResult<int?>(null);
 }

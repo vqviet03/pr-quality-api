@@ -70,4 +70,5 @@ fi
   echo "Runner__Vm__AllowExternalIp=true"
   echo "Runner__Vm__MaxDiskGb=$DISK_GB"
   echo "Runner__Vm__IdleMinutes=15"
+  echo "Runner__Vm__MaxSessions=2"
 } > "$OUT"

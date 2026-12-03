@@ -164,9 +164,11 @@ public static class ExecutionEndpoints
             if (sp.GetService<HybridRunner>() is null) throw AppException.Conflict("runner_vm_disabled", "Máy chạy thử chưa được bật cho hệ thống này.");
             if (req.IdleMinutes is < 0 or > HybridRunner.MaxIdleMinutes)
                 throw AppException.BadRequest("invalid_idle_minutes", $"Thời gian chờ tắt phải từ 0 đến {HybridRunner.MaxIdleMinutes} phút.");
+            if (req.MaxSessions is < 1 or > HybridRunner.MaxSessionsLimit)
+                throw AppException.BadRequest("invalid_max_sessions", $"Số phiên cùng lúc phải từ 1 đến {HybridRunner.MaxSessionsLimit}.");
             var row = await db.RunnerSettings.FirstOrDefaultAsync(s => s.Key == "vm", ct);
             if (row is null) db.RunnerSettings.Add(row = new RunnerSetting { Key = "vm" });
-            row.IdleMinutes = req.IdleMinutes; row.UpdatedBy = user.UserId; row.UpdatedAt = clock.UtcNow;
+            row.IdleMinutes = req.IdleMinutes; row.MaxSessions = req.MaxSessions; row.UpdatedBy = user.UserId; row.UpdatedAt = clock.UtcNow;
             await db.SaveChangesAsync(ct);
             sp.GetService<RunnerVmSettings>()?.Forget();
             return Ok(await RunnerVmDto(sp, ct));
@@ -186,11 +188,13 @@ public static class ExecutionEndpoints
         var row = await db.RunnerSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "vm", ct);
         string status;
         try { status = await hybrid.VmStatusAsync(ct); } catch (Exception) { status = "UNKNOWN"; }
-        var (busy, idleSince) = hybrid.Usage;
+        var (active, waiting, idleSince) = hybrid.Usage;
         return new
         {
-            enabled = true, name = hybrid.VmName, status, busy, idleSince = busy ? (DateTimeOffset?)null : idleSince,
+            enabled = true, name = hybrid.VmName, status, busy = active > 0, active, waiting, idleSince = active > 0 ? (DateTimeOffset?)null : idleSince,
             idleMinutes = row?.IdleMinutes, defaultIdleMinutes = (int)hybrid.DefaultIdle.TotalMinutes, maxIdleMinutes = HybridRunner.MaxIdleMinutes,
+            maxSessions = row?.MaxSessions, defaultMaxSessions = hybrid.DefaultSessions, maxSessionsLimit = HybridRunner.MaxSessionsLimit,
+            cloudFallback = hybrid.HasCloudFallback,
             updatedAt = row?.UpdatedAt,
         };
     }
@@ -763,7 +767,7 @@ public sealed record TerminalRequest(string Command);
 public sealed record HttpToolRequest(string Method, string Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, string? Body);
 public sealed record RerunRequest(string? Target);
 public sealed record ScreenshotRequest(string? Route, int[]? Viewport);
-public sealed record RunnerVmRequest(int? IdleMinutes);
+public sealed record RunnerVmRequest(int? IdleMinutes, int? MaxSessions = null);
 
 public static class ExecutionRegistration
 {

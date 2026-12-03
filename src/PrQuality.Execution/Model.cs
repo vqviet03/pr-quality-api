@@ -72,6 +72,8 @@ public sealed class RunnerSetting
 {
     public string Key { get; set; } = "vm";
     public int? IdleMinutes { get; set; }
+    /// <summary>Workspaces the runner VM runs at once; null = the configured default.</summary>
+    public int? MaxSessions { get; set; }
     public Guid? UpdatedBy { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }

@@ -1,6 +1,6 @@
 # Runbox VM runner
 
-Runbox runs repository apps on a **Spot VM** (2 vCPU, 4 GB RAM plus 2 GB swap, 10 GB disk), and Cloud Run is the fallback. The API turns the VM on for a run and stops it after 15 idle minutes, keeping the disk. A stopped VM is billed only for its disk. Cloud Run (1 vCPU, 2 GiB, one instance) was too small for `npm install` and a dev server, and returned `429 Rate exceeded` under load.
+Runbox, verification runs and solution checks run repository apps on a **Spot VM** (2 vCPU, 4 GB RAM plus 2 GB swap, 10 GB disk). It is the only runner: Cloud Run is no longer deployed unless the repository variable `RUNNER_CLOUD_RUN` is `true`, and the deploy removes the `prq-runner` service otherwise. The API turns the VM on for a run and stops it after 15 idle minutes, keeping the disk. A stopped VM is billed only for its disk. Cloud Run (1 vCPU, 2 GiB, one instance) was too small for `npm install` and a dev server, and returned `429 Rate exceeded` under load.
 
 The VM mode is process-local. Keep it on only while one API process owns the workspace queue, which is how `deploy/vm` runs.
 
@@ -22,22 +22,22 @@ Every setting is a script in `deploy/runner-vm/`, so a new project or environmen
    - deploy-account rights to create and update that one VM.
 
    It also sets the GitHub variable `RUNNER_VM_ENABLED=true`.
-2. The next deploy (`.github/workflows/deploy.yml`, step **Runner VM**) runs `deploy/runner-vm/provision.sh`. That script creates the VM on the first deploy and, on later deploys, only points the VM's metadata at the new runner image. The script writes the `Runner__Vm__*` settings into the API's `.env`, including a generated runner token that is never committed. If the step fails, the deploy continues with Cloud Run only.
+2. The next deploy (`.github/workflows/deploy.yml`, step **Runner VM**) runs `deploy/runner-vm/provision.sh`. That script creates the VM on the first deploy and, on later deploys, only points the VM's metadata at the new runner image. The script writes the `Runner__Vm__*` settings into the API's `.env`, including a generated runner token that is never committed. If the step fails, the deploy stops and the API keeps its previous release (with `RUNNER_CLOUD_RUN=true` it continues on Cloud Run instead).
 3. On every boot, `deploy/runner-vm/startup.sh` does the following:
    - installs Docker once and adds the 2 GB swap;
    - blocks the metadata server for containers;
    - prunes old images, and clears the dependency caches when the disk is over 85% full;
    - pulls the runner image named in metadata when it changed, and starts it on the private address.
 
-Overrides for `provision.sh` (environment variables): `ZONE`, `PRQ_RUNNER_MACHINE` (default `e2-custom-2-4096`), `PRQ_RUNNER_DISK_GB` (default `10`), `PRQ_RUNNER_SPOT` (`false` for a standard VM). To turn the VM off, set `RUNNER_VM_ENABLED=false` and deploy. The API then uses Cloud Run only.
+Overrides for `provision.sh` (environment variables): `ZONE`, `PRQ_RUNNER_MACHINE` (default `e2-custom-2-4096`), `PRQ_RUNNER_DISK_GB` (default `10`), `PRQ_RUNNER_SPOT` (`false` for a standard VM). To turn the VM off, set `RUNNER_VM_ENABLED=false` together with `RUNNER_CLOUD_RUN=true` and deploy; with neither the deploy refuses to run, so the API is never left without a runner.
 
 ## Behaviour
 
 - **First run after idle:** the VM boots in about one minute. The run log says "Đang bật máy chạy thử…".
-- **The VM is busy:** a second run at the same time goes to Cloud Run.
-- **Spot capacity:** Google may refuse to start a Spot VM (stockout) or stop it during a run (preemption). On a refused start, the run goes to Cloud Run with a notice. On a preemption, the run restarts its environment, and the next start falls back if the VM cannot come back.
-- **Idle stop:** an organization admin sets how long the VM stays on after the last workspace on it ended, under **Quản trị → Máy chạy thử**. The range is 0 (stop at once) to 60 minutes. The setting is stored in `execution.runner_settings` and applies within seconds, without a deploy. Without a setting, `Runner__Vm__IdleMinutes` applies (15 from `provision.sh`). The VM is never stopped while a workspace is on it.
-- **Disk:** setup that reports `ENOSPC` grows the disk to 15 GB and then 20 GB at most (`Runner__Vm__MaxDiskGb`).
+- **Several runs at once:** the VM runs up to 2 workspaces at a time by default. An organization admin sets 1 to 4 under **Quản trị → Máy chạy thử** (`execution.runner_settings.MaxSessions`, default `Runner__Vm__MaxSessions`). A run beyond that waits, and its log says "Đang chờ máy chạy thử…". After 20 minutes of waiting (10 for a verification run, which the job retries later) it stops with the reason.
+- **Spot capacity:** Google may refuse to start a Spot VM (stockout) or stop it during a run (preemption). On a refused start, the run stops and its log gives Google's reason. On a preemption, the run restarts its environment and the VM is started again.
+- **Idle stop:** an organization admin sets how long the VM stays on after the last workspace on it ended, under **Quản trị → Máy chạy thử**. The range is 0 (stop at once) to 60 minutes. The setting is stored in `execution.runner_settings` and applies within seconds, without a deploy. Without a setting, `Runner__Vm__IdleMinutes` applies (15 from `provision.sh`). The VM is never stopped while a workspace is on it or waiting for it.
+- **Disk:** setup that reports `ENOSPC`, while it is the only workspace on the VM (growing restarts the VM), grows the disk to 15 GB and then 20 GB at most (`Runner__Vm__MaxDiskGb`).
 - **Cost:** the 10 GB balanced disk costs about $1 a month. Running time is billed at the Spot price for 2 vCPU and 4 GB plus an ephemeral IP, a few cents an hour. A stopped VM incurs no compute charge.
 - **Transient runner errors (429/502/503/504):** retried with backoff. Environment restarts wait 5, 15, 30 and 45 seconds, and the log says why.
 

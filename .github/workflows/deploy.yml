@@ -3,7 +3,8 @@ name: deploy
 # The Portal (pr-quality-web) is deployed by Vercel on its own and is not part of these images.
 #
 #   1. Build both images here (the e2-micro VM builds nothing).
-#   2. Runner image → Artifact Registry → Cloud Run "prq-runner" (Workload Identity Federation, no Google key in GitHub).
+#   2. Runner image → Artifact Registry → the Spot runner VM (Workload Identity Federation, no Google key in GitHub).
+#      Cloud Run "prq-runner" is deployed only while the repository variable RUNNER_CLOUD_RUN is 'true'; otherwise it is removed.
 #   3. API image → VM over SSH; deploy.sh swaps containers, checks health and rolls back on failure.
 on:
   push:
@@ -92,6 +93,7 @@ jobs:
 
       - name: Deploy runner to Cloud Run
         id: runner
+        if: vars.RUNNER_CLOUD_RUN == 'true'
         run: |
           # Scales to zero; one instance holds every workspace of this deployment. Requests (and app output streams)
           # keep it busy; when nothing runs it stops and costs nothing.
@@ -109,13 +111,23 @@ jobs:
           [ "$code" = 403 ] || [ "$code" = 401 ] || { echo "::error::Runner answered $code to an anonymous request"; exit 1; }
           echo "Runner at $url (anonymous request refused with $code)"
 
-      # Spot VM runner (2 vCPU, 4 GB, 10 GB disk), the default runner; Cloud Run above stays as the fallback. Turned on by the
-      # repository variable RUNNER_VM_ENABLED=true after deploy/runner-vm/setup-gcp.sh ran once. If this step fails the API
-      # is still deployed, with Cloud Run only.
+      - name: Remove the Cloud Run runner
+        if: vars.RUNNER_CLOUD_RUN != 'true'
+        run: |
+          if gcloud run services describe "$SERVICE" --region "$REGION" --format 'value(metadata.name)' >/dev/null 2>&1; then
+            gcloud run services delete "$SERVICE" --region "$REGION" --quiet
+            echo "Removed Cloud Run service $SERVICE"
+          else
+            echo "No Cloud Run service $SERVICE"
+          fi
+
+      # Spot VM runner (2 vCPU, 4 GB, 10 GB disk), turned on by the repository variable RUNNER_VM_ENABLED=true after
+      # deploy/runner-vm/setup-gcp.sh ran once. It is the only runner unless RUNNER_CLOUD_RUN=true, so without Cloud Run a
+      # failure here stops the deploy (the API keeps its previous release) instead of leaving the API without a runner.
       - name: Runner VM
         id: runner_vm
         if: vars.RUNNER_VM_ENABLED == 'true'
-        continue-on-error: true
+        continue-on-error: ${{ vars.RUNNER_CLOUD_RUN == 'true' }}
         env:
           IMAGE: ${{ steps.runner_image.outputs.image }}
         run: |
@@ -144,9 +156,15 @@ jobs:
           ls -lh "$RUNNER_TEMP/release.tgz"
           scp "$RUNNER_TEMP/release.tgz" deploy/vm/deploy.sh prq:/opt/prq/incoming/
           # The runner settings come from this deploy; everything else from the PRQ_ENV_FILE secret.
+          if [ "${{ steps.runner.outputs.url }}" = "" ] && [ "${{ steps.runner_vm.outputs.ok }}" != true ]; then
+            echo "::error::No runner: set RUNNER_VM_ENABLED=true (after deploy/runner-vm/setup-gcp.sh) or RUNNER_CLOUD_RUN=true."
+            exit 1
+          fi
           { printf '%s\n' "$PRQ_ENV_FILE" | grep -vE '^Runner__(Mode|Remote__Url|Remote__Token|Vm__[A-Za-z]+)='
-            echo "Runner__Mode=remote"
-            echo "Runner__Remote__Url=${{ steps.runner.outputs.url }}"
+            if [ -n "${{ steps.runner.outputs.url }}" ]; then
+              echo "Runner__Mode=remote"
+              echo "Runner__Remote__Url=${{ steps.runner.outputs.url }}"
+            fi
             if [ "${{ steps.runner_vm.outputs.ok }}" = true ]; then cat "$RUNNER_TEMP/runner-vm.env"; fi
           } | ssh prq 'umask 077 && cat > /opt/prq/.env'
 
