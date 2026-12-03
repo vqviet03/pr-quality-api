@@ -102,7 +102,7 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
             {
                 // A runtime finding of an earlier commit for these scenarios now passes: it is fixed.
                 var fixedPrints = mine.Select(m => Hashing.Sha256Hex($"{req.TextHash}|{m.ScenarioId}")).ToHashSet();
-                foreach (var t in tracked.Where(t => fixedPrints.Contains(t.Fingerprint) && t.Status is "open" or "fixing"))
+                foreach (var t in tracked.Where(t => fixedPrints.Contains(t.Fingerprint) && FindingStatus.IsActive(t.Status)))
                 { t.Status = "resolved"; t.ResolvedSha = review.HeadSha; t.ResolvedBy = "review"; }
             }
             else if (mine.FirstOrDefault(m => m.Status == "failed") is { } failed)
@@ -486,7 +486,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         {
             if (!changes.Includes(f.Path, f.Line, f.Change)) continue;
             var fingerprint = Hashing.Sha256Hex($"{f.Title}|{f.Path}");
-            if (kept.Any(k => k.Fingerprint == fingerprint && k.Status is "open" or "fixing")) continue;   // the same problem, already tracked
+            if (kept.Any(k => k.Fingerprint == fingerprint && k.Status != FindingStatus.Resolved)) continue;   // the same problem, already tracked (or ignored by a person)
             var req = reqs.FirstOrDefault(r => r.Code == f.RequirementCode);
             db.Findings.Add(new Finding
             {
@@ -557,7 +557,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             return;
         }
         var existing = await db.Findings.Where(f => f.ReviewRunId == run.Id).ToListAsync(ct);
-        var known = existing.Where(f => f.Status is "open" or "fixing").Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title}").ToList();
+        var known = existing.Where(f => FindingStatus.IsActive(f.Status)).Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title}").ToList();
         var budget = config.GetValue("Review:SecurityChars", 80_000);
         var material = new StringBuilder("Diff:\n").Append(changes.Patch);
         foreach (var f in codeFiles)
@@ -577,7 +577,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         {
             if (!changes.Includes(f.Path, f.Line, f.Change)) continue;
             var fingerprint = Hashing.Sha256Hex($"{f.Title}|{f.Path}");
-            if (existing.Any(k => k.Fingerprint == fingerprint && k.Status is "open" or "fixing")) continue;
+            if (existing.Any(k => k.Fingerprint == fingerprint && k.Status != FindingStatus.Resolved)) continue;
             // A fixed rule found the same spot: the traced finding replaces it.
             foreach (var r in existing.Where(k => k.Origin == "rule" && k.CommitSha == run.HeadSha && k.FilePath == f.Path && k.Line is { } l && f.Line is { } fl && Math.Abs(l - fl) <= 2).ToList())
                 if (Json.Deserialize<SecurityDetail?>(r.SecurityJson ?? "", null)?.Cwe is { } cwe && f.Cwe is { } fc && fc.Contains(cwe.Split(',')[0].Trim(), StringComparison.OrdinalIgnoreCase)) { db.Findings.Remove(r); existing.Remove(r); }
@@ -800,8 +800,8 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             run.PublishMarker = $"prq:review:{run.Id}";
             string Link(Finding f) => $"{frontend}/quality/{run.PrId}/findings/{f.Id}";
             // Only findings not yet on Git get a new comment; carried ones keep their thread.
-            var fresh = findings.Where(f => f.GitCommentId is null && f.Status is "open" or "fixing").ToList();
-            var carried = findings.Where(f => f.GitCommentId is not null && f.Status is "open" or "fixing").ToList();
+            var fresh = findings.Where(f => f.GitCommentId is null && FindingStatus.IsActive(f.Status)).ToList();
+            var carried = findings.Where(f => f.GitCommentId is not null && FindingStatus.IsActive(f.Status)).ToList();
             var fixedNow = findings.Where(f => f.Status == "resolved" && f.ResolvedBy == "review" && f.ResolvedSha == run.HeadSha).ToList();
             // Reconcile first: an interrupted earlier attempt may already have posted.
             var existing = await host.FindCommentsByMarkerAsync(server, gref, run.PrNumber, run.PublishMarker, ct);

@@ -160,3 +160,39 @@ and that `no_change` gives a reason and no changes. A wrong answer goes back to 
 The screen shows the sections Cause, How to fix, Changed files and Testing. `no_change` and `needs_clarification`
 cannot be accepted. "Tạo lại giải pháp" (`POST /v1/solutions/{id}/retry` with an optional `instruction`) makes the
 proposal again, with the user's guidance, unless it is being made, checked or already published.
+
+## Finding statuses
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `open` | New, nobody has acted on it | default |
+| `acknowledged` | A person agrees it is a real problem | person |
+| `fixing` | A solution was accepted | accepting a solution, or a person |
+| `awaiting_review` | The fix was written to Git and waits for review | writing a solution to Git, or a person |
+| `resolved` | Gone at a later commit, resolved on Git, or marked by a person | review, Git, person |
+| `ignored` | A person does not want to see it (reason: `not_a_bug`, `accepted_risk`, `wont_fix`, `duplicate`) | person |
+
+`GET /v1/pulls/{id}/findings?status=unresolved|all|<status>` lists them with counts per status (`unresolved` is every
+status except resolved and ignored). `PATCH /v1/findings/{id}` `{status, reason, note}` changes one (ignoring needs a
+reason; `dismissed` from older clients means ignored), `POST /v1/pulls/{id}/findings/status` `{codes, status, reason,
+note}` changes several, and `GET /v1/findings/{id}/history` lists the changes (who, from, to, reason). An ignored finding
+keeps its code: later reviews do not raise it again, it is not posted on Git, and its Git thread is resolved. Overview
+counts include only unresolved findings.
+
+## Reproducing the problem
+
+Before the check calls a fix good it shows the problem on the old code. The plan marks at least one impact as
+`reproduce`, with the `data` that triggers it (the action, input, mock scenario or screen size), the `symptom` on the old
+code and the `expected` result. The same generated tests then run on the old code and on the fix:
+
+- a reproduce impact passes only when its test **fails on the old code and passes on the fix** (measured, not the
+  model's opinion); guard impacts must pass on both;
+- UI problems are shown with screenshots of both sides; other code with a `command` test (a `node -` harness that prints
+  `RESULT input=… expected=… actual=…`) or an `http` exchange, so both sides show the input and the output;
+- the judge writes what each side showed (`beforeNote`, `afterNote`).
+
+When the old code does not fail, the agent plans again with other data or another way to trigger it (up to
+`SolutionCheck.MaxReproAttempts` = 3 tries, each logged as `repro_failed`), then ends as `NotReproduced` with the list of
+what it tried. A check that is not reproduced cannot be approved or written to Git. The screen shows each reproduce
+impact with its data, symptom and expected result, and the old code (red when the problem shows) next to the fix (green
+when it is gone).

@@ -21,7 +21,7 @@ public sealed partial class FindingCarry
     private Dictionary<Guid, string> _requirementText = [];
 
     /// <summary>Open findings the reviewer itself reported: the reviewer says whether the new commit fixed them.</summary>
-    public IEnumerable<Finding> OpenFromAi => Findings.Where(f => f.Origin == "ai" && f.Status is "open" or "fixing");
+    public IEnumerable<Finding> OpenFromAi => Findings.Where(f => f.Origin == "ai" && FindingStatus.IsActive(f.Status));
 
     public static async Task<FindingCarry> LoadAsync(ReviewDbContext db, ReviewRun run, CancellationToken ct)
     {
@@ -58,7 +58,7 @@ public sealed partial class FindingCarry
         {
             var c = Copy(f, run.Id, now);
             c.RequirementId = f.RequirementId is { } rid && _requirementText.TryGetValue(rid, out var hash) ? reqs.FirstOrDefault(r => r.TextHash == hash)?.Id : null;
-            if (f.Status is "open" or "fixing")
+            if (FindingStatus.IsActive(f.Status))
             {
                 var isFixed = false;
                 if (f.Origin == "ai" && verdicts.FirstOrDefault(v => v.Code == f.Code) is { } v)
@@ -97,7 +97,7 @@ public sealed class ReviewThreadSync(ReviewDbContext db, ILogger<ReviewThreadSyn
     {
         foreach (var f in findings.Where(f => f.GitInline && f.GitCommentId is not null).GroupBy(f => f.Code).Select(g => g.First()))
         {
-            var want = f.Status is "resolved" or "dismissed" ? "resolved" : "open";
+            var want = FindingStatus.IsClosed(f.Status) ? "resolved" : "open";
             if (f.GitThreadState == want || (want == "open" && f.GitThreadState is null)) continue;
             try
             {
@@ -120,15 +120,26 @@ public sealed class ReviewThreadSync(ReviewDbContext db, ILogger<ReviewThreadSyn
         await db.Findings.Where(x => x.PrId == prId && x.Code == code).ExecuteUpdateAsync(u => u.SetProperty(x => x.GitThreadState, state), ct);
     }
 
-    /// <summary>Sets a finding's status on every copy of it (every review of the pull request) and returns the latest copy.</summary>
-    public async Task<List<Finding>> SetStatusAsync(Guid prId, string code, string status, string by, string? sha, CancellationToken ct)
+    /// <summary>
+    /// Sets a finding's status on every copy of it (every review of the pull request), records the change in its history
+    /// (who, from, to, reason) and returns the copies.
+    /// </summary>
+    public async Task<List<Finding>> SetStatusAsync(Guid prId, string code, string status, string by, string? sha, CancellationToken ct,
+        string? reason = null, string? note = null, Guid? byUser = null, string? byName = null, DateTimeOffset? at = null)
     {
         var copies = await db.Findings.Where(x => x.PrId == prId && x.Code == code).ToListAsync(ct);
+        var from = copies.OrderByDescending(x => x.CreatedAt).FirstOrDefault()?.Status;
+        var now = at ?? DateTimeOffset.UtcNow;
         foreach (var x in copies)
         {
             x.Status = status;
-            (x.ResolvedBy, x.ResolvedSha) = status is "resolved" or "dismissed" ? (by, sha) : (null, null);
+            (x.ResolvedBy, x.ResolvedSha) = FindingStatus.IsClosed(status) ? (by, sha) : (null, null);
+            x.IgnoreReason = status == FindingStatus.Ignored ? reason : null;
+            x.StatusNote = note;
+            if (by == "user") { x.StatusBy = byUser; x.StatusAt = now; }
         }
+        if (from is not null && (from != status || reason is not null || note is not null))
+            db.StatusChanges.Add(new FindingStatusChange { Id = Guid.NewGuid(), PrId = prId, Code = code, From = from, To = status, Reason = reason, Note = note, ByKind = by, ByUser = byUser, ByName = byName, At = now });
         await db.SaveChangesAsync(ct);
         return copies;
     }
@@ -148,7 +159,7 @@ public sealed class ReviewThreadListener(ReviewDbContext db, ProjectsDbContext p
         {
             await db.Findings.Where(f => f.PrId == pr.Id && f.Code == h.Code).ExecuteUpdateAsync(u => u.SetProperty(f => f.GitThreadState, state), ct);
             // Our own change of the thread comes back as a webhook: the finding already has the matching status.
-            var isClosed = h.Status is "resolved" or "dismissed";
+            var isClosed = FindingStatus.IsClosed(h.Status);
             if (isClosed == resolved) continue;
             await sync.SetStatusAsync(pr.Id, h.Code, resolved ? "resolved" : "open", "git", resolved ? pr.HeadSha : null, ct);
             await audit.WriteAsync("finding.status_changed", "finding", h.Code, new { pr = prNumber, status = resolved ? "resolved" : "open", by = "git" }, repo.Id);
