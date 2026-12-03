@@ -177,6 +177,79 @@ public sealed record SecurityAgentOutput(List<string>? Boundaries, List<Security
 public sealed record RefuterVerdict(int Index, string Verdict, string? Reason);
 public sealed record RefuterOutput(List<RefuterVerdict>? Verdicts);
 
+/// <summary>The contract of a security pass (checked by <see cref="SecurityAnswerRules"/> before it is used).</summary>
+public sealed record SecurityAnswer(List<string> Boundaries, List<SecurityCoverageAnswer> Coverage, List<SecurityFindingAnswer> Findings);
+public sealed record SecurityCoverageAnswer(string Category, [property: System.ComponentModel.DataAnnotations.AllowedValues("checked", "not_applicable", "not_checked")] string Status, string Note);
+public sealed record SecurityPointAnswer(string Path, int Line, string Note);
+public sealed record SecurityFindingAnswer(string Title, string Summary, [property: System.ComponentModel.DataAnnotations.AllowedValues("critical", "high", "medium", "low")] string Severity,
+    string Category, string Cwe, string Path, int Line, int? EndLine, SecurityPointAnswer? Source, SecurityPointAnswer? Sink, List<SecurityPointAnswer> Trace,
+    string Attack, string Preconditions, string Fix, [property: System.ComponentModel.DataAnnotations.AllowedValues("high", "medium", "low")] string Confidence, ChangeAnswer? Change)
+{
+    public SecurityAgentFinding ToFinding() => new(Title.Trim(), Summary.Trim(), Severity, Category, Cwe.Trim(), Path, Line, EndLine,
+        Source is { } so ? new SecurityPoint(so.Path, so.Line, so.Note) : null, Sink is { } si ? new SecurityPoint(si.Path, si.Line, si.Note) : null,
+        Trace.Select(t => new SecurityPoint(t.Path, t.Line, t.Note)).ToList(), Attack.Trim(), Preconditions.Trim(), Fix.Trim(), Confidence,
+        Change is { } c ? new ChangeAnchor(c.Path, c.Line, c.Side, c.Reason) : null);
+}
+public sealed record RefuterAnswer(List<RefuterVerdictAnswer> Verdicts);
+public sealed record RefuterVerdictAnswer(int Index, [property: System.ComponentModel.DataAnnotations.AllowedValues("confirmed", "plausible", "rejected")] string Verdict, string Reason);
+
+/// <summary>The app's rules for security answers: every checklist category once, findings in real files, a CWE, a trace, an impact and a fix.</summary>
+public sealed class SecurityAnswerRules
+{
+    public IReadOnlyDictionary<string, int> Files { get; init; } = new Dictionary<string, int>();
+    public Func<string?, int?, ChangeAnchor?, bool>? InScope { get; init; }
+
+    public List<string> Check(SecurityAnswer a)
+    {
+        var errors = new List<string>();
+        var ids = SecurityChecklist.All.Select(c => c.Id).ToHashSet();
+        foreach (var g in a.Coverage.GroupBy(c => c.Category))
+        {
+            if (!ids.Contains(g.Key)) errors.Add($"coverage: \"{g.Key}\" không phải mã mục trong checklist ({string.Join(", ", ids)}).");
+            else if (g.Count() > 1) errors.Add($"coverage: {g.Key} xuất hiện {g.Count()} lần, chỉ được một.");
+        }
+        foreach (var missing in ids.Except(a.Coverage.Select(c => c.Category))) errors.Add($"coverage: thiếu mục {missing} (checked | not_applicable | not_checked).");
+        foreach (var c in a.Coverage.Where(c => c.Status != "checked" && string.IsNullOrWhiteSpace(c.Note))) errors.Add($"coverage {c.Category}: {c.Status} cần note giải thích.");
+        if (a.Findings.Count > 20) errors.Add($"findings: tối đa 20, đang có {a.Findings.Count}.");
+        for (var i = 0; i < a.Findings.Count; i++)
+        {
+            var f = a.Findings[i];
+            var at = $"findings[{i}] \"{(f.Title.Length > 50 ? f.Title[..50] + "…" : f.Title)}\"";
+            if (string.IsNullOrWhiteSpace(f.Title) || string.IsNullOrWhiteSpace(f.Summary)) errors.Add($"{at}: title và summary không được trống.");
+            if (!ids.Contains(f.Category)) errors.Add($"{at}: category \"{f.Category}\" phải là mã mục trong checklist.");
+            if (!System.Text.RegularExpressions.Regex.IsMatch(f.Cwe ?? "", @"^CWE-\d+$")) errors.Add($"{at}: cwe phải có dạng CWE-<số>.");
+            if (string.IsNullOrWhiteSpace(f.Attack)) errors.Add($"{at}: attack (tác động, ranh giới tin cậy bị ảnh hưởng) không được trống.");
+            if (string.IsNullOrWhiteSpace(f.Fix)) errors.Add($"{at}: fix (thay đổi cần làm) không được trống.");
+            errors.AddRange(Place(at, f.Path, f.Line, f.EndLine));
+            foreach (var (pt, name) in new[] { (f.Source, "source"), (f.Sink, "sink") }) if (pt is not null) errors.AddRange(Place($"{at}.{name}", pt.Path, pt.Line, null));
+            for (var k = 0; k < f.Trace.Count; k++) errors.AddRange(Place($"{at}.trace[{k}]", f.Trace[k].Path, f.Trace[k].Line, null));
+            if (InScope is not null && !InScope(f.Path, f.Line, f.Change is { } c ? new ChangeAnchor(c.Path, c.Line, c.Side, c.Reason) : null))
+                errors.Add($"{at}: không nằm trên dòng PR thêm vào; chỉ báo rủi ro do PR gây ra, và với rủi ro ngoài dòng thêm thì cần change {{path, line, side, reason}}.");
+        }
+        return errors;
+    }
+
+    public static List<string> Check(RefuterAnswer a, int count)
+    {
+        var errors = new List<string>();
+        foreach (var g in a.Verdicts.GroupBy(v => v.Index))
+        {
+            if (g.Key < 0 || g.Key >= count) errors.Add($"verdicts: index {g.Key} không có (chỉ từ 0 đến {count - 1}).");
+            else if (g.Count() > 1) errors.Add($"verdicts: index {g.Key} có {g.Count()} phán quyết, chỉ được một.");
+        }
+        foreach (var missing in Enumerable.Range(0, count).Except(a.Verdicts.Select(v => v.Index))) errors.Add($"verdicts: thiếu phán quyết cho phát hiện [{missing}].");
+        foreach (var v in a.Verdicts.Where(v => string.IsNullOrWhiteSpace(v.Reason))) errors.Add($"verdicts [{v.Index}]: reason không được trống.");
+        return errors;
+    }
+
+    private IEnumerable<string> Place(string at, string path, int line, int? endLine)
+    {
+        if (!Files.TryGetValue(path, out var lines)) { yield return $"{at}: path \"{path}\" không có trong code được cung cấp hoặc đã đọc."; yield break; }
+        if (line < 1 || (lines > 0 && line > lines)) yield return $"{at}: line {line} nằm ngoài file {path} ({lines} dòng).";
+        if (endLine is { } el && (el < line || (lines > 0 && el > lines))) yield return $"{at}: endLine {el} phải từ {line} đến {lines}.";
+    }
+}
+
 /// <summary>Context handed to the offline responders used in development and tests (never sent to a model).</summary>
 public sealed record SecurityFixtureContext(List<ReviewFile> Files);
 public sealed record RefuterFixtureContext(List<SecurityAgentFinding> Findings);
@@ -254,34 +327,40 @@ public sealed class SecurityReview(AgentRunner agents)
     /// <param name="scope">What is in scope, for the report (e.g. "PR #12: 5 files").</param>
     /// <param name="material">The code shown up front (diff, files, listing).</param>
     /// <param name="known">Findings already reported, not to be reported again.</param>
+    /// <param name="inScope">Pull requests: whether a finding is in the change (added lines, or a change anchor).</param>
     public async Task<Result> RunAsync(Guid orgId, Guid repoId, string scope, string prefix, string material, List<ReviewFile> files, IEnumerable<string> sources,
-        Projects.Code.RepoTools tools, int toolCalls, IReadOnlyCollection<string> known, CancellationToken ct)
+        Projects.Code.RepoTools tools, int toolCalls, IReadOnlyCollection<string> known, CancellationToken ct, Func<string?, int?, ChangeAnchor?, bool>? inScope = null)
     {
         var runs = new List<Guid>();
-        var res = await agents.RunAsync(orgId, repoId, AgentRole.SecurityReviewer,
+        // Findings and their traces point at code the reviewer was shown or read itself.
+        var shown = files.Where(f => f.After is not null).ToDictionary(f => f.Path, f => f.After!.Split('\n').Length);
+        var rules = new SecurityAnswerRules { Files = shown, InScope = inScope };
+        var answer = await agents.RunStructuredAsync<SecurityAnswer>(orgId, repoId, AgentRole.SecurityReviewer,
             SecurityPrompts.Reviewer + SecurityChecklist.Prompt() + SecurityPrompts.ReviewerOutput + (toolCalls > 0 ? Projects.Code.RepoTools.Hint(toolCalls) : ""),
             $"Scope: {scope}\n\n{material}" + (known.Count == 0 ? "" : "\n\nAlready reported (do not report again):\n" + string.Join("\n", known)),
             new SecurityFixtureContext(files), sources, ct,
-            options: new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, toolCalls));
-        runs.Add(res.RunId);
-        var output = AgentRunner.ParseJson<SecurityAgentOutput?>(res.Text, null) ?? new SecurityAgentOutput([], [], []);
-        var proposed = (output.Findings ?? []).Where(f => !string.IsNullOrWhiteSpace(f.Title)).DistinctBy(f => $"{f.Title}|{f.Path}|{f.Line}").Take(20).ToList();
+            new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, toolCalls),
+            a => { foreach (var read in tools.Reads) shown.TryAdd(read.Split('@')[0].Split(':')[0], 0); return rules.Check(a); });
+        runs.AddRange(answer.RunIds);
+        var output = new SecurityAgentOutput(answer.Value.Boundaries, answer.Value.Coverage.Select(c => new SecurityCoverage(c.Category, c.Status, c.Note)).ToList(),
+            answer.Value.Findings.Select(f => f.ToFinding()).ToList());
+        var proposed = (output.Findings ?? []).DistinctBy(f => $"{f.Title}|{f.Path}|{f.Line}").ToList();
 
         // Every category gets a status: the ones the model did not mention are "not_checked", never silently "fine".
-        var coverage = SecurityChecklist.All.Select(cat => (output.Coverage ?? []).FirstOrDefault(c => c.Category == cat.Id) is { } c && c.Status is "checked" or "not_applicable" or "not_checked"
-            ? c : new SecurityCoverage(cat.Id, "not_checked", "Agent không báo đã kiểm tra mục này.")).ToList();
+        var coverage = SecurityChecklist.All.Select(cat => (output.Coverage ?? []).First(c => c.Category == cat.Id)).ToList();   // the contract has every category once
 
         // An adversarial second look: each finding is kept only if the code does not disprove it.
         var verdicts = new Dictionary<int, RefuterVerdict>();
         if (proposed.Count > 0)
         {
-            var refute = await agents.RunAsync(orgId, repoId, AgentRole.SecurityRefuter,
-                SecurityPrompts.Refuter + (toolCalls > 0 ? Projects.Code.RepoTools.Hint(Math.Min(toolCalls, AgentRole.SecurityRefuter.MaxToolCalls)) : ""),
+            var refute = await agents.RunStructuredAsync<RefuterAnswer>(orgId, repoId, AgentRole.SecurityRefuter,
+                SecurityPrompts.Refuter + " Give exactly one verdict for every index listed." + (toolCalls > 0 ? Projects.Code.RepoTools.Hint(Math.Min(toolCalls, AgentRole.SecurityRefuter.MaxToolCalls)) : ""),
                 string.Join("\n\n", proposed.Select((f, i) => $"[{i}] {f.Title} ({f.Cwe}) at {f.Path}:{f.Line}\n{f.Summary}\nTrace: {string.Join(" → ", (f.Trace ?? []).Select(t => $"{t.Path}:{t.Line} {t.Note}"))}")),
                 new RefuterFixtureContext(proposed), sources, ct,
-                options: new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, Math.Min(toolCalls, AgentRole.SecurityRefuter.MaxToolCalls)));
-            runs.Add(refute.RunId);
-            foreach (var v in AgentRunner.ParseJson<RefuterOutput?>(refute.Text, null)?.Verdicts ?? []) verdicts[v.Index] = v;
+                new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, Math.Min(toolCalls, AgentRole.SecurityRefuter.MaxToolCalls)),
+                a => SecurityAnswerRules.Check(a, proposed.Count));
+            runs.AddRange(refute.RunIds);
+            foreach (var v in refute.Value.Verdicts) verdicts[v.Index] = new RefuterVerdict(v.Index, v.Verdict, v.Reason);
         }
 
         var kept = new List<(SecurityAgentFinding, SecurityDetail)>();

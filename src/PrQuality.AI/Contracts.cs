@@ -75,6 +75,38 @@ public static class AiSchema
         return Wrap(new JsonObject { ["type"] = "object", ["properties"] = props, ["required"] = required, ["additionalProperties"] = false });
     }
 
+    /// <summary>
+    /// Development stand-ins only: reshapes a fixture's JSON to the schema (drops unknown fields, fills a missing one with null,
+    /// an empty list or an empty string). It changes the shape, not the content: the app's own rules still check the answer.
+    /// </summary>
+    public static JsonNode? Conform(JsonNode? value, JsonObject schema)
+    {
+        if (schema["anyOf"] is JsonArray any)
+        {
+            if (value is null) return null;
+            var notNull = any.OfType<JsonObject>().First(o => o["type"]?.GetValue<string>() != "null");
+            return Conform(value, notNull);
+        }
+        switch (schema["type"]?.GetValue<string>())
+        {
+            case "array": return new JsonArray((value as JsonArray ?? []).Select(x => Conform(x?.DeepClone(), (JsonObject)schema["items"]!)).ToArray());
+            case "object":
+                var src = value as JsonObject ?? [];
+                var o = new JsonObject();
+                foreach (var (k, ps) in (JsonObject)schema["properties"]!)
+                {
+                    var match = src.FirstOrDefault(x => string.Equals(x.Key, k, StringComparison.OrdinalIgnoreCase)).Value;
+                    o[k] = Conform(match?.DeepClone(), (JsonObject)ps!) ?? (ps!["anyOf"] is not null ? null : ps!["type"]?.GetValue<string>() switch
+                    {
+                        "array" => new JsonArray(), "string" => "", "boolean" => false, "integer" or "number" => 0, "object" => Conform(null, (JsonObject)ps!), _ => null,
+                    });
+                }
+                return o;
+            case "string": return value is JsonValue v && v.TryGetValue<string>(out var str) ? str : value is null ? null : JsonValue.Create(value.ToJsonString());
+            default: return value?.DeepClone();
+        }
+    }
+
     /// <summary>What does not match the schema in a parsed answer (paths like findings[2].severity).</summary>
     public static List<string> Check(JsonElement value, JsonObject schema, string path = "$")
     {

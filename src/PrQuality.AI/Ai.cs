@@ -222,6 +222,9 @@ public sealed class FixtureModelProvider(IEnumerable<IFixtureResponder> responde
         var responder = responders.FirstOrDefault(x => x.Role == r.Role.Name)
             ?? throw new InvalidOperationException($"No fixture responder for {r.Role.Name}");
         var text = responder.Respond(r);
+        // A stand-in written before the contracts answers in its own shape: reshape it to the schema (content stays as written).
+        if (r.OutputSchema is { } schema && AiSchema.Extract(text) is { } json && AiSchema.Check(json, schema).Count > 0)
+            text = AiSchema.Conform(System.Text.Json.Nodes.JsonNode.Parse(json.GetRawText()), schema)!.ToJsonString(Json.Options);
         return Task.FromResult(new ModelResponse(text, ((r.CachedPrefix?.Length ?? 0) + r.System.Length + r.User.Length) / 4, text.Length / 4));
     }
 
