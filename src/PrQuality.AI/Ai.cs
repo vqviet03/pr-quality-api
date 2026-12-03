@@ -162,6 +162,8 @@ public sealed record ModelRequest(AgentRole Role, string Model, string System, s
     public int MaxToolCalls { get; init; }
     /// <summary>Images sent with the user message (e.g. screenshots to judge); only for roles that may receive screenshots.</summary>
     public IReadOnlyList<ModelImage> Images { get; init; } = [];
+    /// <summary>JSON Schema the answer must follow (structured outputs), from <see cref="AiSchema"/>; null for free text.</summary>
+    public System.Text.Json.Nodes.JsonObject? OutputSchema { get; init; }
 }
 
 /// <summary>How answers shown in a chat may be formatted.</summary>
@@ -183,7 +185,8 @@ public sealed record AgentTool(string Name, string Description, IReadOnlyDiction
 
 /// <summary>Extra options for one agent call: a cacheable prompt prefix and tools with a call limit.</summary>
 public sealed record AgentCallOptions(string? CachedPrefix = null, IReadOnlyList<AgentTool>? Tools = null,
-    Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0, IReadOnlyList<ModelImage>? Images = null);
+    Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0, IReadOnlyList<ModelImage>? Images = null,
+    System.Text.Json.Nodes.JsonObject? OutputSchema = null);
 public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
 {
     public int ToolCalls { get; init; }
@@ -269,7 +272,15 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
             {
                 // Out of tool calls: one last turn without tools makes the model answer with what it has.
                 var allowTools = r.Tools.Count > 0 && r.OnTool is not null && calls < r.MaxToolCalls;
-                var response = await client.Messages.Create(BuildParams(r, messages, allowTools), ct);
+                Message response;
+                try { response = await client.Messages.Create(BuildParams(r, messages, allowTools), ct); }
+                catch (Anthropic.Exceptions.AnthropicBadRequestException ex) when (r.OutputSchema is not null && !NoSchema.ContainsKey(r.Model)
+                    && System.Text.RegularExpressions.Regex.IsMatch(ex.Message, "output_config|format|schema", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                {
+                    // The model does not take this schema: ask without it; the app still checks the answer against the contract.
+                    NoSchema[r.Model] = true;
+                    response = await client.Messages.Create(BuildParams(r, messages, allowTools), ct);
+                }
                 input += response.Usage.InputTokens; output += response.Usage.OutputTokens;
                 cacheWrite += response.Usage.CacheCreationInputTokens ?? 0; cacheRead += response.Usage.CacheReadInputTokens ?? 0;
                 if (response.StopReason == "refusal") throw new TransientAiException("Model declined the request (refusal)");
@@ -323,6 +334,9 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
     /// top-level automatic caching caches the rest of the conversation, so each tool-call turn re-reads the earlier turns from
     /// the cache instead of paying full input price for them.
     /// </summary>
+    /// <summary>Models that refused the schema (400): asked again without it, the app still checks the answer.</summary>
+    public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> NoSchema = new();
+
     public static MessageCreateParams BuildParams(ModelRequest r, List<MessageParam> messages, bool allowTools)
     {
         var system = new List<TextBlockParam>();
@@ -333,7 +347,14 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
             Model = r.Model,
             MaxTokens = r.MaxTokens,
             System = system,
-            OutputConfig = new OutputConfig { Effort = r.Role.LightReasoning ? Effort.Low : Effort.Medium },
+            OutputConfig = new OutputConfig
+            {
+                Effort = r.Role.LightReasoning ? Effort.Low : Effort.Medium,
+                // Structured outputs: the answer must follow the contract's JSON Schema.
+                Format = r.OutputSchema is { } schema && !NoSchema.ContainsKey(r.Model)
+                    ? new JsonOutputFormat { Schema = schema.ToDictionary(kv => kv.Key, kv => System.Text.Json.JsonSerializer.SerializeToElement(kv.Value)) }
+                    : null,
+            },
             Messages = messages,
             CacheControl = new CacheControlEphemeral(),
         };
@@ -396,8 +417,21 @@ public sealed record AgentResult(string Text, Guid RunId, string Provider, strin
 /// Runs one agent call: picks the org's providers allowed to receive the role's data classes,
 /// enforces quota/budget/timeout, falls back only to equally-approved providers, and records cost.
 /// </summary>
-public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> providers, IUsageMeter usage, IClock clock, ILogger<AgentRunner> log)
+public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> providers, IUsageMeter usage, IClock clock, ILogger<AgentRunner> log, IConfiguration config)
 {
+    /// <summary>How many times an answer that breaks its contract is sent back to the AI to be corrected (AI:MaxRepairs, default 2).</summary>
+    public int MaxRepairs => Math.Clamp(config.GetValue("AI:MaxRepairs", 2), 0, 5);
+
+    /// <summary>Notes on the call's trace that the app rejected its answer, and why (shown in "What the agents did").</summary>
+    public async Task RecordRejectedAsync(Guid runId, IReadOnlyList<string> errors, bool retrying, CancellationToken ct)
+    {
+        var seq = await db.AgentSteps.Where(x => x.RunId == runId).Select(x => (int?)x.Seq).MaxAsync(ct) ?? 0;
+        var detail = (retrying ? "Kết quả không đúng mẫu, đã yêu cầu AI làm lại:\n" : "Kết quả không đúng mẫu, hết lượt làm lại:\n") + string.Join("\n", errors.Take(20).Select(e => "- " + e));
+        db.AgentSteps.Add(new AgentStep { RunId = runId, Seq = seq + 1, Kind = "error", Name = "invalid_output", Detail = detail.Length > 2000 ? detail[..2000] : detail, At = clock.UtcNow });
+        if (await db.AgentRuns.FirstOrDefaultAsync(x => x.Id == runId, ct) is { } run) run.Error = detail.Length > 2000 ? detail[..2000] : detail;
+        await db.SaveChangesAsync(ct);
+    }
+
     /// <param name="onText">When set, the answer is streamed to it as it is generated. Once text has been streamed a failure is
     /// not retried on a fallback provider (the reader would see two answers spliced together).</param>
     public async Task<AgentResult> RunAsync(Guid orgId, Guid? repoId, AgentRole role, string system, string user, object? context,
@@ -451,6 +485,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                         return result;
                     } : null,
                     MaxToolCalls = Math.Min(options?.MaxToolCalls ?? 0, role.MaxToolCalls),
+                    OutputSchema = options?.OutputSchema,
                 };
                 // Streaming has no tool loop in any provider (it used to drop the tools, so a streamed chat could not read code).
                 // With tools, the answer is computed with them and then handed to the reader in one piece.

@@ -144,6 +144,50 @@ public sealed class FixProposerFixture : IFixtureResponder
     public string Respond(ModelRequest r)
     {
         var ctx = (FixAgentContext)r.Context!;
+        var contract = r.OutputSchema?["properties"]?["decision"] is not null;
+        var corrected = r.User.Contains("Your previous answer was rejected", StringComparison.Ordinal);
+        // Test hooks: an answer the app cannot use (until it is asked to correct it), and a finding that needs no change.
+        if (contract && !corrected && ctx.Instruction.Contains("[sai-mẫu]", StringComparison.Ordinal))
+            return "Tôi sẽ sửa bằng cách bỏ log debug { mode: \"FILTER\" } trong file.";
+        if (contract && ctx.Instruction.Contains("[không-sửa]", StringComparison.Ordinal))
+            return Json.Serialize(new
+            {
+                decision = "no_change", title = "Không cần sửa code", cause = "", steps = Array.Empty<string>(), testing = Array.Empty<string>(),
+                reason = "Code hiện tại đúng với yêu cầu; chưa có bằng chứng lỗi khi chạy.", changes = Array.Empty<object>(),
+                git = new { branch = "", commitMessage = "", prTitle = "", prBody = "" }, filesRead = ctx.Files.Keys.ToArray(),
+            });
+        var answer = Legacy(r, ctx);
+        return contract ? Contract(answer, ctx) : answer;
+    }
+
+    /// <summary>The same proposal in the fix contract: decision, cause, steps, tests, edits that apply to the file as it is, Git texts.</summary>
+    private static string Contract(string legacy, FixAgentContext ctx)
+    {
+        var a = Json.Deserialize<AgentReply?>(legacy, null);
+        var changes = a?.Proposal?.Changes ?? [];
+        if (a?.Proposal is null || changes.Count == 0)
+            return Json.Serialize(new
+            {
+                decision = "needs_clarification", title = "Cần làm rõ hướng sửa", cause = "", steps = Array.Empty<string>(), testing = Array.Empty<string>(),
+                reason = a?.Reply ?? "Chưa rõ cần sửa gì.", changes = Array.Empty<object>(), git = new { branch = "", commitMessage = "", prTitle = "", prBody = "" }, filesRead = a?.FilesRead ?? [],
+            });
+        var slug = Regex.Replace(a.Proposal.Title.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
+        return Json.Serialize(new
+        {
+            decision = "fix", title = a.Proposal.Title, cause = a.Reply,
+            steps = changes.Select(c => $"Sửa {c.Path}.").ToArray(),
+            testing = new[] { "Mở lại màn hình hoặc API liên quan và kiểm tra lỗi không còn.", "Chạy lại các kịch bản kiểm thử của repository." },
+            reason = (string?)null,
+            changes = changes.Select(c => c.Before is null
+                ? (object)new { path = c.Path, edits = (object?)null, after = c.After }
+                : new { path = c.Path, edits = (object?)new[] { new { find = c.Before, replace = c.After } }, after = (string?)null }).ToArray(),
+            git = new { branch = $"fix/{(slug.Length == 0 ? "ai" : slug)}", commitMessage = $"fix: {a.Proposal.Title}", prTitle = $"fix: {a.Proposal.Title}", prBody = a.Reply },
+            filesRead = a.FilesRead,
+        });
+    }
+
+    private static string Legacy(ModelRequest r, FixAgentContext ctx)
+    {
         var text = ctx.Instruction.ToLowerInvariant();
         // Fix proposals for a finding are code changes; keyword routing below is for Runbox chat requests.
         if (ctx.FindingTitle is not null && !(ctx.FindingTitle.Contains("Log debug", StringComparison.OrdinalIgnoreCase))) text = "sửa " + Regex.Replace(text, @"\b(test|mock|fixture|request|http|api|assertion)\w*", " ");
