@@ -91,8 +91,14 @@ public sealed class Finding
     public string Severity { get; set; } = "medium";
     /// <summary>verified | unverified | needs_clarification — how strongly the finding is backed by evidence.</summary>
     public string Verification { get; set; } = "unverified";
-    /// <summary>open | fixing | resolved | dismissed</summary>
+    /// <summary><see cref="FindingStatus"/>: open | acknowledged | fixing | awaiting_review | resolved | ignored.</summary>
     public string Status { get; set; } = "open";
+    /// <summary>Why it was ignored (<see cref="FindingStatus.IgnoreReasons"/>) and the person's note.</summary>
+    public string? IgnoreReason { get; set; }
+    public string? StatusNote { get; set; }
+    /// <summary>Who last changed the status by hand, and when.</summary>
+    public Guid? StatusBy { get; set; }
+    public DateTimeOffset? StatusAt { get; set; }
     public string? FilePath { get; set; }
     public int? Line { get; set; }
     public int? EndLine { get; set; }
@@ -117,6 +123,37 @@ public sealed class Finding
     /// <summary>open | resolved: state last set on the Git thread (null: never set).</summary>
     public string? GitThreadState { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
+}
+
+/// <summary>One change of a finding's status: who, from what to what, why.</summary>
+public sealed class FindingStatusChange
+{
+    public Guid Id { get; set; }
+    public Guid PrId { get; set; }
+    public string Code { get; set; } = "";
+    public string From { get; set; } = "";
+    public string To { get; set; } = "";
+    public string? Reason { get; set; }
+    public string? Note { get; set; }
+    /// <summary>user | review | git | solution</summary>
+    public string ByKind { get; set; } = "user";
+    public Guid? ByUser { get; set; }
+    public string? ByName { get; set; }
+    public DateTimeOffset At { get; set; }
+}
+
+/// <summary>
+/// How far a finding has been dealt with. Active ones show in the default ("unresolved") list; resolved and ignored ones only
+/// under their own filter or "all". An ignored finding is not raised again by later reviews nor posted on Git.
+/// </summary>
+public static class FindingStatus
+{
+    public const string Open = "open", Acknowledged = "acknowledged", Fixing = "fixing", AwaitingReview = "awaiting_review", Resolved = "resolved", Ignored = "ignored";
+    public static readonly string[] All = [Open, Acknowledged, Fixing, AwaitingReview, Resolved, Ignored];
+    public static readonly string[] Active = [Open, Acknowledged, Fixing, AwaitingReview];
+    public static readonly string[] IgnoreReasons = ["not_a_bug", "accepted_risk", "wont_fix", "duplicate"];
+    public static bool IsActive(string s) => Active.Contains(s);
+    public static bool IsClosed(string s) => s is Resolved or Ignored;
 }
 
 public sealed class AgentMessage
@@ -174,6 +211,7 @@ public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : Modul
     public DbSet<ReviewRun> Runs => Set<ReviewRun>();
     public DbSet<Requirement> Requirements => Set<Requirement>();
     public DbSet<Finding> Findings => Set<Finding>();
+    public DbSet<FindingStatusChange> StatusChanges => Set<FindingStatusChange>();
     public DbSet<AgentMessage> Messages => Set<AgentMessage>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<NotificationRead> Reads => Set<NotificationRead>();
@@ -184,6 +222,7 @@ public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : Modul
         b.Entity<ReviewRun>(e => { e.ToTable("review_runs"); e.HasIndex(x => new { x.PrId, x.CreatedAt }); e.Property(x => x.TestGuide).HasMaxLength(8000); e.Property(x => x.StatusDetail).HasMaxLength(2000); });
         b.Entity<Requirement>(e => { e.ToTable("requirements"); e.HasIndex(x => x.ReviewRunId); e.Property(x => x.Text).HasMaxLength(2000); e.Property(x => x.Rationale).HasMaxLength(4000); });
         b.Entity<Finding>(e => { e.ToTable("findings"); e.HasIndex(x => x.PrId); e.HasIndex(x => x.ReviewRunId); e.Property(x => x.Condition).HasMaxLength(4000); e.Property(x => x.Impact).HasMaxLength(4000); e.Property(x => x.GitCommentUrl).HasMaxLength(2000); });
+        b.Entity<FindingStatusChange>(e => { e.ToTable("finding_status_changes"); e.HasIndex(x => new { x.PrId, x.Code }); e.Property(x => x.Note).HasMaxLength(2000); });
         b.Entity<AgentMessage>(e => { e.ToTable("agent_messages"); e.HasIndex(x => new { x.ScopeType, x.ScopeId }); });
         b.Entity<Notification>(e => { e.ToTable("notifications"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.Link).HasMaxLength(2000); });
         b.Entity<NotificationRead>(e => { e.ToTable("notification_reads"); e.HasKey(x => new { x.UserId, x.NotificationId }); });

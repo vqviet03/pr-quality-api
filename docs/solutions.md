@@ -147,3 +147,21 @@ project) are not imported from webhooks.
 
 A fix proposal that fails on its last attempt, fails unexpectedly, or is still "proposing" after 15 minutes shows as
 failed and can be run again (`POST /v1/solutions/{id}/retry`).
+
+## Finding statuses
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `open` | New, nobody has acted on it | default |
+| `acknowledged` | A person agrees it is a real problem | person |
+| `fixing` | A solution was accepted | accepting a solution, or a person |
+| `awaiting_review` | The fix was written to Git and waits for review | writing a solution to Git, or a person |
+| `resolved` | Gone at a later commit, resolved on Git, or marked by a person | review, Git, person |
+| `ignored` | A person does not want to see it (reason: `not_a_bug`, `accepted_risk`, `wont_fix`, `duplicate`) | person |
+
+`GET /v1/pulls/{id}/findings?status=unresolved|all|<status>` lists them with counts per status (`unresolved` is every
+status except resolved and ignored). `PATCH /v1/findings/{id}` `{status, reason, note}` changes one (ignoring needs a
+reason; `dismissed` from older clients means ignored), `POST /v1/pulls/{id}/findings/status` `{codes, status, reason,
+note}` changes several, and `GET /v1/findings/{id}/history` lists the changes (who, from, to, reason). An ignored finding
+keeps its code: later reviews do not raise it again, it is not posted on Git, and its Git thread is resolved. Overview
+counts include only unresolved findings.

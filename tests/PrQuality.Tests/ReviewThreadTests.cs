@@ -94,10 +94,10 @@ public sealed class ReviewThreadTests(ApiFactory f) : IClassFixture<ApiFactory>
         Finding F(string code, string status, string origin = "ai", string print = "p") => new() { Id = Guid.NewGuid(), PrId = pr, Code = code, Title = code, Status = status, Origin = origin, Fingerprint = print, CommitSha = "old", GitCommentId = "7", GitInline = true };
         var carry = typeof(FindingCarry).GetMethod("LoadAsync")!;   // loaded from the database in the app; built directly here
         var c = (FindingCarry)Activator.CreateInstance(typeof(FindingCarry), nonPublic: true)!;
-        typeof(FindingCarry).GetProperty("Findings")!.SetValue(c, new List<Finding> { F("F-01", "open"), F("F-02", "open"), F("F-03", "dismissed"), F("F-04", "open", "clone", "gone"), F("F-05", "open", "clone", "still") });
+        typeof(FindingCarry).GetProperty("Findings")!.SetValue(c, new List<Finding> { F("F-01", "open"), F("F-02", "open"), F("F-03", "ignored"), F("F-04", "open", "clone", "gone"), F("F-05", "open", "clone", "still") });
         var run = new ReviewRun { Id = Guid.NewGuid(), PrId = pr, HeadSha = "new0000" };
         var kept = c.CarryInto(run, [], [new PreviousStatus("F-01", "fixed", null, null), new PreviousStatus("F-02", "still_open", "a.js", 9)], new HashSet<string> { "still" }, DateTimeOffset.UtcNow);
-        Assert.Equal(["resolved", "open", "dismissed", "resolved", "open"], kept.Select(k => k.Status));
+        Assert.Equal(["resolved", "open", "ignored", "resolved", "open"], kept.Select(k => k.Status));
         Assert.Equal("new0000", kept[0].ResolvedSha);
         Assert.Equal(("a.js", 9), (kept[1].FilePath, kept[1].Line));
         Assert.All(kept, k => Assert.Equal("7", k.GitCommentId));   // the same Git thread
