@@ -356,8 +356,16 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             ConnectCallback = async (_, token) =>
             {
                 var s = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                await s.ConnectAsync(new UnixDomainSocketEndPoint(sock), token);
-                return new NetworkStream(s, true);
+                try
+                {
+                    await s.ConnectAsync(new UnixDomainSocketEndPoint(sock), token);
+                    return new NetworkStream(s, true);
+                }
+                catch
+                {
+                    s.Dispose();
+                    throw;
+                }
             },
             AllowAutoRedirect = false,
             UseProxy = false, // all traffic for this client goes to the workspace's Unix socket
@@ -368,32 +376,35 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     public async Task<bool> WaitReadyAsync(string id, string path, TimeSpan timeout, CancellationToken ct)
     {
         var dir = Existing(id);
-        var until = DateTime.UtcNow + timeout;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(timeout);
         using var client = AppClient(dir);
-        while (DateTime.UtcNow < until && !ct.IsCancellationRequested)
+        try
         {
-            if (!_apps.TryGetValue(id, out var app)) return false;
-            if (app.HasExited)
+            while (!budget.IsCancellationRequested)
             {
-                await app.WaitForExitAsync(ct);
-                return false;
-            }
-            try
-            {
-                var target = new Uri(client.BaseAddress!, path.TrimStart('/'));
-                using var res = await client.GetAsync(target, ct);
-                if (res.IsSuccessStatusCode) return true;
-                if ((int)res.StatusCode is >= 300 and < 400 && res.Headers.Location is { } location &&
-                    Uri.TryCreate(target, location, out var next) && next.GetLeftPart(UriPartial.Authority) == target.GetLeftPart(UriPartial.Authority) &&
-                    next.PathAndQuery != target.PathAndQuery && next.AbsolutePath.TrimEnd('/') == target.AbsolutePath.TrimEnd('/') && next.Query == target.Query)
+                if (!IsAppRunning(id)) return false;
+                try
                 {
-                    using var canonical = await client.GetAsync(next, ct);
-                    if (canonical.IsSuccessStatusCode) return true;
+                    var target = new Uri(client.BaseAddress!, path.TrimStart('/'));
+                    var visited = new HashSet<Uri>();
+                    while (visited.Count < 5 && visited.Add(target))
+                    {
+                        using var response = await client.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+                        if (response.IsSuccessStatusCode) return true;
+                        if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308) || response.Headers.Location is not { } location ||
+                            !Uri.TryCreate(target, location, out var next) || next.GetLeftPart(UriPartial.Authority) != client.BaseAddress!.GetLeftPart(UriPartial.Authority))
+                            break;
+                        target = next;
+                    }
                 }
+                catch (HttpRequestException) { }
+                catch (OperationCanceledException) when (!budget.IsCancellationRequested) { }
+                await Task.Delay(200, budget.Token);
             }
-            catch (Exception) when (!ct.IsCancellationRequested) { }
-            await Task.Delay(200, ct);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        ct.ThrowIfCancellationRequested();
         return false;
     }
 

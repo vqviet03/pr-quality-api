@@ -285,6 +285,8 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
             ["server.js"] = """
                 const http = require('http');
                 http.createServer(async (req, res) => {
+                  if (req.url === '/ready') { res.writeHead(307, { Location: '/login/' }); res.end(); return; }
+                  if (req.url === '/login/') { res.writeHead(308, { Location: '/login' }); res.end(); return; }
                   if (req.url === '/proxy') { const r = await fetch(process.env.API_URL + '/api/items'); res.end(await r.text()); return; }
                   res.end('ok ' + require('./node_modules/dep/value.json').v);
                 }).listen(Number(process.env.PORT), process.env.HOST);
@@ -292,7 +294,7 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
         };
         var rc = new RuntimeConfig
         {
-            StartCommand = "node server.js", Listen = "tcp", ReadinessPath = "/", ReadinessTimeoutSeconds = 20,
+            StartCommand = "node server.js", Listen = "tcp", ReadinessPath = "/ready", ReadinessTimeoutSeconds = 20,
             InstallCommand = "mkdir -p node_modules/dep && echo '{\"v\":42}' > node_modules/dep/value.json && echo installed",
             CacheKeyFiles = ["package-lock.json"], CachePaths = ["node_modules"], Env = new() { ["API_URL"] = "{{mock}}" },
             Mocks = [new MockDef { Id = "items", Name = "Items", Path = "/api/items", Body = "[1,2,3]", Scenarios = [new MockScenario { Name = "empty", Body = "[]" }] }],

@@ -444,7 +444,8 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
                     return new BootResult(true, "ready", "Readiness đạt qua tuyến giao diện", Tail(), usedCache) { ReadyPath = route };
             }
         }
-        return new BootResult(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây", Tail(), usedCache)
+        var response = readinessStatus is { } status ? $"HTTP {(int)status}" : "không nhận được phản hồi HTTP qua preview";
+        return new BootResult(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây: {response}", Tail(), usedCache)
         { Infrastructure = InfraFailure.Detect(0, Tail()), ReadinessRejectedCredentials = readinessStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden };
     }
     private async Task<System.Net.HttpStatusCode?> ReadinessStatusAsync(string workspace, string path, CancellationToken ct)
