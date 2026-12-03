@@ -57,6 +57,14 @@ public sealed class SolutionCheckApprovalTests(ApiFactory f) : SolutionCheckCase
         Assert.True(ui.GetProperty("after").GetProperty("images").GetArrayLength() >= 2);
         Assert.All(impacts, i => Assert.Equal("pass", i.GetProperty("status").GetString()));
         Assert.DoesNotContain(impacts, i => i.GetProperty("kind").GetString() == "api");
+        // The problem is reproduced first: the same action (creating a group) logs on the old code and not on the fix.
+        Assert.True(ui.GetProperty("reproduce").GetBoolean());
+        Assert.Contains("add-group", ui.GetProperty("data").GetString());
+        Assert.Equal("failed", ui.GetProperty("before").GetProperty("status").GetString());
+        Assert.Contains("debug group created", ui.GetProperty("before").GetProperty("error").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(ui.GetProperty("beforeNote").GetString()));
+        Assert.False(string.IsNullOrWhiteSpace(ui.GetProperty("afterNote").GetString()));
+        Assert.Equal(0, done.GetProperty("reproAttempts").GetInt32());
         // The run can be replayed: each browser step with a frame of the page (and where it acted).
         var replay = ui.GetProperty("replay").EnumerateArray().ToList();
         Assert.Contains(replay, r => r.GetProperty("side").GetString() == "after");
@@ -250,5 +258,31 @@ public sealed class SolutionCheckTrustTests(ApiFactory f) : SolutionCheckCase(f)
             Assert.Empty(sol.GetProperty("operations").EnumerateArray());   // nothing written until confirmed
         }
         finally { await owner.Put("/v1/fix-settings", new { trustAi = false }); }
+    }
+}
+
+public sealed class SolutionCheckReproductionTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
+    [Fact]
+    public async Task A_problem_the_old_code_does_not_show_is_tried_again_then_reported_as_not_reproduced()
+    {
+        var (owner, _, solId) = await AcceptedDebugFix();
+        // A draft that only restyles the page: opening it on the old code shows no problem, so the fix proves nothing.
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "PrQuality.sln"))) dir = dir.Parent;
+        var app = await File.ReadAllTextAsync(Path.Combine(dir!.FullName, "src/PrQuality.Api/DemoRepo/pr/public/app.js"));
+        await (await owner.Post($"/v1/solutions/{solId}/drafts", new { changes = new[] { new { path = "public/app.js", after = app }, new { path = "public/styles.css", after = "body { margin: 0; }\n" } } })).Data();
+        await (await owner.Post($"/v1/solutions/{solId}/accept")).Data();
+        await (await owner.Post($"/v1/solutions/{solId}/check")).Data();
+        var done = (await Done(owner, solId)).GetProperty("check");
+        Assert.True(done.GetProperty("status").GetString() == "NotReproduced", done.GetProperty("log").ToString());
+        Assert.Equal(3, done.GetProperty("reproAttempts").GetInt32());
+        var log = done.GetProperty("log").EnumerateArray().ToList();
+        Assert.Equal(3, log.Count(l => l.GetProperty("kind").GetString() == "repro_failed"));
+        Assert.Equal(2, log.Count(l => l.GetProperty("kind").GetString() == "repro_retry"));
+        Assert.Contains("Đã thử", done.GetProperty("summary").GetString());
+        // Not proven, so it cannot be approved or written to Git.
+        var sol = await owner.GetData($"/v1/solutions/{solId}");
+        Assert.All(sol.GetProperty("publishOptions").EnumerateArray(), o => Assert.False(o.GetProperty("available").GetBoolean()));
     }
 }

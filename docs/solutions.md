@@ -178,3 +178,21 @@ reason; `dismissed` from older clients means ignored), `POST /v1/pulls/{id}/find
 note}` changes several, and `GET /v1/findings/{id}/history` lists the changes (who, from, to, reason). An ignored finding
 keeps its code: later reviews do not raise it again, it is not posted on Git, and its Git thread is resolved. Overview
 counts include only unresolved findings.
+
+## Reproducing the problem
+
+Before the check calls a fix good it shows the problem on the old code. The plan marks at least one impact as
+`reproduce`, with the `data` that triggers it (the action, input, mock scenario or screen size), the `symptom` on the old
+code and the `expected` result. The same generated tests then run on the old code and on the fix:
+
+- a reproduce impact passes only when its test **fails on the old code and passes on the fix** (measured, not the
+  model's opinion); guard impacts must pass on both;
+- UI problems are shown with screenshots of both sides; other code with a `command` test (a `node -` harness that prints
+  `RESULT input=… expected=… actual=…`) or an `http` exchange, so both sides show the input and the output;
+- the judge writes what each side showed (`beforeNote`, `afterNote`).
+
+When the old code does not fail, the agent plans again with other data or another way to trigger it (up to
+`SolutionCheck.MaxReproAttempts` = 3 tries, each logged as `repro_failed`), then ends as `NotReproduced` with the list of
+what it tried. A check that is not reproduced cannot be approved or written to Git. The screen shows each reproduce
+impact with its data, symptom and expected result, and the old code (red when the problem shows) next to the fix (green
+when it is gone).

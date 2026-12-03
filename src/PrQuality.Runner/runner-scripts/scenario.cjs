@@ -129,7 +129,7 @@ async function main() {
         } else if (s.action === 'expectNoConsole') {
           const re = new RegExp(s.pattern || '.', 'i');
           const hits = consoleLines.filter((l) => (!s.level || l.type === s.level) && re.test(l.text));
-          if (hits.length) throw new Error(`Có ${hits.length} dòng console ${s.level || ''} khớp /${s.pattern}/: ${hits[0].text}`);
+          if (hits.length) throw new Error(`Có ${hits.length} dòng console${s.level ? ` mức ${s.level}` : ''}${s.pattern ? ` khớp /${s.pattern}/` : ''}: ${hits[0].text}`);
         } else if (s.action === 'wait') await page.waitForTimeout(Math.max(0, Math.min(3000, Number(s.ms) || 300)));
         else throw new Error('Unsupported browser action');
         steps.push({ name, status: 'passed', action: s.action, box, frame: await frame() });
