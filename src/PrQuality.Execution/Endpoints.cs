@@ -142,7 +142,7 @@ public static class ExecutionEndpoints
     private static object SessionDto(RunboxSession s, IClock clock, int? idleLeft = null, string? previewBase = null) => new
     {
         s.Id, s.Code, s.RepoId, s.PrId, s.PrNumber, s.CommitSha, s.SolutionId, s.SolutionLabel, s.DraftVersion, s.WorkspaceVersion, s.Status, s.EndReason,
-        s.CreatedAt, s.ExpiresAt, s.LastSeq, remainingSeconds = s.Status == "Ended" ? 0 : idleLeft ?? Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
+        s.CreatedAt, s.ExpiresAt, s.LastSeq, s.DataMode, remainingSeconds = s.Status == "Ended" ? 0 : idleLeft ?? Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
         tools = Json.Deserialize(s.ToolsJson, Array.Empty<string>()), settings = Json.Deserialize(s.SettingsJson, new RunboxSettings()),
         previewBase = previewBase ?? $"/v1/runbox/{s.Id}/preview/",
     };
@@ -161,38 +161,46 @@ public static class ExecutionEndpoints
             return result;
         });
 
-        g.MapPost("", async (OpenRunboxRequest req, RepoAuthorizer auth, ProjectsDbContext projects, ExecutionDbContext db, WorkspaceBuilder builder,
+        g.MapPost("", async (OpenRunboxRequest req, RepoAuthorizer auth, ProjectsDbContext projects, ExecutionDbContext db,
             IEnumerable<IDraftSource> drafts, RunboxEngine engine, RunboxLive live, RunboxEvents events, ICurrentUser user, IClock clock, IConfiguration config, IAuditSink audit, IRunner runner) =>
         {
-            var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
-            var a = await auth.RequireAsync(pr.RepoId, RepoAction.Operate);
-            var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == pr.RepoId && r.Enabled)
-                ?? throw AppException.Conflict("no_runtime", "Repository chưa có hồ sơ runner nên chưa mở được Runbox.");
+            if ((req.PrId is null) == (req.RepoId is null))
+                throw AppException.BadRequest("runbox_source", "Chọn một dự án hoặc một PR để chạy thử.");
+            var mode = req.DataMode ?? (req.RepoId is null ? "profile" : "mock");
+            if (mode is not ("profile" or "mock" or "configured") || mode == "configured" && req.Confirm != true)
+                throw AppException.BadRequest("runbox_data_mode", "Xác nhận trước khi dùng cấu hình thử nghiệm.");
+            var pr = req.PrId is { } id
+                ? await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id) ?? throw AppException.NotFoundOrForbidden("pull request")
+                : null;
+            var repoId = pr?.RepoId ?? req.RepoId!.Value;
+            var a = await auth.RequireAsync(repoId, RepoAction.Operate);
+            if (mode == "configured") await auth.RequireAsync(repoId, RepoAction.Configure);
+            var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId);
+            if (profile is { Enabled: false }) throw AppException.Conflict("runtime_disabled", "Runner đã được tắt trên dự án.");
             var limit = config.GetValue("Runbox:MaxActivePerUser", 2);
-            if (await db.Sessions.CountAsync(s => s.OwnerUserId == user.UserId && s.Status != "Ended") >= limit)
+            if (await db.Sessions.CountAsync(s => s.OwnerUserId == user.UserId && s.Status != "Ended" && s.Status != "Failed") >= limit)
                 throw new AppException(429, "runbox_limit", $"Mỗi người dùng được mở tối đa {limit} phiên Runbox cùng lúc. Dừng phiên cũ trước.");
             DraftSeed? seed = null;
             if (req.SolutionId is { } sid)
             {
                 seed = await drafts.First().GetAsync(sid, req.DraftVersion, default);
-                if (seed is null || seed.RepoId != pr.RepoId || seed.PrId != pr.Id)
+                if (seed is null || seed.RepoId != repoId || seed.PrId != pr?.Id)
                     throw AppException.NotFoundOrForbidden("giải pháp");
             }
-            var rc = Json.Deserialize(profile.ConfigJson, new RuntimeConfig());
+            var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
             var now = clock.UtcNow;
             var s = new RunboxSession
             {
-                Id = Guid.NewGuid(), Code = $"RB-{Random.Shared.Next(100, 999)}{Random.Shared.Next(0, 9)}", OrgId = a.Repo.OrgId, OwnerUserId = user.UserId, RepoId = pr.RepoId,
-                PrId = pr.Id, PrNumber = pr.Number, CommitSha = seed?.BaseSha ?? pr.HeadSha, SolutionId = seed?.SolutionId, SolutionLabel = seed?.Label, DraftVersion = seed?.Version,
-                ToolsJson = profile.ToolsJson, CreatedAt = now, ExpiresAt = now + RunboxOptions.Of(config).Idle, LastHeartbeat = now, RunnerId = runner.Id,
+                Id = Guid.NewGuid(), Code = $"RB-{Random.Shared.Next(100, 999)}{Random.Shared.Next(0, 9)}", OrgId = a.Repo.OrgId, OwnerUserId = user.UserId, RepoId = repoId, DataMode = mode,
+                PrId = pr?.Id, PrNumber = pr?.Number ?? 0, CommitSha = seed?.BaseSha ?? pr?.HeadSha ?? "", SolutionId = seed?.SolutionId, SolutionLabel = seed?.Label, DraftVersion = seed?.Version,
+                ToolsJson = mode == "configured" ? "[\"web\"]" : profile?.ToolsJson ?? "[\"web\",\"terminal\",\"http\"]", CreatedAt = now, ExpiresAt = now + RunboxOptions.Of(config).Idle, LastHeartbeat = now, RunnerId = runner.Id,
                 SettingsJson = Json.Serialize(new RunboxSettings { Route = rc.DefaultRoute, Viewport = rc.Viewports.FirstOrDefault() ?? [1280, 800] }),
             };
-            var files = await builder.FilesAsync(a.Repo, s.CommitSha, seed?.Changes, default);
             db.Sessions.Add(s);
             await db.SaveChangesAsync();
             live.PresenceOf(s.Id, now);
-            await audit.WriteAsync("runbox.opened", "runbox", s.Id.ToString(), new { s.Code, pr.Number, s.SolutionLabel, s.DraftVersion }, pr.RepoId);
-            _ = Task.Run(() => engine.StartAsync(s.Id, files, rc));
+            await audit.WriteAsync("runbox.opened", "runbox", s.Id.ToString(), new { s.Code, s.PrNumber, s.SolutionLabel, s.DraftVersion, s.DataMode }, repoId);
+            _ = Task.Run(() => engine.StartAsync(s.Id, seed?.Changes, rc));
             return Ok(SessionDto(s, clock));
         });
 
@@ -208,7 +216,7 @@ public static class ExecutionEndpoints
             var s = await Owned(db, user, auth, id, allowEnded: true);
             var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == s.RepoId);
             var scenarios = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == s.RepoId && x.Enabled).Select(x => new { x.Id, x.Name, x.Kind }).ToListAsync();
-            var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+            var rc = live.Sessions.GetValueOrDefault(id)?.Config ?? Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
             // Keep the URL stable across polling. The grant also expires with the portal login and Runbox.
             var expires = new DateTimeOffset(clock.UtcNow.UtcDateTime.Date.AddDays(2));
             var (sig, exp) = signer.Sign($"runbox-preview:{id}", user.SessionId, expires - clock.UtcNow);
@@ -218,6 +226,15 @@ public static class ExecutionEndpoints
                 session = SessionDto(s, clock, live.Presences.ContainsKey(s.Id) ? live.IdleLeft(s.Id, RunboxOptions.Of(config).Idle, clock.UtcNow) : null, preview), scenarios,
                 config = new { source = new { commit = s.CommitSha, solution = s.SolutionLabel, draftVersion = s.DraftVersion }, rc.Routes, rc.Viewports, rc.ReadinessPath, rc.HotReloadGlobs, rc.StartCommand, rc.BuildCommand, resources = new { rc.CpuSeconds, rc.MemoryMb, rc.CommandTimeoutSeconds }, network = rc.Network, rc.AllowWriteResend, evidencePolicy = "Lưu ảnh/trace 30 ngày, log 30 ngày" },
             });
+        });
+
+        g.MapPost("/{id:guid}/inputs", async (Guid id, RunboxInputsRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEngine engine) =>
+        {
+            var s = await Owned(db, user, auth, id);
+            if (s.OwnerUserId != user.UserId || s.DataMode != "configured") throw AppException.NotFoundOrForbidden("phiên Runbox");
+            await auth.RequireAsync(s.RepoId, RepoAction.Configure);
+            await engine.SupplyAsync(id, req.Values ?? []);
+            return Ok(new { status = "Restarting" });
         });
 
         g.MapPatch("/{id:guid}", async (Guid id, RunboxSettings req, ExecutionDbContext db, ICurrentUser user, IClock clock, RepoAuthorizer auth) =>
@@ -295,6 +312,7 @@ public static class ExecutionEndpoints
         g.MapPost("/{id:guid}/chat", async (Guid id, ChatRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEvents events, JobQueue jobs) =>
         {
             var s = await Owned(db, user, auth, id);
+            RequireStandardWorkspace(s);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             // The Runbox chat asks the AI to change code.
             await auth.RequireAsync(s.RepoId, RepoAction.AiEdit);
@@ -320,7 +338,7 @@ public static class ExecutionEndpoints
 
         g.MapPost("/{id:guid}/changes", async (Guid id, UserChangeRequest req, ExecutionDbContext db, ICurrentUser user, RunboxEvents events, IClock clock, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, auth, id);
+            RequireStandardWorkspace(await Owned(db, user, auth, id));
             if (req.Kind is not ("code" or "test" or "mock" or "fixture" or "request")) throw AppException.BadRequest("invalid_kind", "Loại thay đổi không hợp lệ.");
             var change = new RunboxChange { Id = Guid.NewGuid(), SessionId = id, Code = $"C-{await db.Changes.CountAsync(c => c.SessionId == id) + 1}", Kind = req.Kind, Title = req.Title, ProposedBy = "user", ChangesJson = Json.Serialize(req.Changes ?? []), RequestJson = req.Request is null ? null : Json.Serialize(req.Request), CreatedAt = clock.UtcNow };
             db.Changes.Add(change);
@@ -332,6 +350,7 @@ public static class ExecutionEndpoints
         g.MapPost("/{id:guid}/changes/{cid:guid}/{op}", async (Guid id, Guid cid, string op, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEngine engine, RunboxEvents events, IServiceScopeFactory scopes) =>
         {
             var s = await Owned(db, user, auth, id);
+            RequireStandardWorkspace(s);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var c = await db.Changes.FirstOrDefaultAsync(x => x.Id == cid && x.SessionId == id) ?? throw AppException.NotFoundOrForbidden("thay đổi");
             var files = Json.Deserialize(c.ChangesJson, new List<FileChange>());
@@ -361,6 +380,7 @@ public static class ExecutionEndpoints
         g.MapPost("/{id:guid}/terminal", async (Guid id, TerminalRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner, RunboxEvents events) =>
         {
             var s = await Owned(db, user, auth, id);
+            RequireStandardWorkspace(s);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var st = live.Sessions.GetValueOrDefault(id) ?? throw AppException.Conflict("runbox_not_running", "Môi trường chưa sẵn sàng.");
             if (string.IsNullOrWhiteSpace(req.Command) || req.Command.Length > 2000) throw AppException.BadRequest("invalid_command", "Lệnh trống hoặc quá dài.");
@@ -378,6 +398,7 @@ public static class ExecutionEndpoints
         g.MapPost("/{id:guid}/http", async (Guid id, HttpToolRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner, RunboxEvents events) =>
         {
             var s = await Owned(db, user, auth, id);
+            RequireStandardWorkspace(s);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             var st = live.Sessions.GetValueOrDefault(id) ?? throw AppException.Conflict("runbox_not_running", "Môi trường chưa sẵn sàng.");
             var result = await RunboxHttp.SendAsync(runner, st, req);
@@ -390,6 +411,7 @@ public static class ExecutionEndpoints
         g.MapPost("/{id:guid}/rerun", async (Guid id, RerunRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, IServiceScopeFactory scopes) =>
         {
             var s = await Owned(db, user, auth, id);
+            RequireStandardWorkspace(s);
             await auth.RequireAsync(s.RepoId, RepoAction.Operate);
             _ = Task.Run(() => RunboxTests.RerunAsync(scopes, id, req.Target, "chạy lại thủ công"));
             return Ok(new { queued = true, version = s.WorkspaceVersion });
@@ -398,6 +420,7 @@ public static class ExecutionEndpoints
         g.MapPost("/{id:guid}/screenshot", async (Guid id, ScreenshotRequest req, ExecutionDbContext db, ICurrentUser user, IServiceScopeFactory scopes, RepoAuthorizer auth) =>
         {
             var s = await Owned(db, user, auth, id);
+            RequireStandardWorkspace(s);
             _ = Task.Run(() => RunboxTests.ScreenshotAsync(scopes, id, req.Route, req.Viewport));
             return Ok(new { queued = true, version = s.WorkspaceVersion });
         });
@@ -423,6 +446,12 @@ public static class ExecutionEndpoints
         g.Map("/{id:guid}/preview/{**path}", (Guid id, string? path, HttpContext http, ExecutionDbContext db,
             ICurrentUser user, RepoAuthorizer auth, RunboxLive live, IRunner runner) =>
             PreviewAsync(id, path, $"/v1/runbox/{id}/preview/", http, db, user, auth, live, runner, false));
+    }
+
+    private static void RequireStandardWorkspace(RunboxSession session)
+    {
+        if (session.DataMode == "configured")
+            throw AppException.Conflict("runbox_private_trial", "Phiên dùng cấu hình thử nghiệm chỉ bật xem trước trong trình duyệt.");
     }
 
     private static async Task<IResult> PreviewAsync(Guid id, string? path, string previewBase, HttpContext http,
@@ -459,13 +488,16 @@ public static class ExecutionEndpoints
         catch (Exception ex) when (ex is not OperationCanceledException) { return Results.Content(PreviewNotReady("Restarting"), "text/html; charset=utf-8", statusCode: 503); }
         using (res)
         {
+            if ((int)res.StatusCode is >= 300 and < 400 && res.Headers.Location is { } location &&
+                PreviewRedirect(previewBase, path ?? "", location) is { } scoped)
+                http.Response.Headers.Location = scoped;
             var type = res.Content.Headers.ContentType?.ToString() ?? "application/octet-stream";
             var bytes = await res.Content.ReadAsByteArrayAsync();
             if (type.StartsWith("text/html", StringComparison.OrdinalIgnoreCase))
             {
                 await auth.RequireAsync(s.RepoId, RepoAction.Operate);
                 var html = Encoding.UTF8.GetString(bytes);
-                var inject = $"<base href=\"{previewBase}\"><script>{ConsoleBridge}{StepBridge.Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase))}</script>";
+                var inject = $"<base href=\"{previewBase}\"><script>{(s.DataMode == "configured" ? "" : ConsoleBridge)}{StepBridge.Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase))}</script>";
                 html = html.Contains("<head>") ? html.Replace("<head>", "<head>" + inject) : inject + html;
                 bytes = Encoding.UTF8.GetBytes(html);
             }
@@ -474,6 +506,14 @@ public static class ExecutionEndpoints
             http.Response.StatusCode = (int)res.StatusCode;
             return Results.Bytes(bytes, type);
         }
+    }
+
+    internal static string? PreviewRedirect(string previewBase, string path, Uri location)
+    {
+        if (!Uri.TryCreate(new Uri("http://app.runbox/" + path.TrimStart('/')), location, out var next) ||
+            next.Scheme is not ("http" or "https") || next.Host != "app.runbox" && !next.IsLoopback)
+            return null;
+        return previewBase + next.PathAndQuery.TrimStart('/') + next.Fragment;
     }
 
     // Also tells the Runbox page when the person clicks, types or scrolls in the preview (activity keeps the session alive).
@@ -618,7 +658,8 @@ public sealed class RunboxSettings
 }
 
 public sealed record StartRunRequest(Guid PrId, Guid[] ScenarioIds);
-public sealed record OpenRunboxRequest(Guid PrId, Guid? SolutionId, int? DraftVersion);
+public sealed record OpenRunboxRequest(Guid? PrId, Guid? SolutionId, int? DraftVersion, Guid? RepoId = null, string? DataMode = null, bool? Confirm = null);
+public sealed record RunboxInputsRequest(Dictionary<string, string>? Values);
 public sealed record ChatRequest(string Text);
 public sealed record UserChangeRequest(string Kind, string Title, List<FileChange>? Changes, HttpExchangeRequest? Request);
 public sealed record TerminalRequest(string Command);

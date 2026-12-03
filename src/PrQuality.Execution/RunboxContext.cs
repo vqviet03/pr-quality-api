@@ -66,11 +66,12 @@ public sealed class RunboxContextTools(ExecutionDbContext db, ProjectsDbContext 
     }
 
     private async Task<string> FromSource(string topic, string? focus, CancellationToken ct) =>
-        sources.FirstOrDefault(s => s.Topic == topic) is { } src ? await src.DescribeAsync(session.PrId, focus, ct) : $"No {topic} available.";
+        session.PrId is { } id && sources.FirstOrDefault(s => s.Topic == topic) is { } src ? await src.DescribeAsync(id, focus, ct) : $"No {topic} available.";
 
     private async Task<string> PullRequestAsync(CancellationToken ct)
     {
-        var pr = await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == session.PrId, ct);
+        var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == session.PrId, ct);
+        if (pr is null) return "This project trial runs the default branch and has no pull request.";
         var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == session.RepoId, ct);
         var sb = new StringBuilder();
         sb.AppendLine($"#{pr.Number} {pr.Title} ({pr.State}) by {pr.AuthorLogin}: {pr.HeadBranch} → {pr.BaseBranch}, head {pr.HeadSha[..Math.Min(7, pr.HeadSha.Length)]}, session commit {session.CommitSha[..Math.Min(7, session.CommitSha.Length)]}");

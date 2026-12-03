@@ -81,7 +81,7 @@ public sealed class WorkspaceBuilder(AccessDbContext access, IEnumerable<IGitHos
             if (entries.Sum(e => e.Size) > limit) throw tooLarge;
             foreach (var batch in entries.Chunk(8))
             {
-                var blobs = await Task.WhenAll(batch.Select(e => github.GetWorkspaceBlobAsync(server, gref, e, ct)));
+                var blobs = await github.GetWorkspaceBlobsAsync(server, gref, batch, ct);
                 for (var i = 0; i < batch.Length; i++)
                 {
                     var entry = batch[i];
