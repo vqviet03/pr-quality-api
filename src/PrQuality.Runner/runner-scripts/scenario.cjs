@@ -17,12 +17,9 @@ async function main() {
   const port = forwarder.address().port;
   const [w, h] = cfg.viewport || [1280, 800];
   const browser = await chromium.launch();
-  const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1 });
-  if (cfg.trace) await context.tracing.start({ screenshots: true, snapshots: true });
+  const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1, serviceWorkers: 'block' });
   const page = await context.newPage();
   const consoleLines = [];
-  page.on('console', (m) => consoleLines.push({ type: m.type(), text: m.text() }));
-  page.on('pageerror', (e) => consoleLines.push({ type: 'error', text: String(e) }));
   const steps = [];
   let status = 'passed';
   const base = `http://127.0.0.1:${port}`;
@@ -37,8 +34,56 @@ async function main() {
     if (!selector) return undefined;
     try { const b = await page.locator(selector).first().boundingBox({ timeout: 1500 }); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : undefined; } catch { return undefined; }
   };
+  let tracing = false;
+  const navigate = async (route, exact = true) => {
+    if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//') || route.includes('\\'))
+      throw new Error('Invalid app route');
+    const response = await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    const actual = new URL(page.url());
+    const expected = new URL(route, base);
+    const path = (url) => url.pathname.replace(/\/$/, '') + url.search + url.hash;
+    if (!response?.ok() || actual.origin !== base || (exact && path(actual) !== path(expected)))
+      throw new Error(`Không mở được đúng trang ${route} (${response?.status() ?? 'không phản hồi'})`);
+  };
   try {
-    await page.goto(base + (cfg.route || '/'), { waitUntil: 'networkidle', timeout: 15000 });
+    await context.route('**/*', (route) => {
+      const url = new URL(route.request().url());
+      return url.origin === base ? route.continue() : route.abort();
+    });
+    await context.routeWebSocket('**/*', (socket) => {
+      const url = new URL(socket.url());
+      if (url.host === new URL(base).host && url.protocol === 'ws:') socket.connectToServer();
+      else socket.close();
+    });
+    if (cfg.role) {
+      let phase = 'mở trang đăng nhập';
+      try {
+        await navigate(cfg.role.loginRoute, false);
+        phase = 'thực hiện các bước đăng nhập';
+        for (const step of cfg.role.steps) {
+          if (step.action === 'fill') await page.fill(step.selector, step.value ?? '', { timeout: 5000 });
+          else if (step.action === 'click') await page.click(step.selector, { timeout: 5000 });
+          else throw new Error('Unsupported login action');
+        }
+        phase = 'xác nhận vai trò';
+        await page.locator(cfg.role.verifySelector).filter({ hasText: cfg.role.verifyText }).first()
+          .waitFor({ state: 'visible', timeout: 5000 });
+        steps.push({ name: 'Xác nhận vai trò thử nghiệm', status: 'passed' });
+      } catch {
+        // Do not log login step content, which can contain test credentials.
+        throw new Error(`Không xác nhận được phiên đăng nhập của tài khoản thử nghiệm (${phase})`);
+      }
+    }
+    page.on('console', (m) => consoleLines.push({ type: m.type(), text: m.text() }));
+    page.on('pageerror', (e) => consoleLines.push({ type: 'error', text: String(e) }));
+    await navigate(cfg.route || '/');
+    if (cfg.role)
+      await page.locator(cfg.role.verifySelector).filter({ hasText: cfg.role.verifyText }).first()
+        .waitFor({ state: 'visible', timeout: 5000 });
+    if (cfg.trace) {
+      await context.tracing.start({ screenshots: true, snapshots: true });
+      tracing = true;
+    }
     steps.push({ name: `open ${cfg.route || '/'}`, status: 'passed', action: 'open', frame: await frame() });
     for (const s of cfg.steps || []) {
       const name = s.name || `${s.action} ${s.selector || ''}`.trim();
@@ -46,6 +91,16 @@ async function main() {
       try {
         if (s.action === 'click') await page.click(s.selector, { timeout: 5000 });
         else if (s.action === 'fill') await page.fill(s.selector, s.value ?? '', { timeout: 5000 });
+        else if (s.action === 'select') await page.selectOption(s.selector, s.value, { timeout: 5000 });
+        else if (s.action === 'expectHidden') await page.locator(s.selector).waitFor({ state: 'hidden', timeout: 5000 });
+        else if (s.action === 'expectDownload') {
+          const [download] = await Promise.all([
+            page.waitForEvent('download', { timeout: 5000 }),
+            page.click(s.selector, { timeout: 5000 }),
+          ]);
+          if (await download.failure()) throw new Error('Không tải được tệp');
+          if (s.text && !download.suggestedFilename().includes(s.text)) throw new Error('Tên tệp tải về không khớp');
+        }
         else if (s.action === 'expectText') {
           const t = await page.textContent(s.selector, { timeout: 5000 });
           if (!t || !t.includes(s.text)) throw new Error(`Không thấy "${s.text}" trong ${s.selector}`);
@@ -75,7 +130,8 @@ async function main() {
           const re = new RegExp(s.pattern || '.', 'i');
           const hits = consoleLines.filter((l) => (!s.level || l.type === s.level) && re.test(l.text));
           if (hits.length) throw new Error(`Có ${hits.length} dòng console ${s.level || ''} khớp /${s.pattern}/: ${hits[0].text}`);
-        } else if (s.action === 'wait') await page.waitForTimeout(s.ms || 300);
+        } else if (s.action === 'wait') await page.waitForTimeout(Math.max(0, Math.min(3000, Number(s.ms) || 300)));
+        else throw new Error('Unsupported browser action');
         steps.push({ name, status: 'passed', action: s.action, box, frame: await frame() });
       } catch (e) {
         steps.push({ name, status: 'failed', error: String(e.message || e).split('\n')[0], action: s.action, box, frame: await frame() });
@@ -89,9 +145,10 @@ async function main() {
   }
   fs.mkdirSync(cfg.outDir, { recursive: true });
   const shot = path.join(cfg.outDir, 'screenshot.png');
-  await page.screenshot({ path: shot, fullPage: false }).catch(() => {});
+  if (!cfg.role || tracing || steps.some((step) => step.status === 'passed'))
+    await page.screenshot({ path: shot, fullPage: false }).catch(() => {});
   let trace = null;
-  if (cfg.trace) { trace = path.join(cfg.outDir, 'trace.zip'); await context.tracing.stop({ path: trace }).catch(() => { trace = null; }); }
+  if (tracing) { trace = path.join(cfg.outDir, 'trace.zip'); await context.tracing.stop({ path: trace }).catch(() => { trace = null; }); }
   await browser.close();
   forwarder.close();
   console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: consoleLines, screenshot: shot, trace, viewport: [w, h], route: cfg.route }));

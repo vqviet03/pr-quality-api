@@ -77,7 +77,18 @@ internal static class WorkspaceFiles
         catch { file.Dispose(); throw; }
     }
 
-    public static async Task WriteAsync(string root, string relative, string? content, CancellationToken ct)
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public static void SetExecutable(string root, string relative)
+    {
+        using var stream = (FileStream?)OpenRead(root, relative) ?? throw new FileNotFoundException(relative);
+        File.SetUnixFileMode(stream.SafeFileHandle, UnixFileMode.UserRead | UnixFileMode.UserWrite |
+            UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+    }
+
+    public static Task WriteAsync(string root, string relative, string? content, CancellationToken ct) =>
+        WriteBytesAsync(root, relative, content is null ? null : System.Text.Encoding.UTF8.GetBytes(content), ct);
+
+    public static async Task WriteBytesAsync(string root, string relative, byte[]? content, CancellationToken ct)
     {
         var parts = relative.Split('/');
         var name = parts[^1];
@@ -97,8 +108,8 @@ internal static class WorkspaceFiles
         if (fd < 0) throw Error(relative, Marshal.GetLastPInvokeError());
         try
         {
-            await using (var writer = new StreamWriter(new FileStream(Handle(fd), FileAccess.Write)))
-                await writer.WriteAsync(content.AsMemory(), ct);
+            await using (var stream = new FileStream(Handle(fd), FileAccess.Write))
+                await stream.WriteAsync(content.AsMemory(), ct);
             if (renameat(directory, temp, directory, name) != 0)
                 throw Error(relative, Marshal.GetLastPInvokeError());
         }

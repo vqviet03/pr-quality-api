@@ -1,0 +1,162 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace PrQuality.Runner;
+
+/// <summary>Workspace routing and single-VM reservation for a single API/worker process.</summary>
+public sealed class HybridRunner : BackgroundService, IRunner
+{
+    private readonly RemoteRunner cloud;
+    private readonly RemoteRunner vmRunner;
+    private readonly ComputeVm vm;
+    private readonly ILogger<HybridRunner> log;
+    private readonly SemaphoreSlim slot = new(1, 1);
+    private readonly SemaphoreSlim lifecycle = new(1, 1);
+    private readonly TimeSpan idle;
+    private volatile string? vmWorkspace;
+    private DateTimeOffset idleSince = DateTimeOffset.UtcNow;
+    private bool stopPending = true;
+
+    public HybridRunner(IConfiguration config, ILogger<RemoteRunner> remoteLog, ILogger<HybridRunner> log, ComputeVm vm)
+    {
+        this.log = log;
+        this.vm = vm;
+        cloud = new RemoteRunner(config, remoteLog);
+        var vmUrl = config["Runner:Vm:Url"] ?? throw new InvalidOperationException("Runner:Vm:Url is required.");
+        if (!Uri.TryCreate(vmUrl, UriKind.Absolute, out var endpoint) || endpoint.Scheme != "https" || endpoint.UserInfo.Length > 0)
+            throw new InvalidOperationException("Runner:Vm:Url must be a private HTTPS endpoint.");
+        var token = config["Runner:Vm:Token"] ?? "";
+        if (token.Length < 32) throw new InvalidOperationException("Runner:Vm:Token must be at least 32 characters.");
+        vmRunner = new RemoteRunner(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Remote:Url"] = vmUrl,
+            ["Runner:Remote:Token"] = token,
+            ["Runner:Id"] = "managed-vm",
+        }).Build(), remoteLog);
+        idle = TimeSpan.FromMinutes(Math.Clamp(config.GetValue("Runner:Vm:IdleMinutes", 5), 1, 30));
+    }
+
+    public string Id => cloud.Id;
+    private RemoteRunner For(string ws) => vmWorkspace == ws ? vmRunner : cloud;
+
+    public Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct) =>
+        PrepareAsync(ws, files, false, ct);
+
+    public async Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, bool useVm, CancellationToken ct, bool waitForVm = true)
+    {
+        if (!useVm) { await cloud.PrepareAsync(ws, files, ct); return; }
+        if (!await slot.WaitAsync(waitForVm ? TimeSpan.FromMinutes(2) : TimeSpan.Zero, ct))
+            throw new RunnerBusyException();
+        try
+        {
+            await lifecycle.WaitAsync(ct);
+            try
+            {
+                vmWorkspace = ws;
+                stopPending = true;
+                await StartVmAsync(ct);
+                await vmRunner.PrepareAsync(ws, files, ct);
+            }
+            finally { lifecycle.Release(); }
+        }
+        catch
+        {
+            ReleaseVm();
+            throw;
+        }
+    }
+
+    private async Task StartVmAsync(CancellationToken ct)
+    {
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        startup.CancelAfter(TimeSpan.FromMinutes(5));
+        try
+        {
+            await vm.StartAsync(startup.Token);
+            await vmRunner.WaitHealthyAsync(startup.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && startup.IsCancellationRequested)
+        {
+            throw new RunnerUnavailableException(System.Net.HttpStatusCode.GatewayTimeout, "VM runner chưa sẵn sàng sau 5 phút.");
+        }
+    }
+
+    public async Task<bool> GrowAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct)
+    {
+        if (vmWorkspace != ws) return false;
+        await lifecycle.WaitAsync(ct);
+        try
+        {
+            if (vmWorkspace != ws) return false;
+            var before = await vmRunner.DiskCapacityAsync(ct);
+            if (before.AvailableBytes > 256L * 1024 * 1024 || !await vm.GrowAsync(ct)) return false;
+            await StartVmAsync(ct);
+            var after = await vmRunner.DiskCapacityAsync(ct);
+            if (after.TotalBytes <= before.TotalBytes)
+                throw new RunnerUnavailableException(System.Net.HttpStatusCode.ServiceUnavailable, "Ổ đĩa VM đã tăng dung lượng nhưng filesystem của runner chưa mở rộng.");
+            await vmRunner.PrepareAsync(ws, files, ct);
+            return true;
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    public async Task DestroyAsync(string ws, CancellationToken ct)
+    {
+        if (vmWorkspace != ws) { await cloud.DestroyAsync(ws, ct); return; }
+        await lifecycle.WaitAsync(ct);
+        try { if (vmWorkspace == ws) await vmRunner.DestroyAsync(ws, ct); }
+        finally
+        {
+            if (vmWorkspace == ws) ReleaseVm();
+            lifecycle.Release();
+        }
+    }
+
+    private void ReleaseVm()
+    {
+        idleSince = DateTimeOffset.UtcNow;
+        vmWorkspace = null;
+        slot.Release();
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            await lifecycle.WaitAsync(stoppingToken);
+            try
+            {
+                if (stopPending && vmWorkspace is null && DateTimeOffset.UtcNow - idleSince >= idle)
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    timeout.CancelAfter(TimeSpan.FromMinutes(3));
+                    stopPending = !await vm.StopAsync(timeout.Token);
+                }
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested) { log.LogWarning(ex, "Could not stop the idle runner VM"); }
+            finally { lifecycle.Release(); }
+        }
+    }
+
+    public Task WriteFilesAsync(string ws, IEnumerable<(string Path, string? Content)> files, CancellationToken ct) => For(ws).WriteFilesAsync(ws, files, ct);
+    public Task<Dictionary<string, string?>> ReadFilesAsync(string ws, IEnumerable<string> paths, CancellationToken ct) => For(ws).ReadFilesAsync(ws, paths, ct);
+    public Task<Dictionary<string, string>> ListFilesAsync(string ws, string prefix, string suffix, int max, CancellationToken ct) => For(ws).ListFilesAsync(ws, prefix, suffix, max, ct);
+    public Task<ExecResult> ExecAsync(string ws, string command, RuntimeConfig rc, Action<string, string>? onOutput, CancellationToken ct) => For(ws).ExecAsync(ws, command, rc, onOutput, ct);
+    public Task StartAppAsync(string ws, RuntimeConfig rc, Action<string, string> onOutput, CancellationToken ct) => For(ws).StartAppAsync(ws, rc, onOutput, ct);
+    public Task StopAppAsync(string ws, CancellationToken ct) => For(ws).StopAppAsync(ws, ct);
+    public Task<bool> WaitReadyAsync(string ws, string path, TimeSpan timeout, CancellationToken ct) => For(ws).WaitReadyAsync(ws, path, timeout, ct);
+    public Task<HttpResponseMessage> SendToAppAsync(string ws, HttpRequestMessage request, CancellationToken ct) => For(ws).SendToAppAsync(ws, request, ct);
+    public Task<BrowserResult> BrowseAsync(string ws, BrowserRequest request, CancellationToken ct) => For(ws).BrowseAsync(ws, request, ct);
+    public Task<bool> RestoreCacheAsync(string ws, string key, string[] paths, CancellationToken ct) => For(ws).RestoreCacheAsync(ws, key, paths, ct);
+    public Task SaveCacheAsync(string ws, string key, string[] paths, CancellationToken ct) => For(ws).SaveCacheAsync(ws, key, paths, ct);
+    public Task ResetAsync(CancellationToken ct) => cloud.ResetAsync(ct);
+
+    public override void Dispose()
+    {
+        base.Dispose();
+        cloud.Dispose();
+        vmRunner.Dispose();
+    }
+}

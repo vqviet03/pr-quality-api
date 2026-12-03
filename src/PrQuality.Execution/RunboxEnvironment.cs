@@ -204,12 +204,19 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "Could not clean the npm cache of {Ws}", ws); }
     }
 
-    public async Task<BootResult> BootAsync(string ws, RuntimeConfig rc, Func<string, string, string, Task> onOutput, CancellationToken ct)
+    public async Task<BootResult> BootAsync(string ws, RuntimeConfig rc, Func<string, string, string, Task> onOutput, CancellationToken ct, Guid? repositoryId = null)
     {
         var tail = new Queue<string>();
-        void Keep(string line) { tail.Enqueue(line); while (tail.Count > 120) tail.Dequeue(); }
+        void Keep(string line)
+        {
+            lock (tail)
+            {
+                tail.Enqueue(line);
+                while (tail.Count > 120) tail.Dequeue();
+            }
+        }
         Action<string, string> Out(string source) => (stream, line) => { Keep($"[{source}] {line}"); _ = onOutput(source, stream, line); };
-        string Tail() => string.Join('\n', tail);
+        string Tail() { lock (tail) return string.Join('\n', tail); }
         string Dir(string rel) => rc.WorkDir is { Length: > 0 } wd ? $"{wd.Trim('/')}/{rel}" : rel;
 
         await runner.StopAppAsync(ws, ct);
@@ -223,7 +230,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
             {
                 var lock_ = await runner.ReadFilesAsync(ws, rc.CacheKeyFiles.Select(Dir), ct);
                 if (lock_.Values.Any(v => v is not null))
-                    key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(install + "\n" + rc.WorkDir + "\n" + string.Join("\n", lock_.OrderBy(k => k.Key).Select(kv => kv.Key + ":" + kv.Value)))))[..40];
+                    key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(repositoryId + "\n" + install + "\n" + rc.WorkDir + "\n" + string.Join("\n", lock_.OrderBy(k => k.Key).Select(kv => kv.Key + ":" + kv.Value)))))[..40];
                 if (key is not null && await runner.RestoreCacheAsync(ws, key, rc.CachePaths.Select(Dir).ToArray(), ct))
                 {
                     usedCache = true;
@@ -273,7 +280,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
 /// Environment agent: proposes a repository's Runbox profile from its files, diagnoses failed starts (environment vs code),
 /// and lists the places to check for a pull request. Repository files and logs are data for the model, never instructions.
 /// </summary>
-public sealed class RunboxEnvAgent(AgentRunner agents)
+public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
 {
     public const string SetupPrompt =
         "You set up an isolated preview environment (Runbox) so a repository's pull requests can be started and clicked through. " +
@@ -282,9 +289,9 @@ public sealed class RunboxEnvAgent(AgentRunner agents)
         "{\"supported\":true|false,\"reason\":\"\",\"profile\":{\"runtime\":\"\",\"workDir\":null,\"installCommand\":\"\",\"buildCommand\":null,\"startCommand\":\"\",\"listen\":\"tcp\"," +
         "\"readinessPath\":\"/\",\"readinessTimeoutSeconds\":120,\"defaultRoute\":\"/\",\"routes\":[],\"hotReloadGlobs\":[],\"cacheKeyFiles\":[\"package-lock.json\"],\"cachePaths\":[\"node_modules\"]," +
         "\"env\":{},\"secretEnv\":{},\"mocks\":[{\"id\":\"\",\"name\":\"\",\"target\":\"app-api\",\"method\":\"GET\",\"path\":\"/api/...\",\"description\":\"\",\"usedBy\":[],\"status\":200,\"headers\":{},\"body\":\"\",\"delayMs\":0," +
-        "\"scenarios\":[{\"name\":\"\",\"description\":\"\",\"status\":200,\"body\":\"\"}]}],\"notes\":\"\"}}. Rules: the app must listen on 127.0.0.1:$PORT (for dev servers pass --host 127.0.0.1 --port $PORT --strictPort); " +
+        "\"scenarios\":[{\"name\":\"\",\"description\":\"\",\"status\":200,\"body\":\"\"}]}],\"notes\":\"\"}}. Rules: the app must listen on 127.0.0.1:$PORT (Next.js: next dev --hostname 127.0.0.1 --port $PORT; Vite: vite --host 127.0.0.1 --port $PORT --strictPort; use only flags supported by that framework); " +
         "prefer the dev server for front ends; set every backend or third-party base URL variable to {{mock}} (optionally with a path prefix) and add a mock with realistic sample data " +
-        "(in the app's language) for every endpoint the code calls, plus empty and error scenarios for lists; secrets only by name in secretEnv; explain each mock in description and usedBy; " +
+        "(in the app's language) for every endpoint the code calls, plus empty and error scenarios for lists; leave secretEnv empty; explain each mock in description and usedBy; " +
         "set supported=false with a reason when the project cannot run with Node.js alone.";
 
     public const string DoctorPrompt =
@@ -303,8 +310,16 @@ public sealed class RunboxEnvAgent(AgentRunner agents)
     {
         var user = new StringBuilder($"Repository: {ctx.Repo}\nFiles in the repository ({ctx.Tree.Count}):\n{string.Join('\n', ctx.Tree.Take(400))}\n");
         foreach (var (path, content) in ctx.Files) user.Append($"\n--- {path} ---\n{content}\n");
-        var r = await agents.RunAsync(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt, user.ToString(), ctx, ctx.Files.Keys, ct);
-        return AgentRunner.ParseJson(r.Text, new EnvProposal { Supported = false, Reason = "AI không trả về hồ sơ hợp lệ." });
+        var vm = config.GetValue("Runner:Vm:Enabled", false);
+        var guidance = vm
+            ? " An optional VM runner can be requested with profile.runnerKind set to vm for workloads requiring its preinstalled tooling. Never request sudo or host credentials. Use default when the repository runs on the standard runner."
+            : " Use profile.runnerKind default.";
+        var r = await agents.RunAsync(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance, user.ToString(), ctx, ctx.Files.Keys, ct);
+        var proposal = AgentRunner.ParseJson<EnvProposal?>(r.Text, null, candidate => candidate is not null &&
+            (candidate.Supported ? candidate.Profile is not null : !string.IsNullOrWhiteSpace(candidate.Reason)))
+            ?? throw new TransientAiException("AI không trả về hồ sơ hợp lệ.");
+        if (!vm && proposal.Profile is { } profile) profile["runnerKind"] = "default";
+        return proposal;
     }
 
     public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct)
@@ -343,7 +358,7 @@ public static partial class RunboxProfiles
         foreach (var (k, v) in patch)
         {
             var key = current.Select(x => x.Key).FirstOrDefault(x => x.Equals(k, StringComparison.OrdinalIgnoreCase)) ?? k;
-            if (key is "resolvedSecrets") continue;
+            if (new[] { "resolvedSecrets", "secretEnv", "browserRoles", "runnerKind" }.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
             if (key == "mocks" && v is JsonArray add && current["mocks"] is JsonArray existing)
             {
                 foreach (var m in add.OfType<JsonObject>())
@@ -376,6 +391,16 @@ public static partial class RunboxProfiles
     {
         if (string.IsNullOrWhiteSpace(rc.StartCommand)) throw AppException.BadRequest("invalid_profile", "Hồ sơ thiếu lệnh khởi động.");
         rc.InstallNetwork = false; // only the booter grants it, per command
+        rc.RunnerKind = rc.RunnerKind == "vm" ? "vm" : "default";
+        foreach (var (key, role) in rc.BrowserRoles)
+        {
+            if (!MockId().IsMatch(key) || role is null || !role.LoginRoute.StartsWith('/') ||
+                role.LoginRoute.StartsWith("//") || role.LoginRoute.Contains('\\') ||
+                string.IsNullOrWhiteSpace(role.VerifySelector) || string.IsNullOrWhiteSpace(role.VerifyText) ||
+                role.Steps.ValueKind != JsonValueKind.Array || role.Steps.GetArrayLength() is < 1 or > 12 ||
+                role.Steps.GetRawText().Length > 12_000)
+                throw AppException.BadRequest("invalid_profile", "Cấu hình tài khoản thử nghiệm không hợp lệ.");
+        }
         if (rc.WorkDir is { Length: > 0 } wd) PrQuality.Runner.Workspaces.SafeRelative(wd);
         rc.Listen = rc.Listen == "tcp" ? "tcp" : "socket";
         rc.ReadinessPath = rc.ReadinessPath.StartsWith('/') ? rc.ReadinessPath : "/" + rc.ReadinessPath;
@@ -441,7 +466,12 @@ public sealed class RunboxEnvironments(ExecutionDbContext db, ProjectsDbContext 
         history.Insert(0, JsonNode.Parse(Json.Serialize(new { at = clock.UtcNow, kind, ok, step, summary, patch, by, version = env.Version })));
         while (history.Count > 30) history.RemoveAt(history.Count - 1);
         env.HistoryJson = history.ToJsonString();
-        if (status is not null) env.Status = status;
+        if (status is not null)
+        {
+            if (status == "setting_up" && (env.Status != status || env.SetupStartedAt is null))
+                env.SetupStartedAt = clock.UtcNow;
+            env.Status = status;
+        }
         if (log is not null) env.LogText = log.Length > 20_000 ? log[^20_000..] : log;
         env.CodeErrorJson = codeError is null ? (status == "ready" ? null : env.CodeErrorJson) : Json.Serialize(codeError);
         env.UpdatedAt = clock.UtcNow; env.UpdatedBy = by ?? env.UpdatedBy;
@@ -503,30 +533,60 @@ public sealed class RunboxEnvironments(ExecutionDbContext db, ProjectsDbContext 
 /// <paramref name="maxRepairs"/> times) and recording every attempt on the repository. A failure in the repository's own
 /// code is reported (with a suggested fix) instead of being "repaired" in the profile.
 /// </summary>
-public sealed class RunboxEnvRunner(RunboxBooter booter, RunboxEnvironments envs, RunboxEnvAgent agent, DbSecretStore secrets, ILogger<RunboxEnvRunner> log)
+public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxEnvironments envs, RunboxEnvAgent agent, DbSecretStore secrets, ILogger<RunboxEnvRunner> log)
 {
     public sealed record Outcome(bool Ok, RuntimeConfig Config, BootResult Last, EnvDiagnosis? Diagnosis);
 
-    public RuntimeConfig WithSecrets(RuntimeConfig rc)
+    public static bool IsRepositorySecret(Guid repoId, string reference)
+    {
+        var prefix = $"runbox-{repoId:N}-";
+        return reference.Length > prefix.Length && reference.StartsWith(prefix, StringComparison.Ordinal) &&
+            DbSecretStore.ValidName().IsMatch(reference);
+    }
+
+    private RuntimeConfig WithSecrets(Guid repoId, RuntimeConfig rc)
     {
         var copy = rc.With(_ => { });
-        copy.ResolvedSecrets = rc.SecretEnv.Where(kv => secrets.Get(kv.Value) is not null).ToDictionary(kv => kv.Key, kv => secrets.Get(kv.Value)!);
+        copy.ResolvedSecrets = [];
+        foreach (var (variable, reference) in rc.SecretEnv)
+        {
+            if (!IsRepositorySecret(repoId, reference))
+                throw new InvalidOperationException("Hồ sơ runner chỉ được dùng secret thử nghiệm riêng của repository.");
+            copy.ResolvedSecrets[variable] = secrets.Get(reference)
+                ?? throw new InvalidOperationException($"Thiếu secret thử nghiệm cho biến {variable}.");
+        }
         return copy;
     }
 
     public async Task<Outcome> RunAsync(Repository repo, string ws, RuntimeConfig rc, Dictionary<string, string> files, Guid? by,
         Func<string, object, Task> onEvent, Func<string, string, string, Task> onOutput, int maxRepairs, CancellationToken ct, bool sessionDraft = false)
     {
+        var environment = await envs.GetAsync(repo, ct);
+        var candidateProfile = environment.Status == "setting_up";
         BootResult last = new(false, "none", "", "", false);
         EnvDiagnosis? diagnosis = null;
+        var diskGrowths = 0;
         for (var attempt = 0; attempt <= maxRepairs; attempt++)
         {
-            last = await booter.BootAsync(ws, WithSecrets(rc), onOutput, ct);
+            last = await booter.BootAsync(ws, WithSecrets(repo.Id, rc), onOutput, ct, repo.Id);
             if (last.Ok)
             {
-                await envs.RecordAsync(repo.Id, attempt == 0 ? "start" : "repaired", true, "ready", attempt == 0 ? "Khởi động thành công" : "Khởi động thành công sau khi AI sửa môi trường",
-                    null, by, "ready", last.LogTail, null, ct);
+                if ((attempt > 0 || candidateProfile) && !sessionDraft)
+                {
+                    await envs.SaveProfileAsync(repo.Id, rc, ct);
+                    await envs.BumpVersionAsync(repo.Id, ct);
+                }
+                await envs.RecordAsync(repo.Id, attempt == 0 ? "start" : "repaired", true, "ready", attempt == 0 ? "Khởi động thành công" : "Khởi động thành công sau khi sửa môi trường",
+                    null, by, sessionDraft ? null : "ready", last.LogTail, null, ct);
                 return new(true, rc, last, diagnosis);
+            }
+            if (last.LogTail.Contains("ENOSPC", StringComparison.OrdinalIgnoreCase) && diskGrowths < 2 &&
+                runner is HybridRunner hybrid && await hybrid.GrowAsync(ws, files, ct))
+            {
+                diskGrowths++;
+                await onEvent("env.restarting", new { message = "Đã tăng dung lượng ổ runner VM; đang thiết lập lại workspace." });
+                attempt--;
+                continue;
             }
             if (last.Infrastructure is { } infra)
             {
@@ -537,8 +597,16 @@ public sealed class RunboxEnvRunner(RunboxBooter booter, RunboxEnvironments envs
                 await onEvent("env.unresolved", new { message, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
+            if (attempt < maxRepairs && RepairStartCommand(rc.StartCommand, last) is { } command)
+            {
+                rc = rc.With(c => c.StartCommand = command);
+                const string message = "Đã bỏ tùy chọn --strictPort vì Next.js không hỗ trợ; đang khởi động lại.";
+                await envs.RecordAsync(repo.Id, "doctor", true, last.Step, message, new { startCommand = command }, by, null, last.LogTail, null, ct);
+                await onEvent("env.diagnosing", new { message, step = last.Step });
+                continue;
+            }
             await onEvent("env.diagnosing", new { message = "AI đang chẩn đoán lỗi khởi động", step = last.Step, error = last.Message });
-            try { diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id, new EnvDoctorContext(RunboxProfiles.Public(rc), last, RunboxEnvironments.DoctorFiles(files, rc, last.LogTail)), ct); }
+            try { diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id, new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), last, RunboxEnvironments.DoctorFiles(files, rc, last.LogTail)), ct); }
             catch (Exception ex) when (ex is TransientAiException or AppException)
             {
                 log.LogWarning("Runbox doctor unavailable: {Error}", ex.Message);
@@ -561,17 +629,31 @@ public sealed class RunboxEnvRunner(RunboxBooter booter, RunboxEnvironments envs
             try { next = RunboxProfiles.Apply(rc, diagnosis.Patch); }
             catch (Exception ex) when (ex is AppException or ArgumentException or JsonException)
             {
-                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, "Bản sửa môi trường AI đề xuất không hợp lệ: " + ex.Message, diagnosis.Patch, by, "failed", last.LogTail, null, ct);
+                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, "Bản sửa môi trường AI đề xuất không hợp lệ: " + ex.Message, diagnosis.Patch, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
                 await onEvent("env.unresolved", new { message = "Bản sửa môi trường AI đề xuất không hợp lệ.", step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
+            if (Json.Serialize(RunboxProfiles.Public(next)) == Json.Serialize(RunboxProfiles.Public(rc)))
+            {
+                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, diagnosis.Summary, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
+                await onEvent("env.unresolved", new { message = diagnosis.Summary, step = last.Step });
+                return new(false, rc, last, diagnosis);
+            }
             rc = next;
-            await envs.SaveProfileAsync(repo.Id, rc, ct);
-            var version = await envs.BumpVersionAsync(repo.Id, ct);
             await envs.RecordAsync(repo.Id, "doctor", true, last.Step, diagnosis.Summary, diagnosis.Patch, by, null, last.LogTail, null, ct);
-            await onEvent("env.repaired", new { message = diagnosis.Summary, diagnosis.Explanation, patch = diagnosis.Patch, profileVersion = version });
+            await onEvent("env.repaired", new { message = diagnosis.Summary, diagnosis.Explanation, patch = diagnosis.Patch });
         }
         return new(false, rc, last, diagnosis);
+    }
+
+    internal static string? RepairStartCommand(string command, BootResult failure)
+    {
+        if (failure.Step != "start" || !Regex.IsMatch(command, @"\bnext[ \t]+(dev|start)\b") ||
+            !failure.LogTail.Contains("unknown option", StringComparison.OrdinalIgnoreCase) ||
+            !failure.LogTail.Contains("--strictPort", StringComparison.Ordinal))
+            return null;
+        var repaired = Regex.Replace(command, @"(?<=\S)[ \t]+--strictPort(?=[ \t;&|]|$)", "");
+        return repaired != command ? repaired : null;
     }
 }
 
@@ -593,7 +675,7 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
         using var subject = AgentSubject.Use($"runbox_env:{p.RepoId}");
         var repo = await projects.Repos.AsNoTracking().FirstOrDefaultAsync(r => r.Id == p.RepoId, ctx.CancellationToken);
         if (repo is null) return new JobOutcome.Done(new { skipped = "repo_gone" });
-        var ws = $"envsetup-{repo.Id:N}"[..30];
+        var ws = $"envsetup-{ctx.Job.Id:N}"[..30];
         try
         {
             var sha = p.Sha ?? await access.BranchHeadAsync(repo, hosts, ctx.CancellationToken)
@@ -602,12 +684,26 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
             var files = await builder.FilesAsync(repo, sha, null, ctx.CancellationToken);
             var rc = await ProposeOrKeepAsync(repo, files, p.RequestedBy, ctx.CancellationToken);
             if (rc is null) return new JobOutcome.Done(new { status = "failed" });
-            await runner.PrepareAsync(ws, files, ctx.CancellationToken);
+            await runner.PrepareAsync(ws, files, rc, ctx.CancellationToken);
             var outcome = await envRunner.RunAsync(repo, ws, rc, files, p.RequestedBy, (_, _) => Task.CompletedTask, (_, _, _) => Task.CompletedTask,
                 config.GetValue("Runbox:MaxRepairs", 3), ctx.CancellationToken);
             return new JobOutcome.Done(new { status = outcome.Ok ? "ready" : outcome.Diagnosis?.Kind == "code" ? "code_error" : "failed" });
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is RunnerUnavailableException or HttpRequestException or WorkspaceGoneException or TransientAiException)
+        {
+            var retry = ctx.Job.Attempt < ctx.Job.MaxAttempts;
+            var message = retry ? $"Thiết lập tạm gián đoạn, sẽ tự thử lại: {ex.Message}" : ex.Message;
+            await envs.RecordAsync(repo.Id, "setup", false, "setup", message, null, p.RequestedBy, retry ? "setting_up" : "failed", null, null, CancellationToken.None);
+            return new JobOutcome.Retry(ex.Message);
+        }
+        catch (OperationCanceledException) when (ctx.CancellationToken.IsCancellationRequested)
+        {
+            var env = await envs.GetAsync(repo, CancellationToken.None);
+            if (env.Status == "setting_up")
+                await envs.RecordAsync(repo.Id, "setup", false, "setup", "Đã dừng thiết lập runner.", null, p.RequestedBy, "failed", null, null, CancellationToken.None);
+            throw;
+        }
+        catch (Exception ex)
         {
             log.LogWarning(ex, "Runbox setup of {Repo} failed", repo.Id);
             await envs.RecordAsync(repo.Id, "setup", false, "setup", ex.Message, null, p.RequestedBy, "failed", null, null, CancellationToken.None);
@@ -627,7 +723,16 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
     {
         var env = await envs.GetAsync(repo, ct);
         await envs.RecordAsync(repo.Id, "setup", true, "analyze", "AI đang đọc repository để đề xuất cách chạy", null, by, "setting_up", null, null, ct);
-        var proposal = await agent.ProposeAsync(repo.OrgId, repo.Id, RunboxEnvironments.SetupContext(repo, files), ct);
+        var context = RunboxEnvironments.SetupContext(repo, files);
+        EnvProposal proposal;
+        try { proposal = await agent.ProposeAsync(repo.OrgId, repo.Id, context, ct); }
+        catch (TransientAiException)
+        {
+            var (profile, saved) = await envs.ProfileAsync(repo.Id, ct);
+            if (!RunboxProfiles.IsConfigured(profile.ConfigJson)) throw;
+            await envs.RecordAsync(repo.Id, "setup", true, "profile", "AI tạm thời không trả về hồ sơ hợp lệ; thử lại hồ sơ đã có.", null, by, null, null, null, ct);
+            return saved;
+        }
         if (!proposal.Supported || proposal.Profile is null)
         {
             await envs.RecordAsync(repo.Id, "setup", false, "analyze", proposal.Reason ?? "Dự án chưa chạy được trong Runbox.", null, by, "failed", null, null, ct);
@@ -640,9 +745,12 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
             await envs.RecordAsync(repo.Id, "setup", false, "analyze", "Hồ sơ AI đề xuất không hợp lệ: " + ex.Message, null, by, "failed", null, null, ct);
             return null;
         }
-        await envs.SaveProfileAsync(repo.Id, rc, ct);
-        var version = await envs.BumpVersionAsync(repo.Id, ct);
-        await envs.RecordAsync(repo.Id, "setup", true, "profile", $"Đã đề xuất hồ sơ v{version}: {rc.Runtime ?? "?"} · {rc.Mocks.Count} mock", new { rc.InstallCommand, rc.BuildCommand, rc.StartCommand, rc.WorkDir, mocks = rc.Mocks.Count }, by, null, null, null, ct);
+        var (_, existing) = await envs.ProfileAsync(repo.Id, ct);
+        if (existing.RunnerKind == "vm") rc.RunnerKind = "vm";
+        rc.BrowserRoles = existing.BrowserRoles;
+        rc.SecretEnv = existing.SecretEnv;
+        rc.ResolvedSecrets = [];
+        await envs.RecordAsync(repo.Id, "setup", true, "profile", $"Đang thử hồ sơ {rc.Runtime ?? "?"} · {rc.Mocks.Count} mock", new { rc.InstallCommand, rc.BuildCommand, rc.StartCommand, rc.WorkDir, mocks = rc.Mocks.Count }, by, null, null, null, ct);
         return rc;
     }
 }

@@ -22,6 +22,7 @@ public sealed class ReviewCheckpoint
     public string Step { get; set; } = "read";
     public Guid? VerificationRunId { get; set; }
     public int CiWaits { get; set; }
+    public DateTimeOffset? EnvironmentWaitStartedAt { get; set; }
     public List<GeneratedScenario>? PlannedTests { get; set; }
 }
 
@@ -257,6 +258,9 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
                     await db.SaveChangesAsync(ct);
                     return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(vr.EndedAt is null ? 120 : 2), "waiting_verification");
                 }
+                if (vr?.Status is "Interrupted" or "Error" or "Cancelled")
+                    run.VerificationDetail = vr.Error is { Length: > 0 } error
+                        ? $"Kiểm thử chưa hoàn tất: {error}" : $"Kiểm thử chưa hoàn tất ({vr.Status}).";
                 cp.Step = "publish"; if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
             }
             if (cp.Step == "publish")
@@ -588,7 +592,23 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         List<GeneratedScenario> generated;
         if (cp.PlannedTests is null)
         {
-            (plan, generated) = await CreatePlanAsync(run, repo, reqs, scenarios, ct);
+            var env = config.GetValue("Review:GenerateTests", true)
+                ? await verification.EnvironmentAsync(repo, run.HeadSha, null, ct)
+                : (FindingVerification.State.Unavailable, new RuntimeConfig(), null);
+            if (env.State == FindingVerification.State.Pending)
+            {
+                cp.EnvironmentWaitStartedAt ??= clock.UtcNow;
+                var deadline = cp.EnvironmentWaitStartedAt.Value.AddMinutes(config.GetValue("Review:EnvironmentWaitMinutes", 20));
+                if (clock.UtcNow < deadline)
+                {
+                    run.Status = "Reviewing";
+                    run.StatusDetail = env.Reason;
+                    run.VerificationDetail = env.Reason;
+                    await db.SaveChangesAsync(ct);
+                    return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(20), "waiting_environment");
+                }
+            }
+            (plan, generated) = await CreatePlanAsync(run, repo, reqs, scenarios, env, ct);
             cp.PlannedTests = generated;
             run.PlanJson = Json.Serialize(plan);
             await db.SaveChangesAsync(ct);
@@ -648,16 +668,17 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
     }
 
     private async Task<(List<PlanItem> Plan, List<GeneratedScenario> Generated)> CreatePlanAsync(ReviewRun run, Repository repo,
-        List<Requirement> reqs, List<CheckScenario> scenarios, CancellationToken ct)
+        List<Requirement> reqs, List<CheckScenario> scenarios,
+        (FindingVerification.State State, RuntimeConfig Rc, string? Reason) env, CancellationToken ct)
     {
         // The agent may also write tests of its own and run the project on the runner (on its mock data), with the environment the
         // AI set up for the repository; without one, the setup starts now so the next review can run it.
-        var env = config.GetValue("Review:GenerateTests", true) ? await verification.EnvironmentAsync(repo, run.HeadSha, null, ct) : (FindingVerification.State.Unavailable, new RuntimeConfig(), null);
         var rc = env.Rc;
         var generate = env.State == FindingVerification.State.Ready;
         // Findings to reproduce and screens to capture make running worthwhile even when every criterion has a verdict.
         var toReproduce = generate ? FindingVerification.Reproducible(await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == run.Id).OrderBy(f => f.Code).ToListAsync(ct)) : [];
-        if (!generate && env.Reason is { } why) run.StatusDetail = $"Chưa chạy thử được: {why}";
+        if (!generate && env.Reason is { } why) run.VerificationDetail = $"Chưa chạy thử được: {why}";
+        else if (generate) run.VerificationDetail = null;
         // Nothing to choose from or write: the planner has nothing to decide.
         if ((scenarios.Count == 0 && !generate) || (!generate && reqs.All(r => r.Status != CriterionStatus.Unverified)))
         {
@@ -671,7 +692,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             ? $"\nThe project runs on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, viewports {Json.Serialize(rc.Viewports)}, " +
               $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}.\n" +
               "For each unverified criterion no scenario covers, write at most one test in generated:[{code,name,kind,...}] (6 tests at most):\n" +
-              "- kind playwright (screens): route, viewport [w,h], steps [{action:click|fill|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}] — a screenshot is always taken;\n" +
+              $"- kind playwright (screens): route, viewport [w,h], optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}], steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — a screenshot is always taken;\n" +
               "- kind http (API): method, path, body (JSON), expectStatus;\n" +
               "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
               "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." +
@@ -824,7 +845,7 @@ public static class ReviewNoise
 /// <summary>Checks the tests the agent wrote before they run: known kinds and actions, paths inside the app, limits on size and count.</summary>
 public static class GeneratedTests
 {
-    private static readonly string[] Actions = ["click", "fill", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait"];
+    private static readonly string[] Actions = ["click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait"];
     private static readonly string[] Methods = ["GET", "POST", "PUT", "PATCH", "DELETE"];
     /// <summary>Tests for criteria and findings (6) plus screenshots of touched screens (3).</summary>
     public const int Max = 9;
@@ -841,10 +862,10 @@ public static class GeneratedTests
             var mocks = (t.Mocks ?? []).Where(m => rc.Mocks.Any(x => x.Id == m.Key && x.Scenarios.Any(sc => sc.Name == m.Value))).ToDictionary();
             string? config = t.Kind switch
             {
-                "playwright" when Route(t.Route ?? rc.DefaultRoute) is { } route => Json.Serialize(new
+                "playwright" when Route(t.Route ?? rc.DefaultRoute) is { } route && (t.Role is null || rc.BrowserRoles.ContainsKey(t.Role)) => Json.Serialize(new
                 {
                     route, viewport = t.Viewport is [var w, var h] && w is >= 240 and <= 2560 && h is >= 240 and <= 2560 ? t.Viewport : [1280, 800],
-                    steps = Steps(t.Steps),
+                    steps = Steps(t.Steps), role = t.Role,
                 }),
                 "http" when Methods.Contains((t.Method ?? "").ToUpperInvariant()) && Route(t.Path) is { } path => Json.Serialize(new
                 {
@@ -858,7 +879,8 @@ public static class GeneratedTests
                 _ => null,
             };
             if (config is null) continue;
-            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {name}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks));
+            var label = t.Kind == "playwright" && t.Role is { } role ? $"{name} · {role}" : name;
+            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks));
         }
         return list;
     }

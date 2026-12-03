@@ -39,7 +39,7 @@ public interface IDraftSource
 {
     Task<DraftSeed?> GetAsync(Guid solutionId, int? version, CancellationToken ct);
 }
-public sealed record DraftSeed(Guid SolutionId, string Label, int Version, Guid FindingId, string BaseSha, List<FileChange> Changes);
+public sealed record DraftSeed(Guid SolutionId, string Label, int Version, Guid FindingId, Guid PrId, Guid RepoId, string BaseSha, List<FileChange> Changes);
 
 public sealed class ArtifactService(ExecutionDbContext db, IArtifactStore store, LinkSigner signer, IClock clock)
 {
@@ -69,17 +69,53 @@ public sealed class WorkspaceBuilder(AccessDbContext access, IEnumerable<IGitHos
         var server = await access.GitServers.AsNoTracking().FirstAsync(s => s.Id == repo.GitServerId, ct);
         var host = hosts.First(h => h.Kind == server.Kind);
         var gref = new GitRepoRef(repo.Owner, repo.Name);
-        var files = new Dictionary<string, string>();
+        const long limit = 20 * 1024 * 1024;
+        var files = new WorkspaceSnapshot();
+        var utf8 = new System.Text.UTF8Encoding(false, true);
+        var tooLarge = new AppException(413, "workspace_too_large", "Repository vượt giới hạn 20 MiB của workspace runner.");
         long total = 0;
-        foreach (var path in (await host.GetTreeAsync(server, gref, sha, ct)).Take(800))
+        if (host is GitHubHost github)
         {
-            var c = await host.GetFileAsync(server, gref, sha, path, ct);
-            if (c is null) continue;
-            total += c.Length;
-            if (total > 20 * 1024 * 1024) throw new AppException(413, "workspace_too_large", "Repository vượt giới hạn workspace của runner server.");
-            files[path] = c;
+            var entries = await github.GetWorkspaceTreeAsync(server, gref, sha, ct);
+            if (entries.Sum(e => e.Size) > limit) throw tooLarge;
+            foreach (var batch in entries.Chunk(8))
+            {
+                var blobs = await Task.WhenAll(batch.Select(e => github.GetWorkspaceBlobAsync(server, gref, e, ct)));
+                for (var i = 0; i < batch.Length; i++)
+                {
+                    var entry = batch[i];
+                    var bytes = blobs[i];
+                    total += bytes.Length;
+                    if (total > limit) throw tooLarge;
+                    try { files.Add(entry.Path, utf8.GetString(bytes)); }
+                    catch (System.Text.DecoderFallbackException) { files.BinaryFiles.Add(entry.Path, bytes); }
+                    if (entry.Executable) files.ExecutableFiles.Add(entry.Path);
+                }
+            }
         }
-        foreach (var ch in changes ?? []) { if (ch.After is null) files.Remove(ch.Path); else files[ch.Path] = ch.After; }
+        else
+        {
+            foreach (var path in await host.GetTreeAsync(server, gref, sha, ct))
+            {
+                var content = await host.GetFileAsync(server, gref, sha, path, ct)
+                    ?? throw new InvalidOperationException($"Không tải được tệp {path} tại commit đã chọn.");
+                total += utf8.GetByteCount(content);
+                if (total > limit) throw tooLarge;
+                files.Add(path, content);
+            }
+        }
+        foreach (var change in changes ?? [])
+        {
+            files.BinaryFiles.Remove(change.Path);
+            if (change.After is null)
+            {
+                files.Remove(change.Path);
+                files.ExecutableFiles.Remove(change.Path);
+            }
+            else files[change.Path] = change.After;
+        }
+        if (files.Values.Sum(c => (long)utf8.GetByteCount(c)) + files.BinaryFiles.Values.Sum(c => (long)c.Length) > limit)
+            throw tooLarge;
         return files;
     }
 }
@@ -105,7 +141,11 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                 {
                     var viewport = viewportOverride ?? (cfg.TryGetValue("viewport", out var vp) ? System.Text.Json.JsonSerializer.Deserialize<int[]>(vp.GetRawText()) : null) ?? [1280, 800];
                     var route = routeOverride ?? (cfg.TryGetValue("route", out var r) ? r.GetString() : null) ?? rc.DefaultRoute;
-                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, true), ct);
+                    BrowserRole? role = null;
+                    if (cfg.TryGetValue("role", out var roleValue) && roleValue.GetString() is { Length: > 0 } roleName &&
+                        !rc.BrowserRoles.TryGetValue(roleName, out role))
+                        throw new InvalidOperationException($"Chưa cấu hình tài khoản thử nghiệm cho vai trò {roleName}.");
+                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, true, role), ct);
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
                     var n = 0;
@@ -189,40 +229,62 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
 }
 
+public sealed record RunSnapshot(RuntimeConfig Profile, List<CheckScenario> Scenarios);
+
 public sealed class RunService(ExecutionDbContext db, ProjectsDbContext projects, JobQueue jobs, IClock clock)
 {
     /// <summary>
     /// Creates a verification run. Review-driven runs are idempotent per review run (a replayed job reuses the run);
     /// user-initiated runs pass no key and always get a fresh run.
     /// </summary>
+    public async Task<RunSnapshot> SnapshotAsync(Guid repoId, IEnumerable<Guid> required, CancellationToken ct)
+    {
+        var ids = required.ToList();
+        var scenarios = await projects.Scenarios.AsNoTracking()
+            .Where(s => s.RepoId == repoId && s.Enabled && ids.Contains(s.Id)).OrderBy(s => s.Id).ToListAsync(ct);
+        if (scenarios.Count != ids.Count) throw AppException.Conflict("scenarios_changed", "Danh sách kịch bản đã thay đổi.");
+        var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId && r.Enabled, ct);
+        var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+        rc.ResolvedSecrets = [];
+        return new RunSnapshot(rc, scenarios);
+    }
+
     public async Task<Run> CreateAsync(Repository repo, PullRequest? pr, string sha, string version, IEnumerable<Guid> scenarioIds, string triggeredBy,
-        Guid? reviewRunId, Guid? solutionId, int? draftVersion, CancellationToken ct, string? idempotencyKey = null, IReadOnlyList<GeneratedScenario>? generated = null)
+        Guid? reviewRunId, Guid? solutionId, int? draftVersion, CancellationToken ct, string? idempotencyKey = null, IReadOnlyList<GeneratedScenario>? generated = null, RunSnapshot? snapshot = null, string? groupKey = null)
     {
         var ids = scenarioIds.Concat((generated ?? []).Select(g => g.Id)).ToList();
         var key = idempotencyKey ?? (reviewRunId is { } rr ? $"run:review:{rr}:{string.Join(',', ids.OrderBy(x => x))}" : $"run:{Guid.NewGuid()}");
         var run = new Run
         {
             Id = Guid.NewGuid(), OrgId = repo.OrgId, RepoId = repo.Id, PrId = pr?.Id, PrNumber = pr?.Number, HeadSha = sha, VersionLabel = version,
-            ScenarioIdsJson = Json.Serialize(ids), GeneratedJson = Json.Serialize(generated ?? []), TriggeredBy = triggeredBy, ReviewRunId = reviewRunId, SolutionId = solutionId, DraftVersion = draftVersion, CreatedAt = clock.UtcNow,
+            SnapshotJson = snapshot is null ? null : Json.Serialize(snapshot), ScenarioIdsJson = Json.Serialize(ids), GeneratedJson = Json.Serialize(generated ?? []), TriggeredBy = triggeredBy, ReviewRunId = reviewRunId, SolutionId = solutionId, DraftVersion = draftVersion, CreatedAt = clock.UtcNow,
         };
-        var (job, created) = await jobs.EnqueueAsync(repo.OrgId, "run.verify", new RunPayload { RunId = run.Id }, Hashing.Sha256Hex(key), pr is null ? null : $"pr:{pr.Id}", ct: ct);
+        var (job, created) = await jobs.EnqueueAsync(repo.OrgId, "run.verify", new RunPayload { RunId = run.Id }, Hashing.Sha256Hex(key), groupKey ?? (pr is null ? null : $"pr:{pr.Id}"), ct: ct);
         if (!created)
         {
             var existing = await db.Runs.FirstOrDefaultAsync(r => r.JobId == job.Id, ct);
             if (existing is not null) return existing;
+            run.Id = Json.Deserialize(job.PayloadJson, new RunPayload()).RunId;
         }
         run.JobId = job.Id;
         db.Runs.Add(run);
-        await db.SaveChangesAsync(ct);
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException)
+        {
+            db.Entry(run).State = EntityState.Detached;
+            var existing = await db.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == run.Id && r.JobId == job.Id, ct);
+            if (existing is null) throw;
+            return existing;
+        }
         return run;
     }
 }
 
 public sealed class RunPayload { public Guid RunId { get; set; } }
-public sealed class RunCheckpoint { public List<ScenarioResult> Done { get; set; } = []; }
+public sealed class RunCheckpoint { public string? ProfileHash { get; set; } public List<ScenarioResult> Done { get; set; } = []; }
 
-public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxBooter booter, RunboxEnvRunner envRunner,
-    IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs) : IJobHandler
+public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxEnvRunner envRunner,
+    IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs, JobQueue jobs) : IJobHandler
 {
     public string Kind => "run.verify";
 
@@ -234,11 +296,12 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         if (ctx.Job.CancelRequested) { run.Status = "Cancelled"; await db.SaveChangesAsync(ct); return new JobOutcome.Cancelled(); }
         var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == run.RepoId, ct);
         var ids = Json.Deserialize(run.ScenarioIdsJson, new List<Guid>());
-        var scenarios = await projects.Scenarios.AsNoTracking().Where(s => ids.Contains(s.Id)).ToListAsync(ct);
+        var snapshot = Json.Deserialize<RunSnapshot?>(run.SnapshotJson, null);
+        var scenarios = snapshot?.Scenarios ?? await projects.Scenarios.AsNoTracking().Where(s => s.RepoId == repo.Id && s.Enabled && ids.Contains(s.Id)).ToListAsync(ct);
         var generated = Json.Deserialize(run.GeneratedJson, new List<GeneratedScenario>());
         scenarios.AddRange(generated.Select(g => g.ToScenario(run.RepoId)));
-        var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id, ct);
-        var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+        var profile = snapshot is null ? await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id && r.Enabled, ct) : null;
+        var rc = snapshot?.Profile ?? Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
         var cp = ctx.Checkpoint<RunCheckpoint>();
         run.Status = "Preparing"; run.StartedAt ??= clock.UtcNow; run.RunnerId = runner.Id;
         await db.SaveChangesAsync(ct);
@@ -246,24 +309,37 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         var started = Stopwatch.StartNew();
         try
         {
+            if (ids.Count == 0 || ids.Count != scenarios.Count || !ids.ToHashSet().SetEquals(scenarios.Select(s => s.Id)))
+                throw new InvalidOperationException("Danh sách kịch bản trống hoặc có kịch bản không còn khả dụng.");
             List<FileChange>? changes = null;
             if (run.SolutionId is { } sid)
             {
                 var seed = await drafts.First().GetAsync(sid, run.DraftVersion, ct);
-                changes = seed?.Changes;
+                if (seed is null || seed.RepoId != run.RepoId || seed.PrId != run.PrId || seed.BaseSha != run.HeadSha)
+                    throw new InvalidOperationException("Không tìm thấy bản sửa cần kiểm thử tại commit này.");
+                changes = seed.Changes;
             }
             var files = await builder.FilesAsync(repo, run.HeadSha, changes, ct);
             ws = $"run-{run.Id:N}";
-            await runner.PrepareAsync(ws, files, ct);
+            await runner.PrepareAsync(ws, files, rc, ct, waitForVm: false);
             await Log(run.Id, "system", "info", "", $"Workspace sẵn sàng tại commit {run.HeadSha[..Math.Min(7, run.HeadSha.Length)]} · phiên bản {run.VersionLabel}", ct);
             run.Status = "Running";
             await db.SaveChangesAsync(ct);
             if (scenarios.Any(ScenarioExecutor.NeedsApp))
             {
                 // Same start as Runbox: mocks, cached dependency install, build, start, readiness from the repository's environment profile.
-                var boot = await booter.BootAsync(ws, envRunner.WithSecrets(rc), (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None), ct);
-                if (!boot.Ok) throw new InvalidOperationException(boot.Message);
+                var boot = await envRunner.RunAsync(repo, ws, rc, files, null,
+                    (type, payload) => Log(run.Id, "system", "info", type, Json.Serialize(payload), CancellationToken.None),
+                    (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None),
+                    maxRepairs: 2, ct, sessionDraft: true);
+                if (!boot.Ok) throw new InvalidOperationException(boot.Diagnosis?.Summary ?? boot.Last.Message);
+                rc = boot.Config;
             }
+            var profileHash = Hashing.Sha256Hex(Json.Serialize(rc.With(c => c.ResolvedSecrets = [])));
+            if (cp.ProfileHash is not null && cp.ProfileHash != profileHash)
+                throw new InvalidOperationException("Môi trường đã thay đổi kể từ lần chạy trước.");
+            cp.ProfileHash = profileHash;
+            run.EffectiveProfileHash = profileHash;
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {
                 ct.ThrowIfCancellationRequested();
@@ -276,6 +352,10 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 if (mocks is { Count: > 0 } && rc.Mocks.Count > 0) await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
                 if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
             }
+            if (cp.Done.Count != ids.Count || !ids.ToHashSet().SetEquals(cp.Done.Select(d => d.ScenarioId)))
+                throw new InvalidOperationException("Lượt chạy chưa có đủ kết quả cho các kịch bản đã yêu cầu.");
+            ct.ThrowIfCancellationRequested();
+            run.Error = null;
             run.ResultsJson = Json.Serialize(cp.Done);
             run.Status = cp.Done.Any(d => d.Status == "error") ? "Error" : cp.Done.All(d => d.Status == "passed") ? "Passed" : "Failed";
             run.EndedAt = clock.UtcNow;
@@ -284,19 +364,35 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             foreach (var l in listeners) await l.OnRunCompletedAsync(run, CancellationToken.None);
             return new JobOutcome.Done(new { run.Status });
         }
+        catch (RunnerBusyException)
+        {
+            ws = ""; // The busy VM never reserved or prepared this workspace.
+            run.Status = "Queued";
+            await db.SaveChangesAsync(ct);
+            return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(15), "waiting_vm_runner");
+        }
         catch (OperationCanceledException)
         {
-            run.Status = ctx.Job.CancelRequested ? "Cancelled" : "Interrupted"; run.EndedAt = clock.UtcNow;
-            await db.SaveChangesAsync(CancellationToken.None);
+            if ((await jobs.GetAsync(ctx.Job.Id, CancellationToken.None))?.CancelRequested == true)
+            {
+                run.Status = "Cancelled"; run.EndedAt = clock.UtcNow;
+                await db.SaveChangesAsync(CancellationToken.None);
+                foreach (var listener in listeners) await listener.OnRunCompletedAsync(run, CancellationToken.None);
+            }
             throw;
         }
         catch (Exception ex)
         {
             log.LogWarning(ex, "Run {Id} interrupted", run.Id);
-            run.Status = "Interrupted"; run.Error = ex.Message; run.ResultsJson = Json.Serialize(cp.Done);
+            var retry = ctx.Job.Attempt < ctx.Job.MaxAttempts && ex is RunnerUnavailableException or HttpRequestException or WorkspaceGoneException;
+            run.Status = retry ? "Interrupted" : "Error";
+            run.Error = ex.Message; run.ResultsJson = Json.Serialize(cp.Done);
+            if (!retry) run.EndedAt = clock.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
             await Log(run.Id, "system", "error", "", $"Lượt chạy gián đoạn: {ex.Message}", CancellationToken.None);
-            return new JobOutcome.Retry(ex.Message);
+            if (retry) return new JobOutcome.Retry(ex.Message);
+            foreach (var listener in listeners) await listener.OnRunCompletedAsync(run, CancellationToken.None);
+            return new JobOutcome.Fail(ex.Message);
         }
         finally
         {

@@ -29,7 +29,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var m => m,
     };
     /// <summary>Isolation actually applied: <c>linux</c>, <c>linux-uid</c> or <c>none</c>.</summary>
-    public string Isolation => Sandboxed ? Mode : "none";
+    public string Isolation => Sandboxed && (Mode != "linux" || NetNsAvailable.Value) ? Mode : "none";
     private bool Sandboxed => Mode is "linux" or "linux-uid" && OperatingSystem.IsLinux() && Environment.UserName == "root";
     private static readonly Lazy<bool> NetNsAvailable = new(() =>
     {
@@ -114,13 +114,45 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
 
     public IReadOnlyDictionary<string, DateTime> LastUsed => _touched;
 
+    public RunnerDiskCapacity DiskCapacity()
+    {
+        var root = Path.TrimEndingDirectorySeparator(Root);
+        var disk = DriveInfo.GetDrives().Where(d => d.IsReady &&
+            (root == d.RootDirectory.FullName || root.StartsWith(Path.EndsInDirectorySeparator(d.RootDirectory.FullName)
+                ? d.RootDirectory.FullName : d.RootDirectory.FullName + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+            .OrderByDescending(d => d.RootDirectory.FullName.Length).First();
+        return new RunnerDiskCapacity(disk.TotalSize, disk.AvailableFreeSpace);
+    }
+
     public async Task PrepareAsync(string id, IReadOnlyDictionary<string, string> files, CancellationToken ct)
     {
         await DestroyAsync(id, ct);
         var dir = Dir(id);
         Directory.CreateDirectory(Path.Combine(dir, ".prq"));
         _touched[id] = DateTime.UtcNow;
+        if (files is WorkspaceSnapshot snapshot)
+        {
+            foreach (var (path, bytes) in snapshot.BinaryFiles)
+            {
+                var safe = Workspaces.SafeRelative(path);
+                if (files.ContainsKey(path)) throw new ArgumentException($"Duplicate workspace file: {safe}");
+                if (OperatingSystem.IsLinux()) await WorkspaceFiles.WriteBytesAsync(dir, safe, bytes, ct);
+                else
+                {
+                    var target = FileIn(dir, safe);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    await File.WriteAllBytesAsync(target, bytes, ct);
+                }
+            }
+        }
         await WriteFilesAsync(id, files.Select(kv => (kv.Key, (string?)kv.Value)), ct);
+        if (OperatingSystem.IsLinux() && files is WorkspaceSnapshot executable)
+            foreach (var path in executable.ExecutableFiles)
+            {
+                if (!files.ContainsKey(path) && !executable.BinaryFiles.ContainsKey(path))
+                    throw new ArgumentException("Executable path is missing from the workspace.");
+                WorkspaceFiles.SetExecutable(dir, Workspaces.SafeRelative(path));
+            }
     }
 
     public async Task WriteFilesAsync(string id, IEnumerable<(string Path, string? Content)> files, CancellationToken ct)
@@ -333,7 +365,25 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         using var client = AppClient(dir);
         while (DateTime.UtcNow < until && !ct.IsCancellationRequested)
         {
-            try { using var res = await client.GetAsync(path.TrimStart('/'), ct); if ((int)res.StatusCode < 500) return true; }
+            if (!_apps.TryGetValue(id, out var app)) return false;
+            if (app.HasExited)
+            {
+                await app.WaitForExitAsync(ct);
+                return false;
+            }
+            try
+            {
+                var target = new Uri(client.BaseAddress!, path.TrimStart('/'));
+                using var res = await client.GetAsync(target, ct);
+                if (res.IsSuccessStatusCode) return true;
+                if ((int)res.StatusCode is >= 300 and < 400 && res.Headers.Location is { } location &&
+                    Uri.TryCreate(target, location, out var next) && next.GetLeftPart(UriPartial.Authority) == target.GetLeftPart(UriPartial.Authority) &&
+                    next.PathAndQuery != target.PathAndQuery && next.AbsolutePath.TrimEnd('/') == target.AbsolutePath.TrimEnd('/') && next.Query == target.Query)
+                {
+                    using var canonical = await client.GetAsync(next, ct);
+                    if (canonical.IsSuccessStatusCode) return true;
+                }
+            }
             catch (Exception) when (!ct.IsCancellationRequested) { }
             await Task.Delay(200, ct);
         }
@@ -355,9 +405,9 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var prq = StateDirectory(id);
         Directory.CreateDirectory(prq);
         var outDir = Path.Combine(prq, "out", Guid.NewGuid().ToString("N"));
-        var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace };
+        var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace, role = req.Role };
         var confPath = Path.Combine(prq, $"scenario-{Guid.NewGuid():N}.json");
-        await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf), ct);
+        await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf, RunnerService.Json), ct);
         try
         {
             var output = await RunNodeAsync(confPath, ct);

@@ -145,6 +145,26 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         return content is null ? null : Encoding.UTF8.GetString(Convert.FromBase64String(content.Replace("\n", "")));
     }
 
+    public async Task<List<GitTreeEntry>> GetWorkspaceTreeAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct)
+    {
+        var tree = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", await Token(s, r, ct)), ct);
+        if (tree?["truncated"]?.GetValue<bool>() == true)
+            throw new InvalidOperationException("GitHub không trả về đầy đủ cây tập tin của commit.");
+        var entries = tree!["tree"]!.AsArray();
+        if (entries.Any(t => t?["mode"]?.GetValue<string>() is "120000" or "160000"))
+            throw new InvalidOperationException("Workspace runner chưa hỗ trợ symlink hoặc submodule của Git.");
+        return entries.Where(t => t!["type"]!.GetValue<string>() == "blob")
+            .Select(t => new GitTreeEntry(t!["path"]!.GetValue<string>(), t["sha"]!.GetValue<string>(), t["size"]?.GetValue<long>() ?? 0) { Executable = t["mode"]?.GetValue<string>() == "100755" }).ToList();
+    }
+
+    public async Task<byte[]> GetWorkspaceBlobAsync(GitServer s, GitRepoRef r, GitTreeEntry entry, CancellationToken ct)
+    {
+        var blob = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/blobs/{entry.Sha}", await Token(s, r, ct)), ct);
+        if (blob?["encoding"]?.GetValue<string>() != "base64" || blob["content"]?.GetValue<string>() is not { } content)
+            throw new InvalidOperationException($"Không tải được tệp {entry.Path} tại commit đã chọn.");
+        return Convert.FromBase64String(content);
+    }
+
     public async Task<List<string>> GetTreeAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", await Token(s, r, ct)), ct))!["tree"]!.AsArray()
         .Where(t => t!["type"]!.GetValue<string>() == "blob").Select(t => t!["path"]!.GetValue<string>()).ToList();
@@ -153,6 +173,12 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", await Token(s, r, ct)), ct))!["tree"]!.AsArray()
         .Where(t => t!["type"]!.GetValue<string>() == "blob")
         .Select(t => new GitTreeEntry(t!["path"]!.GetValue<string>(), t["sha"]!.GetValue<string>(), t["size"]?.GetValue<long>() ?? 0)).ToList();
+
+    public async Task<bool> CommitMessageContainsAsync(GitServer s, GitRepoRef r, string sha, string marker)
+    {
+        var commit = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/commits/{sha}", await Token(s, r, default)), default, allow404: true);
+        return commit?["message"]?.GetValue<string>().Split('\n').Any(line => line.TrimEnd('\r') == marker) == true;
+    }
 
     public async Task<string?> GetBranchHeadAsync(GitServer s, GitRepoRef r, string branch, CancellationToken ct) =>
         (await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/ref/heads/{branch}", await Token(s, r, ct)), ct, allow404: true))?["object"]?["sha"]?.GetValue<string>();
@@ -252,10 +278,16 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         return p is null ? null : new GitWriteResult(p["head"]!["sha"]!.GetValue<string>(), p["html_url"]!.GetValue<string>(), p["number"]!.GetValue<int>());
     }
 
-    public async Task<GitWriteResult> CreateDraftPullAsync(GitServer s, GitRepoRef r, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct)
+    public async Task<GitWriteResult> CreateDraftPullAsync(GitServer s, GitRepoRef r, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct, string? commitMessage = null)
     {
-        var sha = await CreateCommitObject(s, r, baseSha, changes, title, ct);
-        await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/git/refs", await Token(s, r, ct), new { @ref = $"refs/heads/{newBranch}", sha }), ct);
+        var sha = await GetBranchHeadAsync(s, r, newBranch, ct);
+        if (sha is null)
+        {
+            sha = await CreateCommitObject(s, r, baseSha, changes, commitMessage ?? title, ct);
+            await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/git/refs", await Token(s, r, ct), new { @ref = $"refs/heads/{newBranch}", sha }), ct);
+        }
+        else if (commitMessage is null || !await CommitMessageContainsAsync(s, r, sha, commitMessage.Split('\n')[^1]))
+            throw AppException.Conflict("target_branch_exists", "Nhánh đích đã tồn tại.");
         var p = await Send(Req(HttpMethod.Post, s, $"repos/{r.FullName}/pulls", await Token(s, r, ct), new { title, body, head = newBranch, @base = baseBranch, draft = true }), ct);
         return new GitWriteResult(sha, p!["html_url"]!.GetValue<string>(), p["number"]!.GetValue<int>());
     }

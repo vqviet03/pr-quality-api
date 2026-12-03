@@ -25,7 +25,7 @@ public sealed class DraftSource(FixesDbContext db) : IDraftSource
         if (s is null) return null;
         var v = version ?? s.CurrentVersion;
         var d = await db.Drafts.AsNoTracking().FirstOrDefaultAsync(x => x.SolutionId == solutionId && x.Version == v, ct);
-        return d is null ? null : new DraftSeed(s.Id, $"{s.Label}·v{d.Version}", d.Version, s.FindingId, d.BaseSha, Json.Deserialize(d.ChangesJson, new List<FileChange>()));
+        return d is null ? null : new DraftSeed(s.Id, $"{s.Label}·v{d.Version}", d.Version, s.FindingId, s.PrId, s.RepoId, d.BaseSha, Json.Deserialize(d.ChangesJson, new List<FileChange>()));
     }
 }
 
@@ -220,7 +220,7 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
     /// the draft left them and the problems, and its edits become the next draft version (still against the draft's base).
     /// Null when it proposes no applicable change.
     /// </summary>
-    public async Task<Draft?> ReviseAsync(Solution s, Finding f, Repository repo, Draft draft, string instruction, string origin, CancellationToken ct)
+    public async Task<Draft?> ReviseAsync(Solution s, Finding f, Repository repo, Draft draft, string instruction, string origin, CancellationToken ct, bool save = true)
     {
         var current = Json.Deserialize(draft.ChangesJson, new List<FileChange>()).ToDictionary(c => c.Path);
         var files = current.Where(c => c.Value.After is not null).ToDictionary(c => c.Key, c => c.Value.After!);
@@ -249,7 +249,7 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
         if (!changed) return null;
         var d = AddDraft(s, draft.BaseSha, current.Values.Where(c => c.Before != c.After).ToList(), origin);
         s.ScopeJson = Json.Serialize(current.Keys);
-        await db.SaveChangesAsync(ct);
+        if (save) await db.SaveChangesAsync(ct);
         return d;
     }
 
@@ -329,7 +329,7 @@ public static class FixesEndpoints
             : d is null ? "Chưa có bản nháp."
             : check is null || check.DraftVersion != d.Version ? "Cần để agent kiểm tra bản sửa này trước (bấm Kiểm tra)."
             : check.Status == "Running" ? "Agent đang kiểm tra bản sửa."
-            : check.Status != "Passed" ? "Bản sửa chưa qua kiểm tra của agent."
+            : check.Status != "Passed" || !check.HasRuntimeEvidence ? "Bản sửa chưa qua kiểm tra của agent."
             : check.ApprovedBy is null ? "Cần duyệt kết quả kiểm tra của agent."
             : d.VerificationStatus == "running" ? "Đang chạy kiểm tra bắt buộc."
             : d.VerificationStatus == "failed" ? "Bản nháp không qua kiểm tra bắt buộc."
@@ -521,8 +521,9 @@ public static class FixesEndpoints
             if (d.BaseSha != pr.HeadSha) throw AppException.Conflict("base_changed", $"Nhánh đã có commit mới {pr.HeadSha[..7]}. Kiểm tra lại bản sửa trước.");
             var required = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == a.Repo.Id && x.Enabled && x.Required).Select(x => x.Id).ToListAsync();
             if (required.Count == 0) throw AppException.Conflict("no_required_checks", "Repository chưa có kịch bản bắt buộc để kiểm chứng bản sửa.");
-            var before = await runs.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], required, $"trước sửa {s.Label}", null, null, null, default);
-            var after = await runs.CreateAsync(a.Repo, pr, d.BaseSha, $"{s.Label}·v{d.Version}", required, $"sau sửa {s.Label}", null, s.Id, d.Version, default);
+            var snapshot = await runs.SnapshotAsync(a.Repo.Id, required, default);
+            var before = await runs.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], required, $"trước sửa {s.Label}", null, null, null, default, snapshot: snapshot);
+            var after = await runs.CreateAsync(a.Repo, pr, d.BaseSha, $"{s.Label}·v{d.Version}", required, $"sau sửa {s.Label}", null, s.Id, d.Version, default, snapshot: snapshot);
             d.BeforeRunId = before.Id; d.VerificationRunId = after.Id; d.VerificationStatus = "running";
             s.Status = "Verifying";
             await db.SaveChangesAsync();
@@ -591,7 +592,7 @@ public static class FixesEndpoints
             var texts = GitDefaults.For(s, f, pr);
             if (action == "new_branch_pr" && (texts.Branch == pr.HeadBranch || texts.Branch == pr.BaseBranch)) throw AppException.BadRequest("invalid_branch", "Nhánh mới phải khác nhánh của PR.");
             var target = action == "new_branch_pr" ? texts.Branch! : pr.HeadBranch;
-            var ap = new PublishApproval { Id = Guid.NewGuid(), SolutionId = id, RepoId = a.Repo.Id, Action = action, BaseSha = d.BaseSha, TargetBranch = target, PatchHash = d.PatchHash, DraftVersion = d.Version, TextsJson = Json.Serialize(texts), ApprovedBy = user.UserId, ApprovedAt = clock.UtcNow, ExpiresAt = clock.UtcNow.AddMinutes(30) };
+            var ap = new PublishApproval { Id = Guid.NewGuid(), SolutionId = id, RepoId = a.Repo.Id, Action = action, BaseSha = d.BaseSha, TargetBranch = target, PatchHash = d.PatchHash, DraftVersion = d.Version, CheckId = check!.Id, TextsJson = Json.Serialize(texts), ApprovedBy = user.UserId, ApprovedAt = clock.UtcNow, ExpiresAt = clock.UtcNow.AddMinutes(30) };
             db.PublishApprovals.Add(ap);
             s.Status = "ReadyToPublish";
             await db.SaveChangesAsync();
@@ -603,10 +604,13 @@ public static class FixesEndpoints
         g.MapPost("/solutions/{id:guid}/publish", async (Guid id, PublishRequest req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock, IAuditSink audit, IConfiguration config, PrQuality.Projects.Git.GitTokenResolver gitTokens) =>
         {
             var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Publish);
+            // Draft creation updates the same solution row. Hold it until the Git operation is reconciled or recorded.
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            await db.Database.ExecuteSqlInterpolatedAsync($@"SELECT 1 FROM fixes.solutions WHERE ""Id""={id} FOR UPDATE");
+            await db.Entry(s).ReloadAsync();
             var ap = await db.PublishApprovals.FirstOrDefaultAsync(x => x.Id == req.ApprovalId && x.SolutionId == id) ?? throw AppException.NotFoundOrForbidden("phê duyệt");
             var prior = await db.Operations.FirstOrDefaultAsync(o => o.ApprovalId == ap.Id);
             if (prior is { Status: "Done" }) return Ok(new { prior.Status, prior.ResultUrl, prior.ResultSha, prior.PullNumber, reused = true });
-            if (ap.InvalidatedAt is not null || ap.ExpiresAt < clock.UtcNow) throw AppException.Conflict("approval_invalid", "Phê duyệt đã hết hạn hoặc bị vô hiệu. Xác nhận lại.");
             var d = await db.Drafts.AsNoTracking().FirstAsync(x => x.SolutionId == id && x.Version == ap.DraftVersion);
             var texts = Json.Deserialize(ap.TextsJson, GitDefaults.For(s, f, pr));
             var host = auth.HostFor(a.Server);
@@ -621,35 +625,48 @@ public static class FixesEndpoints
             }
 
             // Reconcile an interrupted earlier attempt before writing again.
-            if (prior is not null)
             {
                 var found = ap.Action is "new_branch_pr" or "draft_pr" ? await host.FindPullByHeadAsync(a.Server, a.Ref, ap.TargetBranch, default) : null;
-                if (found is not null || (ap.Action is "commit" or "amend" && head != ap.BaseSha && head is not null && await CommitHasMarker(host, a, head, marker)))
+                if ((found is not null && await CommitHasMarker(host, a, found.Sha, marker)) || (ap.Action is "commit" or "amend" && head != ap.BaseSha && head is not null && await CommitHasMarker(host, a, head, marker)))
                 {
                     op.Status = "Done"; op.ResultSha = found?.Sha ?? head; op.ResultUrl = found?.Url ?? GitLinks.Commit(a.Server, a.Ref, head!); op.PullNumber = found?.PullNumber; op.CompletedAt = clock.UtcNow;
-                    ap.ConsumedAt = clock.UtcNow; s.Status = "Published";
+                    ap.ConsumedAt = clock.UtcNow;
+                    if (s.CurrentVersion == ap.DraftVersion) s.Status = "Published";
                     await db.SaveChangesAsync();
+                    await transaction.CommitAsync();
                     return Ok(new { op.Status, op.ResultUrl, op.ResultSha, op.PullNumber, reconciled = true });
                 }
             }
+            if (ap.InvalidatedAt is not null || ap.ExpiresAt < clock.UtcNow) throw AppException.Conflict("approval_invalid", "Phê duyệt đã hết hạn hoặc bị vô hiệu. Xác nhận lại.");
+            var currentCheck = await db.Checks.AsNoTracking().Where(x => x.SolutionId == id).OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync();
+            if (s.CurrentVersion != ap.DraftVersion || currentCheck?.DraftVersion != ap.DraftVersion ||
+                currentCheck.Status != "Passed" || !currentCheck.HasRuntimeEvidence || currentCheck.Id != ap.CheckId || currentCheck.ApprovedAt is null || currentCheck.ApprovedAt > ap.ApprovedAt)
+                throw AppException.Conflict("approval_stale", "Phải kiểm tra và phê duyệt bản sửa hiện tại trước khi ghi Git.");
             if (head != ap.BaseSha || pr.HeadSha != ap.BaseSha)
             {
                 ap.InvalidatedAt = clock.UtcNow; ap.InvalidReason = "base_changed"; s.Status = "NeedsRecheck"; op.Status = "Failed"; op.Error = "Nhánh đã đổi commit";
                 await db.SaveChangesAsync();
+                await transaction.CommitAsync();
                 await audit.WriteAsync("fix.publish_blocked", "solution", id.ToString(), new { reason = "base_changed", expected = ap.BaseSha, actual = head }, a.Repo.Id);
                 throw AppException.Conflict("base_changed", "Nhánh đã có commit mới. Bản nháp được giữ lại; cần kiểm tra lại trước khi ghi Git.");
             }
             if (d.PatchHash != ap.PatchHash) throw AppException.Conflict("patch_mismatch", "Bản nháp không khớp phê duyệt.");
+            var option = (await PublishOptions(s, d, currentCheck, pr, a, auth, config, projects))
+                .Select(o => Json.Deserialize(Json.Serialize(o), new Dictionary<string, System.Text.Json.JsonElement>()))
+                .FirstOrDefault(o => o["action"].GetString() == (ap.Action == "draft_pr" ? "new_branch_pr" : ap.Action));
+            if (option is null || !option["available"].GetBoolean())
+                throw AppException.Conflict("action_locked", "Điều kiện ghi Git đã thay đổi. Kiểm tra lại bản sửa.");
             var changes = Json.Deserialize(d.ChangesJson, new List<FileChange>());
             // The marker trailer lets an interrupted write be reconciled without writing twice.
             var message = $"{texts.CommitMessage}\n\n{marker}";
+            var committed = false;
             try
             {
                 GitWriteResult result = ap.Action switch
                 {
                     "commit" => await host.CommitAsync(a.Server, a.Ref, pr.HeadBranch, ap.BaseSha, changes, message, false, default),
                     "amend" => config.GetValue("Fixes:AllowHistoryRewrite", false) ? await host.CommitAsync(a.Server, a.Ref, pr.HeadBranch, ap.BaseSha, changes, message, true, default) : throw AppException.Conflict("action_locked", "Không cho phép cập nhật lịch sử."),
-                    _ => await host.CreateDraftPullAsync(a.Server, a.Ref, pr.HeadBranch, ap.BaseSha, ap.TargetBranch, changes, texts.PrTitle!, $"{texts.PrBody}\n\n<!-- {marker} -->", default),
+                    _ => await host.CreateDraftPullAsync(a.Server, a.Ref, pr.HeadBranch, ap.BaseSha, ap.TargetBranch, changes, texts.PrTitle!, $"{texts.PrBody}\n\n<!-- {marker} -->", default, commitMessage: message),
                 };
                 op.Status = "Done"; op.ResultSha = result.Sha; op.ResultUrl = result.Url; op.PullNumber = result.PullNumber; op.CompletedAt = clock.UtcNow;
                 ap.ConsumedAt = clock.UtcNow; s.Status = "Published";
@@ -657,6 +674,9 @@ public static class FixesEndpoints
                 finding.Status = "fixing";
                 await review.SaveChangesAsync();
                 await db.SaveChangesAsync();
+                await transaction.CommitAsync();
+                committed = true;
+                await transaction.DisposeAsync();
                 await AddEventAsync(db, id, user, ap.Action == "commit" || ap.Action == "amend" ? $"đã ghi commit vào nhánh {pr.HeadBranch}" : $"đã tạo nhánh {ap.TargetBranch} và PR #{result.PullNumber}", clock);
                 await audit.WriteAsync("git.write", "solution", id.ToString(), new { ap.Action, op.ResultSha, op.ResultUrl, approval = ap.Id, ap.PatchHash, ap.BaseSha, gitUser = gitTokens.Last?.Login, tokenOf = gitTokens.Last?.Source }, a.Repo.Id);
                 return Ok(new { op.Status, op.ResultUrl, op.ResultSha, op.PullNumber });
@@ -665,12 +685,14 @@ public static class FixesEndpoints
             {
                 ap.InvalidatedAt = clock.UtcNow; ap.InvalidReason = "base_changed"; s.Status = "NeedsRecheck"; op.Status = "Failed"; op.Error = ex.Message;
                 await db.SaveChangesAsync();
+                await transaction.CommitAsync();
                 throw AppException.Conflict("base_changed", "Nhánh đã có commit mới. Bản nháp được giữ lại; cần kiểm tra lại.");
             }
-            catch (Exception ex) when (ex is not AppException)
+            catch (Exception ex) when (!committed && ex is not AppException)
             {
                 op.Error = ex.Message; // stays Pending → next attempt reconciles first
                 await db.SaveChangesAsync();
+                await transaction.CommitAsync();
                 throw new AppException(502, "git_write_interrupted", "Gửi tới Git bị gián đoạn. Thử lại sẽ đối soát trước để tránh ghi trùng.");
             }
         });
@@ -678,9 +700,12 @@ public static class FixesEndpoints
 
     private static async Task<bool> CommitHasMarker(IGitHost host, RepoAccess a, string sha, string marker)
     {
-        // Fake/GitHub: compare tree content is costly; rely on commit message via file probe is not available generically → treat moved head as unknown.
-        await Task.CompletedTask;
-        return host is FakeGitHost fake && await fake.CommitMessageContainsAsync(sha, marker);
+        return host switch
+        {
+            GitHubHost github => await github.CommitMessageContainsAsync(a.Server, a.Ref, sha, marker),
+            FakeGitHost fake => await fake.CommitMessageContainsAsync(sha, marker),
+            _ => false,
+        };
     }
 }
 
@@ -707,7 +732,11 @@ public sealed class FixRunListener(FixesDbContext db, ExecutionDbContext executi
         var s = await db.Solutions.FirstAsync(x => x.Id == d.SolutionId, ct);
         var finding = await review.Findings.AsNoTracking().FirstAsync(x => x.Id == s.FindingId, ct);
         var staticFinding = finding.Category != "functional";
-        var passed = after.Status != "Error" && regressions.Count == 0 && (improved.Count > 0 || staticFinding);
+        var expected = Json.Deserialize(before.ScenarioIdsJson, new List<Guid>()).ToHashSet();
+        var complete = expected.Count > 0 && expected.SetEquals(Json.Deserialize(after.ScenarioIdsJson, new List<Guid>())) &&
+            expected.SetEquals(b.Keys) && expected.SetEquals(a.Select(x => x.ScenarioId));
+        var comparable = before.EffectiveProfileHash is not null && before.EffectiveProfileHash == after.EffectiveProfileHash;
+        var passed = complete && comparable && before.Status is ("Passed" or "Failed") && after.Status is ("Passed" or "Failed") && regressions.Count == 0 && (improved.Count > 0 || staticFinding);
         d.VerificationStatus = passed ? "passed" : "failed";
         d.VerificationSummaryJson = Json.Serialize(new { regressions, improved, stillFailing, staticFinding });
         // During or after the agent's check the solution shows the check's state; the draft still records the required verification.

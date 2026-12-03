@@ -90,14 +90,15 @@ public static class RunboxEnvEndpoints
 {
     private static object Ok(object? data) => new { data };
 
-    private static object Describe(RunboxEnvironment env, RuntimeProfile? profile)
+    private static object Describe(RunboxEnvironment env, RuntimeProfile? profile, bool canConfigure)
     {
         var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
         return new
         {
             env.Status, env.Version, env.UpdatedAt, env.SetupStartedAt, configured = RunboxProfiles.IsConfigured(profile?.ConfigJson),
             history = JsonNode.Parse(env.HistoryJson), log = env.LogText, codeError = env.CodeErrorJson is null ? null : JsonNode.Parse(env.CodeErrorJson),
-            profile = RunboxProfiles.Public(rc),
+            browserRoleNames = rc.BrowserRoles.Keys.Order(),
+            profile = RunboxProfiles.Public(rc).With(c => { if (!canConfigure) c.BrowserRoles = []; }),
         };
     }
 
@@ -109,7 +110,7 @@ public static class RunboxEnvEndpoints
         {
             var a = await auth.RequireAsync(repoId, RepoAction.Read);
             var env = await envs.GetAsync(a.Repo, ct);
-            return Ok(Describe(env, await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId, ct)));
+            return Ok(Describe(env, await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId, ct), a.Actions().Contains("configure")));
         });
 
         // Set up (or redo) the environment with the agent: analyse the repository, then a trial run in a scratch workspace.
@@ -125,7 +126,7 @@ public static class RunboxEnvEndpoints
             if (env.Status == "setting_up" && env.SetupStartedAt > clock.UtcNow.AddMinutes(-30)) throw AppException.Conflict("setup_running", "Môi trường đang được thiết lập, đợi lần này xong.");
             env.Status = "setting_up"; env.SetupStartedAt = clock.UtcNow;
             await db.SaveChangesAsync(ct);
-            await jobs.EnqueueAsync(a.Repo.OrgId, RunboxSetupHandler.JobKind, new { RepoId = repoId, RequestedBy = user.UserId, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repoId}:{Guid.NewGuid():N}", null, null, 1, ct);
+            await jobs.EnqueueAsync(a.Repo.OrgId, RunboxSetupHandler.JobKind, new { RepoId = repoId, RequestedBy = user.UserId, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repoId}:{Guid.NewGuid():N}", null, null, 3, ct);
             await audit.WriteAsync("runbox.env_setup", "repository", repoId.ToString(), null, repoId);
             return Ok(new { status = env.Status });
         });
@@ -138,12 +139,14 @@ public static class RunboxEnvEndpoints
             RuntimeConfig rc;
             try { rc = RunboxProfiles.FromJson(req.Profile, new RuntimeConfig()); }
             catch (Exception ex) when (ex is JsonException or ArgumentException) { throw AppException.BadRequest("invalid_profile", "Hồ sơ không hợp lệ: " + ex.Message); }
+            if (rc.SecretEnv.Values.Any(reference => !RunboxEnvRunner.IsRepositorySecret(repoId, reference)))
+                throw AppException.BadRequest("invalid_runner_secret", "Chỉ dùng secret thử nghiệm có tên runbox-{mã repository không có dấu gạch}-{tên}.");
             await envs.SaveProfileAsync(repoId, rc, ct);
             var version = await envs.BumpVersionAsync(repoId, ct);
             await envs.RecordAsync(repoId, "manual", true, "profile", $"Sửa hồ sơ bằng tay (v{version})", null, user.UserId, "ready", null, null, ct);
             await audit.WriteAsync("runbox.env_updated", "repository", repoId.ToString(), new { version, rc.StartCommand, mocks = rc.Mocks.Count }, repoId);
             var env = await envs.GetAsync(a.Repo, ct);
-            return Ok(Describe(env, await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId, ct)));
+            return Ok(Describe(env, await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId, ct), a.Actions().Contains("configure")));
         });
     }
 

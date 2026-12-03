@@ -11,4 +11,7 @@
     <EmbeddedResource Include="Migrations/*.sql" />
     <Using Include="PrQuality.Runner" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PrQuality.Tests" />
+  </ItemGroup>
 </Project>

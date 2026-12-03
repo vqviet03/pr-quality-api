@@ -513,7 +513,7 @@ public static class ReviewEndpoints
     public static object RunDto(ReviewRun r, PullRequest pr) => new
     {
         r.Id, r.Status, r.StatusDetail, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
-        r.VerificationRunId, r.ReusedFromRunId, r.DiffFilesTotal, r.DiffFilesLoaded, stale = r.IsStale(pr), currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
+        r.VerificationRunId, r.VerificationDetail, r.ReusedFromRunId, r.DiffFilesTotal, r.DiffFilesLoaded, stale = r.IsStale(pr), currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
         agentRuns = Json.Deserialize(r.AgentRunsJson, new List<Guid>()),
         security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null),
         securityChecklist = SecurityChecklist.All.Select(c => new { c.Id, c.Name, c.Cwe }),

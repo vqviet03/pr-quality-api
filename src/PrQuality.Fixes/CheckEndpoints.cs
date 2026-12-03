@@ -54,7 +54,7 @@ public static class SolutionCheckEndpoints
             db.Checks.Add(check);
             s.Status = "Checking";
             await db.SaveChangesAsync();
-            await jobs.EnqueueAsync(s.OrgId, SolutionCheckHandler.JobKind, new SolutionCheckPayload { CheckId = check.Id }, $"{SolutionCheckHandler.JobKind}:{check.Id}", $"fix:{id}", maxAttempts: 3);
+            await jobs.EnqueueAsync(s.OrgId, SolutionCheckHandler.JobKind, new SolutionCheckPayload { CheckId = check.Id }, $"{SolutionCheckHandler.JobKind}:{check.Id}", $"fix-check:{check.Id}", maxAttempts: 3);
             await FixesEndpoints.AddEventAsync(db, id, user, $"đã cho agent kiểm tra bản sửa v{d.Version}", clock);
             await audit.WriteAsync("fix.check_started", "solution", id.ToString(), new { check.Id, d.Version }, a.Repo.Id);
             return Results.Json(new { data = new { check.Id, check.Status } }, statusCode: StatusCodes.Status202Accepted);
@@ -103,8 +103,8 @@ public static class SolutionCheckEndpoints
             {
                 check = new
                 {
-                    check.Id, check.Status, check.Stage, check.Round, maxRounds = SolutionCheck.MaxRounds, check.DraftVersion, check.Summary, check.EnvNote, check.BeforeRunId, check.AfterRunId,
-                    check.CreatedAt, check.UpdatedAt, check.CompletedAt, approved = approver is null ? null : new { name = approver, at = check.ApprovedAt, byTrust = check.ApprovedByTrust },
+                    check.Id, Status = check.Status == "Passed" && !check.HasRuntimeEvidence ? "Unverified" : check.Status, check.Stage, check.Round, maxRounds = SolutionCheck.MaxRounds, check.DraftVersion, check.Summary, check.EnvNote, check.BeforeRunId, check.AfterRunId,
+                    check.CreatedAt, check.UpdatedAt, check.CompletedAt, approved = approver is null || !check.HasRuntimeEvidence ? null : new { name = approver, at = check.ApprovedAt, byTrust = check.ApprovedByTrust },
                     impacts = impacts.Select(i => new { i.Id, i.Kind, i.Target, i.Why, i.Status, i.Note, before = Ev(i.Before), after = Ev(i.After), replay = Replay(i.Id) }),
                     log = Json.Deserialize(check.LogJson, new List<CheckLogEntry>()),
                     latent = check.LatentJson is null ? null : Json.Deserialize(check.LatentJson, new LatentReview("", [])),
@@ -113,7 +113,7 @@ public static class SolutionCheckEndpoints
             });
         });
 
-        g.MapPost("/solutions/{id:guid}/check/stop", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock) =>
+        g.MapPost("/solutions/{id:guid}/check/stop", async (Guid id, FixesDbContext db, JobQueue jobs, JobsDbContext jobsDb, ExecutionDbContext execution, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock) =>
         {
             var (s, _, _, _) = await Load(id, db, review, projects, auth, RepoAction.Operate);
             var check = await db.Checks.FirstOrDefaultAsync(x => x.SolutionId == id && x.Status == "Running") ?? throw AppException.Conflict("not_running", "Không có lượt kiểm tra nào đang chạy.");
@@ -121,6 +121,21 @@ public static class SolutionCheckEndpoints
             SolutionCheckHandler.Step(check, "stop", $"{user.DisplayName} đã dừng kiểm tra.", "Đã dừng kiểm tra theo yêu cầu.");
             s.Status = "Drafted";
             await db.SaveChangesAsync();
+            await jobs.CancelGroupAsync($"fix-check:{check.Id}", null, CancellationToken.None);
+            var checkKey = $"{SolutionCheckHandler.JobKind}:{check.Id}";
+            var checkJob = await jobsDb.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.OrgId == s.OrgId && j.IdempotencyKey == checkKey);
+            if (checkJob is not null) await jobs.RequestCancellationAsync(checkJob.Id, CancellationToken.None);
+            var stoppedRuns = await execution.Runs.Where(r => r.Id == check.BeforeRunId || r.Id == check.AfterRunId).ToListAsync();
+            foreach (var item in stoppedRuns.Where(item => item.JobId.HasValue))
+            {
+                await jobs.RequestCancellationAsync(item.JobId!.Value, CancellationToken.None);
+                if ((await jobs.GetAsync(item.JobId.Value, CancellationToken.None))?.Status == JobStatus.Cancelled)
+                {
+                    item.Status = "Cancelled";
+                    item.EndedAt ??= clock.UtcNow;
+                }
+            }
+            await execution.SaveChangesAsync();
             return Ok(new { check.Status });
         });
 
@@ -129,7 +144,7 @@ public static class SolutionCheckEndpoints
         {
             var (s, _, _, a) = await Load(id, db, review, projects, auth, RepoAction.Accept);
             var check = await db.Checks.Where(x => x.SolutionId == id).OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync() ?? throw AppException.Conflict("no_check", "Chưa có lượt kiểm tra.");
-            if (check.Status != "Passed") throw AppException.Conflict("check_not_passed", "Chỉ duyệt được kết quả kiểm tra đã đạt.");
+            if (check.Status != "Passed" || !check.HasRuntimeEvidence) throw AppException.Conflict("check_not_passed", "Chỉ duyệt được kết quả kiểm tra đã đạt.");
             if (check.DraftVersion != s.CurrentVersion) throw AppException.Conflict("check_outdated", "Bản sửa đã đổi sau lượt kiểm tra này. Kiểm tra lại.");
             if (check.ApprovedBy is null)
             {

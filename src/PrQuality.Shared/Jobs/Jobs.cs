@@ -131,6 +131,11 @@ WHERE ""Id""={id} AND ""LeaseToken""={token}", ct) == 1;
 ""Status""=CASE WHEN ""Status"" IN ('Queued','Waiting') THEN 'Cancelled' ELSE ""Status"" END, ""UpdatedAt""={clock.UtcNow}
 WHERE ""GroupKey""={groupKey} AND ""Status"" IN ('Queued','Waiting','Running') AND ""IdempotencyKey"" <> {exceptIdempotencyKey ?? ""}", ct);
 
+    public Task<int> RequestCancellationAsync(Guid id, CancellationToken ct) =>
+        db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE jobs.jobs SET ""CancelRequested""=true,
+""Status""=CASE WHEN ""Status"" IN ('Queued','Waiting') THEN 'Cancelled' ELSE ""Status"" END, ""UpdatedAt""={clock.UtcNow}
+WHERE ""Id""={id} AND ""Status"" IN ('Queued','Waiting','Running')", ct);
+
     public async Task MarkCancelledAsync(Guid id, Guid token, CancellationToken ct) =>
         await db.Database.ExecuteSqlInterpolatedAsync($@"UPDATE jobs.jobs SET ""Status""='Cancelled', ""LeaseToken""=NULL, ""LeaseUntil""=NULL, ""UpdatedAt""={clock.UtcNow} WHERE ""Id""={id} AND ""LeaseToken""={token} AND ""Status""='Running'", ct);
 

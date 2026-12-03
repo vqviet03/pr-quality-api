@@ -1,0 +1,81 @@
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using PrQuality.Runner;
+
+namespace PrQuality.Tests;
+
+public sealed class RunboxRoleBrowserTests
+{
+    [Fact]
+    public async Task Role_check_authenticates_before_observing_the_page_and_keeps_evidence()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"prq-role-{Guid.NewGuid():N}");
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Root"] = root,
+            ["Runner:Sandbox"] = "none",
+        }).Build();
+        using var runner = new LocalSandboxRunner(config, NullLogger<LocalSandboxRunner>.Instance);
+        const string workspace = "role-fixture";
+        var files = new Dictionary<string, string> { ["server.js"] = """
+            const http = require('node:http');
+            http.createServer((req, res) => {
+              if (req.url === '/login') {
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.end('<form action="/signin" method="post"><input name="user"><button>Login</button></form>');
+              } else if (req.url === '/signin') {
+                res.writeHead(302, { Location: '/home', 'Set-Cookie': 'role=manager; Path=/; HttpOnly' });
+                res.end();
+              } else if (req.url === '/restricted') {
+                res.writeHead(302, { Location: '/login' });
+                res.end();
+              } else if (req.url === '/missing') {
+                res.writeHead(404);
+                res.end();
+              } else if (req.headers.cookie === 'role=manager') {
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.end('<span id="role">Manager</span><button id="export">Export</button>');
+              } else {
+                res.writeHead(302, { Location: '/login' });
+                res.end();
+              }
+            }).listen(process.env.PORT);
+            """ };
+        await runner.PrepareAsync(workspace, files, default);
+        try
+        {
+            var profile = new RuntimeConfig { StartCommand = "node server.js", ReadinessPath = "/login" };
+            await runner.StartAppAsync(workspace, profile, (_, _) => { }, default);
+            Assert.True(await runner.WaitReadyAsync(workspace, "/login", TimeSpan.FromSeconds(10), default));
+            Assert.False(await runner.WaitReadyAsync(workspace, "/missing", TimeSpan.FromMilliseconds(350), default));
+            var role = new BrowserRole("/login", JsonSerializer.SerializeToElement(new object[]
+            {
+                new { action = "fill", selector = "input", value = "fake-manager" },
+                new { action = "click", selector = "button" },
+            }), "#role", "Manager");
+            var steps = JsonSerializer.SerializeToElement(new[] { new { action = "expectText", selector = "#export", text = "Export" } });
+            var good = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role), default);
+            Assert.True(good.Result.GetProperty("status").GetString() == "passed", good.Result.GetRawText());
+            Assert.NotNull(good.Screenshot);
+            Assert.NotNull(good.Trace);
+            var replay = good.Result.GetProperty("steps").EnumerateArray().ToList();
+            Assert.False(replay.First().TryGetProperty("frame", out _));
+            Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "open" && step.TryGetProperty("frame", out _));
+            Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "expectText" &&
+                step.TryGetProperty("box", out _) && step.TryGetProperty("frame", out _));
+            var hidden = JsonSerializer.SerializeToElement(new[] { new { action = "expectHidden", selector = "#export" } });
+            var redirected = await runner.BrowseAsync(workspace, new BrowserRequest("/restricted", [800, 600], hidden, false, role), default);
+            Assert.Equal("error", redirected.Result.GetProperty("status").GetString());
+            var bad = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role with { VerifyText = "Viewer" }), default);
+            Assert.Equal("error", bad.Result.GetProperty("status").GetString());
+            Assert.Null(bad.Screenshot);
+            Assert.Null(bad.Trace);
+        }
+        finally
+        {
+            await runner.DestroyAsync(workspace, default);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+}
