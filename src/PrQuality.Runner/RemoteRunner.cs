@@ -211,6 +211,9 @@ public sealed class RemoteRunner : IRunner, IDisposable
 
     public async Task WaitHealthyAsync(CancellationToken ct)
     {
+        // Docker may briefly serve the previous container while the VM boot script pulls the replacement.
+        var isolationGrace = TimeSpan.FromSeconds(90);
+        long? firstWithoutIsolation = null;
         while (true)
         {
             try
@@ -221,9 +224,10 @@ public sealed class RemoteRunner : IRunner, IDisposable
                     using var capability = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, U("capabilities")), ct, retry: false);
                     await Ensure(capability, "", ct);
                     var body = await capability.Content.ReadFromJsonAsync<System.Text.Json.Nodes.JsonObject>(ct);
-                    if (body?["isolation"]?.GetValue<string>() != "linux")
+                    if (body?["isolation"]?.GetValue<string>() == "linux") return;
+                    firstWithoutIsolation ??= System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (System.Diagnostics.Stopwatch.GetElapsedTime(firstWithoutIsolation.Value) >= isolationGrace)
                         throw new InvalidOperationException("Runner VM must use Linux network isolation.");
-                    return;
                 }
             }
             catch (HttpRequestException) when (!ct.IsCancellationRequested) { }

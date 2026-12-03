@@ -48,6 +48,36 @@ public sealed class RunboxRecoveryTests
         Assert.Equal(1, handler.Requests);
     }
 
+    [Fact]
+    public async Task A_cold_vm_waits_for_the_isolated_runner_to_replace_an_old_container()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Remote:Url"] = "http://runner.test",
+            ["Runner:Remote:Token"] = "test-runner",
+        }).Build();
+        using var handler = new WarmingRunner();
+        using var runner = new RemoteRunner(config, NullLogger<RemoteRunner>.Instance, handler);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await runner.WaitHealthyAsync(deadline.Token);
+        Assert.Equal(2, handler.CapabilityRequests);
+    }
+
+    private sealed class WarmingRunner : HttpMessageHandler
+    {
+        public int CapabilityRequests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var json = request.RequestUri!.AbsolutePath == "/healthz" ? """{"status":"ok"}""" :
+                ++CapabilityRequests == 1 ? """{"isolation":"none"}""" : """{"isolation":"linux"}""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json"),
+            });
+        }
+    }
+
     private sealed class RateLimitedRunner : HttpMessageHandler
     {
         public int Requests { get; private set; }

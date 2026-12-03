@@ -33,7 +33,13 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     private bool Sandboxed => Mode is "linux" or "linux-uid" && OperatingSystem.IsLinux() && Environment.UserName == "root";
     private static readonly Lazy<bool> NetNsAvailable = new(() =>
     {
-        try { using var p = Process.Start(new ProcessStartInfo("unshare", ["-n", "true"]) { RedirectStandardError = true })!; p.WaitForExit(5000); return p.ExitCode == 0; }
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo("unshare", ["-n", "ip", "link", "set", "lo", "up"]) { RedirectStandardError = true })!;
+            if (p.WaitForExit(5000)) return p.ExitCode == 0;
+            p.Kill(entireProcessTree: true);
+            return false;
+        }
         catch { return false; }
     });
 
@@ -48,7 +54,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     /// PATH for sandboxed commands: system directories plus wherever the host's node/npm live
     /// (nvm, setup-node tool cache, /opt/...), since the sandbox starts from an empty environment.
     /// </summary>
-    private static readonly string SandboxPath = string.Join(':', new[] { "/usr/local/bin", "/usr/bin", "/bin" }
+    private static readonly string SandboxPath = string.Join(':', new[] { "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin" }
         .Concat(new[] { "node", "npm" }.Select(FindOnHostPath).Where(d => d is not null).Select(d => d!))
         .Append(Path.GetDirectoryName(Environment.ProcessPath ?? "/usr/bin")!)
         .Distinct());
@@ -252,15 +258,16 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             // Installing and building need the registry; everything else (the app, the terminal, scenarios) stays off the network.
             var isolateNet = Mode == "linux" && !(rc.InstallNetwork && !startApp);
             if (isolateNet && !NetNsAvailable.Value)
-                throw new InvalidOperationException("Runner:Sandbox=linux needs network namespaces (unshare -n), which this host does not allow. Use Runner:Sandbox=linux-uid.");
+                throw new InvalidOperationException("Runner:Sandbox=linux needs network namespaces (unshare -n), which this host does not allow. The runner could not bring up loopback in a private network namespace.");
             psi.FileName = isolateNet ? "unshare" : "setpriv";
             // A new network namespace starts with loopback down: bring it up (as root, before dropping privileges) so
             // TCP apps and the mock server can use 127.0.0.1 inside the sandbox. Nothing outside is reachable.
-            if (isolateNet) foreach (var a in new[] { "-n", "bash", "-c", "ip link set lo up 2>/dev/null || true; exec \"$@\"", "_" }) psi.ArgumentList.Add(a);
+            if (isolateNet) foreach (var a in new[] { "-n", "bash", "-c", "ip link set lo up && exec \"$@\"", "_" }) psi.ArgumentList.Add(a);
             // No address-space limit: V8 and WebAssembly (fetch, esbuild, SWC) reserve far more virtual memory than they use.
             // Memory is bounded by the container; CPU time by the limit below (generous for installs and hour-long dev servers).
             var cpu = startApp ? Math.Max(rc.CpuSeconds, 7200) : Math.Max(rc.CpuSeconds, rc.CommandTimeoutSeconds * 2);
-            foreach (var a in new[] { "setpriv", $"--reuid={UidFor(id)}", $"--regid={UidFor(id)}", "--clear-groups", "prlimit",
+            foreach (var a in new[] { "setpriv", $"--reuid={UidFor(id)}", $"--regid={UidFor(id)}", "--clear-groups",
+                "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "prlimit",
                 $"--cpu={cpu}", "--nproc=512", "--fsize=536870912", "--", "bash", "-c", command }.Skip(isolateNet ? 0 : 1))
                 psi.ArgumentList.Add(a);
         }
