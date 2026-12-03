@@ -10,10 +10,25 @@ repository sees it, its code and its discussion.
 2. **Accepted.** A developer with Git write access accepts the option. Only accepted options can be written to Git.
 3. **Code.** The draft's code is shown as a diff and can be edited by hand (or taken from a Runbox session). Each edit
    is a new draft version; approvals for older versions are invalidated.
-4. **Required checks.** When the repository has required scenarios, the draft must pass them (before/after comparison).
-5. **Write to Git.** Choose **new branch and PR** (a PR into the pull request's branch) or **commit to the current branch**.
-   The branch name, commit message, PR title and body are written by the AI and editable before writing. A
-   reconciliation marker is appended so an interrupted write is never done twice.
+4. **Agent check** (`POST /v1/solutions/{id}/check`, job `fix.check`). An agent checks the current draft in place of a tester:
+   - reads the change and the code around it and works out what it can affect (screens, API endpoints, commands, logic);
+   - sets up the app when the repository has no Runbox environment yet (waits up to `Fixes:EnvironmentWaitMinutes`, 20);
+     without one it judges from the code and says so;
+   - writes a test for exactly those parts, and runs them, with the repository's required scenarios, on the old code and on the fix;
+   - looks at the screenshots of changed screens before and after (only when the AI provider may receive `screenshots`);
+   - when something fails, fixes it on top of the draft (a new draft version, origin `check`) and runs again, up to 3 rounds.
+   Each step is logged with a short caption (`GET /v1/solutions/{id}/check`), shown live on the solution page.
+5. **Approve.** A person approves the passed result (`/check/approve`). Writing to Git needs an approved, passed check of
+   the current draft version (and, when the repository has required scenarios, no regression in them).
+6. **Look again, start over.** Before writing, **Look for latent problems** (`/latent`) has the agent review the fix once more.
+   **Start over with an additional fix** (`/rework`, job `fix.rework`) turns those problems (and a note) into a new draft that
+   must be accepted and checked again.
+7. **Write to Git.** Default: a pull request's fix is a **commit on that pull request**; a scan's fix a **new branch and PR**.
+   The branch name, commit message, PR title and body are written by the AI; each is shown and confirmed in turn before
+   the final confirmation. A reconciliation marker is appended so an interrupted write is never done twice.
+
+**Trust the AI** (`PUT /v1/fix-settings`, per user): the agent's passed check is approved for that user and the Git texts are
+shown at once; the final confirmation of the Git write is always asked.
 
 ## Scope and safety
 
@@ -28,7 +43,8 @@ repository sees it, its code and its discussion.
 | Action | Needs |
 |---|---|
 | Read, comment | Git read access |
-| Accept, run checks, ask for other options | Git write + `runbox.open` |
+| Accept, run the agent check, latent review, start over, ask for other options | Git write + `runbox.open` |
+| Approve the agent's result | Git write + accept |
 | Edit code | Git write + `fix.approve_scope` (edit code) |
 | Write to Git | Git write + `fix.approve_publish` |
 

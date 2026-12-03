@@ -69,7 +69,8 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
                 };
                 await SaveAsync(check);
                 if (next is not null) return next;
-                if (check.Stage == "fix") draft = await db.Drafts.FirstAsync(x => x.SolutionId == s.Id && x.Version == check.DraftVersion, ct);
+                // The agent's fix made a new draft version: the next stages work on it.
+                if (draft.Version != check.DraftVersion) draft = await db.Drafts.FirstAsync(x => x.SolutionId == s.Id && x.Version == check.DraftVersion, ct);
             }
             return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(1), "continue");
         }
@@ -151,15 +152,22 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
             var codes = Json.Deserialize(check.ImpactsJson, new List<CheckImpact>()).Select(i => i.Id).ToHashSet();
             var generated = GeneratedTests.Clean(tests, codes, rc);
             if (generated.Count == 0) { Step(check, "plan", "Các kịch bản không hợp lệ để chạy; kết luận dựa trên code.", "Tôi sẽ kết luận dựa trên code."); check.Stage = "judge"; return null; }
+            // The repository's required scenarios run too, so this check also counts as the required verification of the draft.
+            var required = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == repo.Id && x.Enabled && x.Required).Select(x => x.Id).ToListAsync(ct);
             if (check.BeforeRunId is null)
             {
                 // Same tests (new ids) on the old code, to tell what the change broke from what was already so.
-                var before = await runs.CreateAsync(repo, pr, draft.BaseSha, draft.BaseSha[..7], [], $"kiểm tra {s.Label}: code cũ", null, null, null, ct,
+                var before = await runs.CreateAsync(repo, pr, draft.BaseSha, draft.BaseSha[..7], required, $"kiểm tra {s.Label}: code cũ", null, null, null, ct,
                     generated: generated.Select(g => g with { Id = Guid.NewGuid() }).ToList());
                 check.BeforeRunId = before.Id;
             }
-            var after = await runs.CreateAsync(repo, pr, draft.BaseSha, $"{s.Label}·v{draft.Version}", [], $"kiểm tra {s.Label}: v{draft.Version}", null, s.Id, draft.Version, ct, generated: generated);
+            var after = await runs.CreateAsync(repo, pr, draft.BaseSha, $"{s.Label}·v{draft.Version}", required, $"kiểm tra {s.Label}: v{draft.Version}", null, s.Id, draft.Version, ct, generated: generated);
             check.AfterRunId = after.Id;
+            if (required.Count > 0)
+            {
+                var tracked = await db.Drafts.FirstAsync(x => x.Id == draft.Id, ct);
+                tracked.BeforeRunId = check.BeforeRunId; tracked.VerificationRunId = after.Id; tracked.VerificationStatus = "running";
+            }
             Step(check, "run", $"Chạy {generated.Count} kịch bản trên code cũ và trên bản sửa v{draft.Version}.", $"Tôi chạy app và thử {generated.Count} kịch bản trên bản sửa.");
             return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(5), "waiting_runs");
         }
@@ -193,6 +201,21 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
                 failed?.Steps.FirstOrDefault(x => x.Status != "passed")?.Error);
         }
         impacts = impacts.Select(i => i with { Before = Evidence(before, i.Id), After = Evidence(after, i.Id) }).ToList();
+        // The repository's required scenarios: one that passed on the old code and fails on the fix is a regression.
+        if (before is not null && after is not null)
+        {
+            var mine = Json.Deserialize(after.GeneratedJson, new List<GeneratedScenario>()).Select(g => g.Id).ToHashSet();
+            var was = Json.Deserialize(before.ResultsJson, new List<ScenarioResult>()).ToDictionary(r => r.ScenarioId, r => r.Status);
+            var req = Json.Deserialize(after.ResultsJson, new List<ScenarioResult>()).Where(r => !mine.Contains(r.ScenarioId)).ToList();
+            if (req.Count > 0)
+            {
+                var broken = req.Where(r => was.GetValueOrDefault(r.ScenarioId) == "passed" && r.Status != "passed").ToList();
+                impacts.RemoveAll(i => i.Id == "REQ");
+                impacts.Add(new CheckImpact("REQ", "logic", "Kịch bản bắt buộc của repository", $"{req.Count} kịch bản bắt buộc chạy trên code cũ và bản sửa.",
+                    After: new CheckEvidence(after.Id, broken.Count == 0 ? "passed" : "failed", [], broken.Count == 0 ? null : $"Hỏng sau khi sửa: {string.Join(", ", broken.Select(b => b.Name))}"),
+                    Before: new CheckEvidence(before.Id, "passed", [], null)));
+            }
+        }
 
         // Screenshots of changed screens (before and after), when the provider may receive them.
         var images = new List<ModelImage>();

@@ -2,13 +2,17 @@ using System.Text.Json;
 
 namespace PrQuality.Tests;
 
-/// <summary>The agent checks a solution in place of a tester, fixes what fails, and a person approves before Git is written.</summary>
-public sealed class SolutionCheckTests(ApiFactory f) : IClassFixture<ApiFactory>
+/// <summary>
+/// The agent checks a solution in place of a tester, fixes what fails, and a person approves before Git is written.
+/// Each case has its own stack: a case writes to Git or changes the solution, which the others must not see.
+/// </summary>
+public abstract class SolutionCheckCase(ApiFactory f)
 {
+    protected ApiFactory F => f;
     /// <summary>The PR's "leftover debug log" finding and its AI solution, accepted.</summary>
-    private async Task<(HttpClient Owner, string PrId, string SolId)> AcceptedDebugFix()
+    protected async Task<(HttpClient Owner, string PrId, string SolId)> AcceptedDebugFix()
     {
-        var (owner, prId) = await Flows.Reviewed(f);
+        var (owner, prId) = await Flows.Reviewed(F);
         var finding = (await owner.GetData($"/v1/pulls/{prId}/findings")).GetProperty("items").EnumerateArray()
             .First(x => x.GetProperty("title").GetString()!.StartsWith("Log debug", StringComparison.OrdinalIgnoreCase));
         var fid = finding.GetProperty("id").GetString();
@@ -19,9 +23,13 @@ public sealed class SolutionCheckTests(ApiFactory f) : IClassFixture<ApiFactory>
         return (owner, prId, solId);
     }
 
-    private static Task<JsonElement> Done(HttpClient c, string solId) =>
+    protected static Task<JsonElement> Done(HttpClient c, string solId) =>
         Http.Eventually(() => c.GetData($"/v1/solutions/{solId}/check"), x => x.GetProperty("check").ValueKind == JsonValueKind.Object && x.GetProperty("check").GetProperty("status").GetString() != "Running", 200);
 
+}
+
+public sealed class SolutionCheckApprovalTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
     [Fact]
     public async Task The_agent_checks_only_what_the_change_affects_and_a_person_approves_before_the_commit()
     {
@@ -59,7 +67,10 @@ public sealed class SolutionCheckTests(ApiFactory f) : IClassFixture<ApiFactory>
         var written = await (await owner.Post($"/v1/solutions/{solId}/publish", new { approvalId = ap })).Data();
         Assert.Equal("Done", written.GetProperty("status").GetString());
     }
+}
 
+public sealed class SolutionCheckSelfFixTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
     [Fact]
     public async Task A_fix_that_breaks_a_screen_is_caught_and_fixed_by_the_agent_in_another_round()
     {
@@ -75,7 +86,7 @@ public sealed class SolutionCheckTests(ApiFactory f) : IClassFixture<ApiFactory>
         await (await owner.Post($"/v1/solutions/{solId}/accept")).Data();
         await (await owner.Post($"/v1/solutions/{solId}/check")).Data();
         var done = (await Done(owner, solId)).GetProperty("check");
-        Assert.Equal("Passed", done.GetProperty("status").GetString());
+        Assert.True(done.GetProperty("status").GetString() == "Passed", done.GetProperty("log").ToString());
         Assert.Equal(2, done.GetProperty("round").GetInt32());
         var log = done.GetProperty("log").EnumerateArray().ToList();
         Assert.Contains(log, l => l.GetProperty("kind").GetString() == "verdict" && l.GetProperty("text").GetString()!.Contains("Không đạt"));
@@ -92,7 +103,10 @@ public sealed class SolutionCheckTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.DoesNotContain(latest.GetProperty("files").EnumerateArray(), x => (x.GetProperty("after").GetString() ?? "").Contains("console.log("));
         Assert.True(latest.GetProperty("version").GetInt32() > current.GetProperty("version").GetInt32() + 1);
     }
+}
 
+public sealed class SolutionCheckLatentTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
     [Fact]
     public async Task Latent_problems_found_before_writing_start_the_solution_over_with_an_additional_fix()
     {
@@ -114,7 +128,10 @@ public sealed class SolutionCheckTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.True(again.GetProperty("drafts")[0].GetProperty("version").GetInt32() > versionBefore);
         Assert.All(again.GetProperty("publishOptions").EnumerateArray(), o => Assert.False(o.GetProperty("available").GetBoolean()));
     }
+}
 
+public sealed class SolutionCheckTrustTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
     [Fact]
     public async Task Trusting_the_ai_approves_a_passed_check_but_the_git_write_still_needs_confirming()
     {

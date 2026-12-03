@@ -710,7 +710,8 @@ public sealed class FixRunListener(FixesDbContext db, ExecutionDbContext executi
         var passed = after.Status != "Error" && regressions.Count == 0 && (improved.Count > 0 || staticFinding);
         d.VerificationStatus = passed ? "passed" : "failed";
         d.VerificationSummaryJson = Json.Serialize(new { regressions, improved, stillFailing, staticFinding });
-        if (s.CurrentVersion == d.Version) s.Status = passed ? "Verified" : "VerifyFailed";
+        // During or after the agent's check the solution shows the check's state; the draft still records the required verification.
+        if (s.CurrentVersion == d.Version && s.Status is not ("Checking" or "Checked" or "CheckFailed")) s.Status = passed ? "Verified" : "VerifyFailed";
         await db.SaveChangesAsync(ct);
     }
 }
