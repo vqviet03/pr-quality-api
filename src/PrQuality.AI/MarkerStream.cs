@@ -38,6 +38,18 @@ public sealed class MarkerStream(string marker, Func<string, Task> emit, int min
     public static (string Prose, string? Json) Split(string text, string marker)
     {
         var i = text.IndexOf(marker, StringComparison.Ordinal);
-        return i < 0 ? (text.Trim(), null) : (text[..i].Trim(), text[(i + marker.Length)..]);
+        if (i >= 0) return (text[..i].Trim(), text[(i + marker.Length)..]);
+        // No marker, but the model ended with its JSON (a ```json block or a bare object): that JSON is the details, not prose.
+        var tail = System.Text.RegularExpressions.Regex.Match(text, @"(?:```(?:json)?[ \t]*\r?\n(?<j>\{[\s\S]*\})\s*```|(?<j>\{[\s\S]*\}))\s*$");
+        if (tail.Success && tail.Index > 0)
+        {
+            try
+            {
+                using var d = System.Text.Json.JsonDocument.Parse(tail.Groups["j"].Value);
+                if (d.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object) return (text[..tail.Index].Trim(), tail.Groups["j"].Value);
+            }
+            catch (System.Text.Json.JsonException) { }
+        }
+        return (text.Trim(), null);
     }
 }

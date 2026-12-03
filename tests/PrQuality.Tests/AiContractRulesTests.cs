@@ -93,4 +93,29 @@ public sealed class AiContractRulesTests
         var json = AiSchema.Extract("Trả lời có {ngoặc} trong văn bản.\n<<<DETAILS>>>\n{\"kind\":\"hypothesis\"}");
         Assert.Equal("hypothesis", json!.Value.GetProperty("kind").GetString());
     }
+
+    // The reply seen in production: prose, then the whole answer object in a ```json block.
+    private const string EchoedReply = "**Lý do check failed:** trạng thái là *Unverified* vì thiếu bằng chứng.\n\n```json\n{\n  \"answer\": \"**Lý do check failed:** trạng thái là *Unverified* vì thiếu bằng chứng.\",\n  \"kind\": \"conclusion\",\n  \"sources\": [\"src/a.tsx\"],\n  \"requestChange\": false\n}\n```";
+
+    [Fact]
+    public void Json_after_the_prose_is_split_off_even_without_the_marker()
+    {
+        var (prose, json) = MarkerStream.Split(EchoedReply, "<<<DETAILS>>>");
+        Assert.Equal("**Lý do check failed:** trạng thái là *Unverified* vì thiếu bằng chứng.", prose);
+        Assert.Contains("\"kind\": \"conclusion\"", json);
+        // Braces inside the prose alone are not mistaken for the details.
+        Assert.Null(MarkerStream.Split("Dùng {a} rồi gọi hàm.", "<<<DETAILS>>>").Json);
+        // A JSON example the reader asked for stays in the answer when the reply goes on after it.
+        Assert.Null(MarkerStream.Split("Ví dụ:\n```json\n{\"a\":1}\n```\nRồi gửi lên.", "<<<DETAILS>>>").Json);
+    }
+
+    [Fact]
+    public void Stored_replies_show_only_their_answer_text()
+    {
+        Assert.Equal("**Lý do check failed:** trạng thái là *Unverified* vì thiếu bằng chứng.", AiText.Readable(EchoedReply));
+        Assert.Equal("Chỉ có chữ.", AiText.Readable("Chỉ có chữ."));
+        Assert.Equal("Trả lời", AiText.Readable("{\"answer\":\"Trả lời\",\"kind\":\"hypothesis\"}"));
+        Assert.True(AiText.EchoesJson(EchoedReply));
+        Assert.False(AiText.EchoesJson("Cấu hình mẫu: `{\"port\": 3000}`"));
+    }
 }

@@ -189,6 +189,23 @@ public static class AiSchema
     }
 }
 
+public static class AiText
+{
+    /// <summary>
+    /// The readable answer of a stored AI reply. Replies saved before the contracts (or a model that echoed its JSON) can hold the
+    /// whole object, alone or after the prose: the reader sees only its <c>answer</c> text. Any other text is returned as is.
+    /// </summary>
+    public static string Readable(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || !text.Contains("\"answer\"", StringComparison.Ordinal)) return text ?? "";
+        return AiSchema.Extract(text) is { } j && j.TryGetProperty("answer", out var a) && a.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(a.GetString())
+            ? a.GetString()!.Trim() : text;
+    }
+
+    /// <summary>True when an answer text carries the reply's JSON (the model put the contract inside the field).</summary>
+    public static bool EchoesJson(string text) => Readable(text) != text;
+}
+
 public static class AgentRunnerContracts
 {
     /// <summary>
