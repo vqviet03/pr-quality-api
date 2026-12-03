@@ -199,6 +199,9 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Contains(before.GetProperty("results").EnumerateArray(), r => r.GetProperty("status").GetString() == "failed");
         Assert.Contains(verified.GetProperty("publishOptions").EnumerateArray(), o => o.GetProperty("action").GetString() == "amend" && !o.GetProperty("available").GetBoolean());
 
+        // The agent checks the draft and a person approves its result before anything is written to Git.
+        Assert.Contains(verified.GetProperty("publishOptions").EnumerateArray(), o => o.GetProperty("action").GetString() == "commit" && o.GetProperty("reason").GetString()!.Contains("agent kiểm tra"));
+        await Flows.CheckAndApprove(owner, solId);
         // Approval is bound to base commit: a new commit on the branch blocks the write and keeps the draft.
         var ap = (await (await owner.Post($"/v1/solutions/{solId}/publish-approval", new { action = "commit", patchHash = hash })).Data()).GetProperty("approvalId").GetString();
         await owner.Post("/v1/dev/fake-git/push", new { serverId = Flows.Server, repo = Flows.Repo, branch = "feature/question-group", files = new Dictionary<string, string?> { ["README.md"] = "moved\n" }, message = "moved" });
@@ -212,6 +215,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         await (await owner.Post($"/v1/solutions/{solId}/verify")).Data();
         var again = await Http.Eventually(() => owner.GetData($"/v1/solutions/{solId}"), s => s.GetProperty("solution").GetProperty("status").GetString() is "Verified" or "VerifyFailed", 150);
         var hash2 = again.GetProperty("drafts")[0].GetProperty("patchHash").GetString();
+        await Flows.CheckAndApprove(owner, solId);
         var ap2 = (await (await owner.Post($"/v1/solutions/{solId}/publish-approval", new { action = "commit", patchHash = hash2 })).Data()).GetProperty("approvalId").GetString();
         var first = await (await owner.Post($"/v1/solutions/{solId}/publish", new { approvalId = ap2 })).Data();
         var second = await (await owner.Post($"/v1/solutions/{solId}/publish", new { approvalId = ap2 })).Data();

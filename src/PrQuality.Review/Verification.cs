@@ -35,6 +35,13 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         return (State.Pending, rc, "Repository chưa có môi trường chạy thử: AI đang thiết lập (cài đặt, lệnh chạy, mock).");
     }
 
+    /// <summary>How the repository's app runs (start command, routes, mocks); empty when it has no environment yet.</summary>
+    public async Task<RuntimeConfig> RuntimeAsync(Repository repo, CancellationToken ct)
+    {
+        var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id && r.Enabled, ct);
+        return Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+    }
+
     /// <summary>Instructions for the tests that reproduce findings and the screenshots of the touched screens.</summary>
     public static string Prompt(IReadOnlyList<Finding> findings, bool pages) =>
         (findings.Count == 0 ? "" :
