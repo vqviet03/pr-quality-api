@@ -74,3 +74,16 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE localhost:18080/runner/v1/workspaces)
           docker rm -f "$id" >/dev/null
           [ "$code" = 503 ] || { echo "expected 503 runner_auth_not_configured, got $code"; exit 1; }
+
+      - name: Runner VM container can create an isolated Linux network
+        run: |
+          id=$(docker run -d --user 0:0 --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+            -e Runner__Sandbox=linux -p 127.0.0.1:18081:8080 prq-runner:ci)
+          trap 'docker rm -f "$id" >/dev/null' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fs localhost:18081/healthz | jq -e '.isolation == "linux"'; then exit 0; fi
+            sleep 1
+          done
+          docker exec "$id" unshare -n ip link set lo up || true
+          docker logs "$id"
+          exit 1

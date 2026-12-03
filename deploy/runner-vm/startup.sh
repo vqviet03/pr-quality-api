@@ -11,6 +11,9 @@ TOKEN=$(md instance/attributes/prq-runner-token)
 NAME=$(md instance/name)
 IP=$(md instance/network-interfaces/0/ip)
 DATA=/var/lib/prq-runner
+RELEASE=${IMAGE##*:}
+STAGE=docker-setup
+trap 'log "startup-failed release=$RELEASE stage=$STAGE (exit $?)"' ERR
 
 # Repository code runs in containers: they must not reach the metadata server (Google credentials, the runner token).
 # The rule is in place before Docker starts any container, on every boot.
@@ -50,15 +53,19 @@ fi
 # SYS_ADMIN lets the runner give each workspace its own network namespace (unshare -n; Docker's default seccomp profile
 # allows it with this capability); NET_ADMIN brings loopback up inside it. Commands of repository code drop both: they run
 # as an unprivileged per-workspace uid.
-RUN_CONFIG=netns-1
+STAGE=container-start
+RUN_CONFIG=netns-2
 CURRENT="$(docker inspect -f '{{.Config.Image}} {{index .Config.Labels "prq-runner-config"}}' prq-runner 2>/dev/null || true)"
 if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
+  # A legacy container can auto-start with Docker before this script has pulled the new release.
+  # Withdraw it before pulling so callers cannot mistake its health response for the new runner.
+  docker stop prq-runner >/dev/null 2>&1 || true
   log "pulling $IMAGE"
   md "instance/service-accounts/default/token" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' \
     | docker login -u oauth2accesstoken --password-stdin "https://${IMAGE%%/*}" >/dev/null
   docker pull -q "$IMAGE" >/dev/null
   docker rm -f prq-runner >/dev/null 2>&1 || true
-  docker run -d --name prq-runner --restart unless-stopped \
+  docker run -d --name prq-runner --restart on-failure:3 --user 0:0 \
     --label "prq-runner-config=$RUN_CONFIG" \
     --cap-add SYS_ADMIN --cap-add NET_ADMIN \
     -p "$IP:8080:8080" \
@@ -73,12 +80,19 @@ else
   docker start prq-runner >/dev/null 2>&1 || true
 fi
 
+STAGE=isolation-check
 for _ in $(seq 1 60); do
-  if health=$(curl -fsS "http://$IP:8080/healthz" 2>/dev/null); then
+  if health=$(curl -fsS --max-time 3 "http://$IP:8080/healthz" 2>/dev/null); then
     # The API only uses a runner that isolates each workspace's network; say so here instead of on the first session.
-    if grep -q '"isolation":"linux"' <<<"$health"; then log "ready"; exit 0; fi
-    log "runner started without network isolation: $health"; exit 1
+    if grep -q '"isolation":"linux"' <<<"$health"; then
+      log "ready release=$RELEASE"
+      exit 0
+    fi
+    # Print only the kernel/tool diagnostic, never the token or the container environment.
+    diagnostic=$(docker exec prq-runner unshare -n sh -c 'ip link set lo up' 2>&1) || true
+    log "isolation-failed release=$RELEASE ${diagnostic:0:300}"
+    exit 1
   fi
   sleep 2
 done
-log "runner did not answer"; exit 1
+log "startup-failed release=$RELEASE runner did not answer"; exit 1
