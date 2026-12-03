@@ -89,11 +89,13 @@ public sealed class RemoteRunner : IRunner, IDisposable
                 await Task.Delay(TimeSpan.FromSeconds(attempt * 2), ct);
                 continue;
             }
-            if (retry && attempt < 4 && res.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout
+            // A busy or restarting runner (Cloud Run answers 429 "Rate exceeded" while its only instance is full or coming back):
+            // wait up to about a minute in all before giving up.
+            if (retry && attempt < 6 && res.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout
                 && !res.Headers.Contains("X-Runner-Error"))
             {
                 var retryAfter = res.Headers.RetryAfter;
-                var delay = retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow) ?? TimeSpan.FromSeconds(attempt * 2);
+                var delay = retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow) ?? TimeSpan.FromSeconds(Math.Min(attempt * attempt * 2, 20));
                 res.Dispose();
                 await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(delay.TotalSeconds, 1, 30)), ct);
                 continue;

@@ -488,14 +488,21 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
 
     private async Task<T> RetryStartAsync<T>(Guid sessionId, Func<Task<T>> action, CancellationToken ct)
     {
+        // Notes from the runner (starting the VM, using the fallback runner) go to this session's log.
+        using var notice = RunnerNotice.Use(text => events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message = text }));
+        // About 1.5 minutes in all: long enough for a busy or restarting runner (or a Spot VM coming back) to answer again.
+        TimeSpan[] delays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(45)];
         for (var attempt = 1; ; attempt++)
         {
             try { return await action(); }
-            catch (Exception ex) when (attempt < 3 && IsTransientStartFailure(ex) && !ct.IsCancellationRequested)
+            catch (Exception ex) when (attempt <= delays.Length && IsTransientStartFailure(ex) && !ct.IsCancellationRequested)
             {
-                var delay = TimeSpan.FromSeconds(attempt * 3);
+                var delay = delays[attempt - 1];
+                var why = ex is RunnerUnavailableException { Status: System.Net.HttpStatusCode.TooManyRequests } ? "Runner đang quá tải" :
+                    ex is WorkspaceGoneException ? "Runner vừa khởi động lại nên mất môi trường đang dựng" :
+                    ex is RunnerBusyException ? "Máy chạy thử đang bận" : "Runner tạm gián đoạn";
                 await events.AppendAsync(sessionId, Channels.Env, "env.restarting",
-                    new { message = $"Runner tạm gián đoạn. Thử lại sau {delay.TotalSeconds:0} giây." });
+                    new { message = $"{why}. Tôi dựng lại sau {delay.TotalSeconds:0} giây (lần {attempt}/{delays.Length})." });
                 await Task.Delay(delay, ct);
             }
         }

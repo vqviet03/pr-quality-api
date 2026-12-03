@@ -4,7 +4,11 @@ using Microsoft.Extensions.Logging;
 
 namespace PrQuality.Runner;
 
-/// <summary>Workspace routing and single-VM reservation for a single API/worker process.</summary>
+/// <summary>
+/// Workspace routing and single-VM reservation for a single API/worker process. With <c>Runner:Vm:Primary</c> the VM is the
+/// default runner: every workspace goes there when it is free and can be started, and Cloud Run takes the workspace when the
+/// VM is busy with another one, Google has no Spot capacity, or the VM does not come up. A profile asking for the VM waits.
+/// </summary>
 public sealed class HybridRunner : BackgroundService, IRunner
 {
     private readonly RemoteRunner cloud;
@@ -17,6 +21,7 @@ public sealed class HybridRunner : BackgroundService, IRunner
     private volatile string? vmWorkspace;
     private DateTimeOffset idleSince = DateTimeOffset.UtcNow;
     private bool stopPending = true;
+    private readonly bool primary;
 
     public HybridRunner(IConfiguration config, ILogger<RemoteRunner> remoteLog, ILogger<HybridRunner> log, ComputeVm vm)
     {
@@ -24,8 +29,9 @@ public sealed class HybridRunner : BackgroundService, IRunner
         this.vm = vm;
         cloud = new RemoteRunner(config, remoteLog);
         var vmUrl = config["Runner:Vm:Url"] ?? throw new InvalidOperationException("Runner:Vm:Url is required.");
-        if (!Uri.TryCreate(vmUrl, UriKind.Absolute, out var endpoint) || endpoint.Scheme != "https" || endpoint.UserInfo.Length > 0)
-            throw new InvalidOperationException("Runner:Vm:Url must be a private HTTPS endpoint.");
+        if (!Uri.TryCreate(vmUrl, UriKind.Absolute, out var endpoint) || endpoint.UserInfo.Length > 0 ||
+            endpoint.Scheme != "https" && !(endpoint.Scheme == "http" && IsPrivate(endpoint)))
+            throw new InvalidOperationException("Runner:Vm:Url must be HTTPS, or HTTP to a private (VPC) address.");
         var token = config["Runner:Vm:Token"] ?? "";
         if (token.Length < 32) throw new InvalidOperationException("Runner:Vm:Token must be at least 32 characters.");
         vmRunner = new RemoteRunner(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -35,6 +41,15 @@ public sealed class HybridRunner : BackgroundService, IRunner
             ["Runner:Id"] = "managed-vm",
         }).Build(), remoteLog);
         idle = TimeSpan.FromMinutes(Math.Clamp(config.GetValue("Runner:Vm:IdleMinutes", 5), 1, 30));
+        primary = config.GetValue("Runner:Vm:Primary", false);
+    }
+
+    /// <summary>Plain HTTP is accepted only inside the VPC (RFC 1918), where only the controller may reach the runner port.</summary>
+    internal static bool IsPrivate(Uri url)
+    {
+        if (!System.Net.IPAddress.TryParse(url.Host, out var ip) || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+        var b = ip.GetAddressBytes();
+        return b[0] == 10 || b[0] == 172 && b[1] is >= 16 and <= 31 || b[0] == 192 && b[1] == 168;
     }
 
     public string Id => cloud.Id;
@@ -45,6 +60,39 @@ public sealed class HybridRunner : BackgroundService, IRunner
 
     public async Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, bool useVm, CancellationToken ct, bool waitForVm = true)
     {
+        if (!useVm && primary)
+        {
+            // The VM by default; Cloud Run when it is taken or cannot start, so nobody waits on one small machine.
+            if (!await slot.WaitAsync(TimeSpan.Zero, ct))
+            {
+                await RunnerNotice.SayAsync("Máy chạy thử đang bận với phiên khác; phiên này chạy trên runner dự phòng.");
+                await cloud.PrepareAsync(ws, files, ct);
+                return;
+            }
+            try
+            {
+                await lifecycle.WaitAsync(ct);
+                try
+                {
+                    vmWorkspace = ws;
+                    stopPending = true;
+                    await StartVmAsync(ct);
+                    await vmRunner.PrepareAsync(ws, files, ct);
+                    return;
+                }
+                finally { lifecycle.Release(); }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "Runner VM unavailable for {Workspace}; using Cloud Run", ws);
+                ReleaseVm();
+                await RunnerNotice.SayAsync(ex.Message.Contains("RESOURCE_POOL_EXHAUSTED") || ex.Message.Contains("STOCKOUT")
+                    ? "Google tạm hết máy Spot; phiên này chạy trên runner dự phòng."
+                    : "Máy chạy thử chưa sẵn sàng; phiên này chạy trên runner dự phòng.");
+                await cloud.PrepareAsync(ws, files, ct);
+                return;
+            }
+        }
         if (!useVm) { await cloud.PrepareAsync(ws, files, ct); return; }
         if (!await slot.WaitAsync(waitForVm ? TimeSpan.FromMinutes(2) : TimeSpan.Zero, ct))
             throw new RunnerBusyException();
@@ -73,7 +121,7 @@ public sealed class HybridRunner : BackgroundService, IRunner
         startup.CancelAfter(TimeSpan.FromMinutes(5));
         try
         {
-            await vm.StartAsync(startup.Token);
+            await vm.StartAsync(startup.Token, RunnerNotice.SayAsync);
             await vmRunner.WaitHealthyAsync(startup.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && startup.IsCancellationRequested)
@@ -106,6 +154,11 @@ public sealed class HybridRunner : BackgroundService, IRunner
         if (vmWorkspace != ws) { await cloud.DestroyAsync(ws, ct); return; }
         await lifecycle.WaitAsync(ct);
         try { if (vmWorkspace == ws) await vmRunner.DestroyAsync(ws, ct); }
+        // A VM Google reclaimed (Spot) or that restarted has nothing left to remove; the slot is freed either way.
+        catch (Exception ex) when (ex is HttpRequestException or RunnerUnavailableException or WorkspaceGoneException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            log.LogWarning(ex, "Runner VM did not answer while removing {Workspace}", ws);
+        }
         finally
         {
             if (vmWorkspace == ws) ReleaseVm();
