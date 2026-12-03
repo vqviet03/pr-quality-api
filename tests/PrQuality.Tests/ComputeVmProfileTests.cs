@@ -1,0 +1,105 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using PrQuality.Runner;
+
+namespace PrQuality.Tests;
+
+public sealed class ComputeVmProfileTests
+{
+    [Theory]
+    [InlineData("10", false, false, false, true)]
+    [InlineData("20", false, false, false, false)]
+    [InlineData("10", true, false, false, false)]
+    [InlineData("10", false, true, false, false)]
+    [InlineData("10", false, false, true, false)]
+    public void Requires_a_private_vm_with_a_retained_10_gb_disk(string size, bool autoDelete, bool publicIp, bool serviceAccount, bool allowed)
+    {
+        var properties = JsonNode.Parse("""{"disks":[{"boot":true,"initializeParams":{}}],"networkInterfaces":[{}]}""")!;
+        properties["disks"]![0]!["initializeParams"]!["diskSizeGb"] = size;
+        properties["disks"]![0]!["autoDelete"] = autoDelete;
+        if (publicIp) properties["networkInterfaces"]![0]!["accessConfigs"] = new JsonArray(new JsonObject());
+        if (serviceAccount) properties["serviceAccounts"] = new JsonArray(new JsonObject());
+
+        if (allowed) ComputeVm.ValidateTemplate(properties);
+        else Assert.Throws<InvalidOperationException>(() => ComputeVm.ValidateTemplate(properties));
+    }
+
+    [Fact]
+    public async Task Creates_a_VM_once_reuses_its_disk_and_caps_resize_at_20_GB()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Vm:Project"] = "project", ["Runner:Vm:Zone"] = "zone",
+            ["Runner:Vm:Instance"] = "prq-vm", ["Runner:Vm:Template"] = "runner",
+        }).Build();
+        var api = new FakeCompute();
+        using var vm = new ComputeVm(config, api);
+
+        await vm.StartAsync(default);
+        Assert.True(await vm.StopAsync(default));
+        await vm.StartAsync(default);
+        Assert.Equal(1, api.Creates);
+        Assert.Equal(1, api.Starts);
+        Assert.True(await vm.GrowAsync(default));
+        await vm.StartAsync(default);
+        Assert.True(await vm.GrowAsync(default));
+        await vm.StartAsync(default);
+        Assert.False(await vm.GrowAsync(default));
+        Assert.Equal([15, 20], api.Resizes);
+        Assert.Equal(1, api.Creates);
+    }
+
+    private sealed class FakeCompute : HttpMessageHandler
+    {
+        private string? status;
+        private int size = 10;
+        public int Creates { get; private set; }
+        public int Starts { get; private set; }
+        public List<int> Resizes { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "metadata.google.internal") return Json(new { access_token = "fake-token" });
+            var path = uri.AbsolutePath;
+            if (request.Method == HttpMethod.Get && path.EndsWith("/instances/prq-vm"))
+            {
+                if (status is null) return new(HttpStatusCode.NotFound);
+                return Json(new
+                {
+                    status, labels = new Dictionary<string, string> { ["prq-runner"] = "managed" },
+                    disks = new[] { new { boot = true, autoDelete = false, diskSizeGb = size.ToString(), source = "zones/zone/disks/boot" } },
+                    networkInterfaces = new[] { new { network = "private" } },
+                });
+            }
+            if (request.Method == HttpMethod.Get && path.EndsWith("/instanceTemplates/runner"))
+                return Json(new
+                {
+                    properties = new
+                    {
+                        disks = new[] { new { boot = true, autoDelete = false, initializeParams = new { diskSizeGb = "10" } } },
+                        networkInterfaces = new[] { new { network = "private" } },
+                    },
+                });
+            if (request.Method == HttpMethod.Get && path.EndsWith("/disks/boot"))
+                return Json(new { sizeGb = size.ToString() });
+            if (request.Method != HttpMethod.Post) throw new InvalidOperationException(path);
+            if (path.EndsWith("/instances")) { Creates++; status = "RUNNING"; }
+            else if (path.EndsWith("/start")) { Starts++; status = "RUNNING"; }
+            else if (path.EndsWith("/stop")) { status = "TERMINATED"; }
+            else if (path.EndsWith("/resize"))
+            {
+                Assert.Equal("TERMINATED", status);
+                var body = await request.Content!.ReadFromJsonAsync<JsonObject>(ct);
+                size = int.Parse(body!["sizeGb"]!.ToString());
+                Resizes.Add(size);
+            }
+            else throw new InvalidOperationException(path);
+            return Json(new { name = "done", status = "DONE" });
+        }
+
+        private static HttpResponseMessage Json(object body) => new(HttpStatusCode.OK) { Content = JsonContent.Create(body) };
+    }
+}

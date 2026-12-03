@@ -63,6 +63,8 @@ public static class RunnerService
             catch (ArgumentException ex) when (!http.Response.HasStarted) { return Own(Results.Json(new { error = "bad_request", message = ex.Message }, statusCode: 400)); }
         });
 
+        g.MapGet("/capabilities", (LocalSandboxRunner runner) => Results.Json(new { isolation = runner.Isolation }));
+
         g.MapPost("/workspaces/{id}", async (string id, PrepareBody body, LocalSandboxRunner r, CancellationToken ct) =>
         {
             await r.PrepareAsync(id, body.Files, ct);

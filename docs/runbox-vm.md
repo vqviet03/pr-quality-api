@@ -1,0 +1,39 @@
+# Runbox VM runner
+
+Cloud Run remains the default runner. Enable VM provisioning only in the single API/worker process that owns the workspace queue and live Runbox sessions. VM reservations are process-local. Keep the mode disabled if the API and worker are deployed as separate processes or replicas.
+
+## Google Cloud configuration
+
+1. Build a Compute Engine runner image with the RunnerHost from this release, Node and Playwright Chromium. Run it at boot with `Runner__Sandbox=linux` and a persistent workspace/cache root. Configure the guest to grow the boot filesystem when the disk is enlarged.
+2. Create a global instance template using that image and a **10 GB** boot disk. Disable boot disk auto-delete. Give the template one private network interface, no public IP and no attached service account. Permit VPC ingress to the guest's HTTPS runner endpoint only from the controller. Deny guest access to metadata and internal services from workspace users. Limit dependency downloads to your package proxy or approved registries. Do not expose a privileged Docker socket to repository processes. Configure a Compute Engine maximum run duration with stop as the termination action if you need a limit independent of the controller.
+3. Configure a runner-side HTTPS endpoint with a trusted certificate and set `Runner__Service__Token` via protected image/guest configuration. Keep the token off of workspace files and out of instance metadata. Configure the following values on the **controller**, keeping the token in its secret store.
+
+| Controller variable | Value |
+| --- | --- |
+| `Runner__Mode` | `remote` |
+| `Runner__Remote__Url` | Existing Cloud Run endpoint |
+| `Runner__Vm__Enabled` | `true` |
+| `Runner__Vm__Project` | Google Cloud project ID |
+| `Runner__Vm__Zone` | Zone for the managed VM and boot disk |
+| `Runner__Vm__Instance` | Dedicated name, distinct from the API VM |
+| `Runner__Vm__Template` | Name of the global instance template |
+| `Runner__Vm__Url` | Private HTTPS URL for that dedicated VM |
+| `Runner__Vm__Token` | Same token as the VM runner service |
+| `Runner__Vm__IdleMinutes` | Optional, defaults to 5 |
+
+The controller uses the Google access token from its metadata service. Give its service account permission to read/use the template, create/read/start/stop the dedicated instance, read/resize its boot disk and read zonal operations. Template deployment and compute credentials are prerequisites; the application does not grant itself IAM permissions.
+
+A VM profile reserves the dedicated instance. An existing stopped VM is started, and a missing VM is created from the template. Setup reporting `ENOSPC` retries with the next disk size, up to 20 GB. When the reservation ends, the workspace is removed and the idle controller stops the instance while retaining the disk.
+
+## Browser role fixtures
+
+A repository administrator can put `runnerKind: "vm"` into the existing Runbox profile editor. With VM mode enabled, the setup agent may also select it for a repository requiring the VM image's preinstalled tooling. Add named entry objects to the profile's `browserRoles` map for test-only accounts. Each entry needs `loginRoute`, a bounded array of `fill` and `click` steps, and `verifySelector` with `verifyText` to confirm which account the app signed in. Use fake credentials. Project users with configuration access can edit these fixtures.
+
+A saved Playwright scenario can set `config.role` to a configured name. The review planner receives the configured names and can reference one in a generated test. Each scenario opens a fresh browser context, signs in and verifies the role before enabling trace capture. The browser only navigates the app under test. Tests can interact with forms, assert visibility and check that a downloadable file arrives. Seed and reset application data through repository mocks or a test-only database owned by the workspace.
+
+## Staging acceptance
+
+- Run a job requiring the VM with no instance present and confirm creation, readiness, a browser result, workspace cleanup and idle stop.
+- Run another job and confirm it uses the same VM and retained disk.
+- Simulate insufficient workspace disk during setup and verify the guest sees 15 GB, then 20 GB on subsequent growth. Verify another shortage surfaces a blocked setup rather than exceeding 20 GB.
+- Execute a role-based check against the staged application. Confirm a bad login reports an execution error, and check the screenshot and trace for a successful role.

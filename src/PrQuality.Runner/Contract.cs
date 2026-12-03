@@ -48,6 +48,8 @@ public sealed class RuntimeConfig
     /// <summary>What the setup found about the project (framework, why each mock exists, limits).</summary>
     public string? Notes { get; set; }
     public string? Runtime { get; set; }
+    public string RunnerKind { get; set; } = "default";
+    public Dictionary<string, BrowserRole> BrowserRoles { get; set; } = [];
     /// <summary>Secret values for <see cref="SecretEnv"/>, filled in memory when a session starts and never stored.</summary>
     public Dictionary<string, string> ResolvedSecrets { get; set; } = [];
 
@@ -93,7 +95,10 @@ public sealed class MockScenario
 public sealed record ExecResult(int ExitCode, bool TimedOut, string Stdout, string Stderr, long DurationMs);
 
 /// <summary>One browser check: open <see cref="Route"/> in the workspace's app at <see cref="Viewport"/> and run the steps.</summary>
-public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace);
+public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null);
+
+/// <summary>Login steps for a test-only account, followed by an assertion that identifies its role.</summary>
+public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string VerifySelector, string VerifyText);
 
 /// <summary>
 /// <see cref="Result"/> is the scenario script's result (status, steps, console). Screenshot and trace come back as bytes,
@@ -154,3 +159,14 @@ public static partial class Workspaces
 
 /// <summary>Raised when a workspace no longer exists on the runner (for example after the runner restarted).</summary>
 public sealed class WorkspaceGoneException(string workspace) : Exception($"Workspace {workspace} no longer exists on the runner.");
+
+public static class RunnerPlacement
+{
+    public static Task PrepareAsync(this IRunner runner, string workspace, IReadOnlyDictionary<string, string> files,
+        RuntimeConfig profile, CancellationToken ct)
+    {
+        if (runner is HybridRunner hybrid) return hybrid.PrepareAsync(workspace, files, profile.RunnerKind == "vm", ct);
+        if (profile.RunnerKind == "vm") throw new InvalidOperationException("Hồ sơ cần VM nhưng runner VM chưa được cấu hình.");
+        return runner.PrepareAsync(workspace, files, ct);
+    }
+}

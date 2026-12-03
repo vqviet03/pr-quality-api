@@ -7,6 +7,11 @@ using Microsoft.Extensions.Logging;
 
 namespace PrQuality.Runner;
 
+public sealed class RunnerUnavailableException(HttpStatusCode status, string message) : InvalidOperationException(message)
+{
+    public HttpStatusCode Status { get; } = status;
+}
+
 /// <summary>
 /// Client for a runner service (<see cref="RunnerService"/>). Configuration:
 /// <c>Runner:Remote:Url</c> and either <c>Runner:Remote:Token</c> (shared token) or, with no token, a Google ID token for
@@ -87,8 +92,10 @@ public sealed class RemoteRunner : IRunner, IDisposable
             if (retry && attempt < 4 && res.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout
                 && !res.Headers.Contains("X-Runner-Error"))
             {
+                var retryAfter = res.Headers.RetryAfter;
+                var delay = retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow) ?? TimeSpan.FromSeconds(attempt * 2);
                 res.Dispose();
-                await Task.Delay(TimeSpan.FromSeconds(attempt * 2), ct);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(delay.TotalSeconds, 1, 30)), ct);
                 continue;
             }
             return res;
@@ -100,7 +107,10 @@ public sealed class RemoteRunner : IRunner, IDisposable
         if (res.IsSuccessStatusCode) return;
         var body = await res.Content.ReadAsStringAsync(ct);
         if (res.StatusCode == HttpStatusCode.NotFound && body.Contains("workspace_gone")) throw new WorkspaceGoneException(workspace);
-        throw new InvalidOperationException($"Runner returned {(int)res.StatusCode}: {(body.Length > 300 ? body[..300] : body)}");
+        var message = $"Runner returned {(int)res.StatusCode}: {(body.Length > 300 ? body[..300] : body)}";
+        if (!res.Headers.Contains("X-Runner-Error") && res.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout)
+            throw new RunnerUnavailableException(res.StatusCode, message);
+        throw new InvalidOperationException(message);
     }
 
     private async Task<T> CallAsync<T>(HttpMethod method, string path, object? body, string workspace, CancellationToken ct)
@@ -183,6 +193,28 @@ public sealed class RemoteRunner : IRunner, IDisposable
                 if (_apps.TryGetValue(ws, out var current) && current == cts) _apps.TryRemove(ws, out _);
             }
         }, CancellationToken.None);
+    }
+
+    public async Task WaitHealthyAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            try
+            {
+                using var res = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, new Uri(_base, "/healthz")), ct, retry: false);
+                if (res.IsSuccessStatusCode)
+                {
+                    using var capability = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, U("capabilities")), ct, retry: false);
+                    await Ensure(capability, "", ct);
+                    var body = await capability.Content.ReadFromJsonAsync<System.Text.Json.Nodes.JsonObject>(ct);
+                    if (body?["isolation"]?.GetValue<string>() != "linux")
+                        throw new InvalidOperationException("Runner VM must use Linux network isolation.");
+                    return;
+                }
+            }
+            catch (HttpRequestException) when (!ct.IsCancellationRequested) { }
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        }
     }
 
     private Task StopStreamAsync(string ws)

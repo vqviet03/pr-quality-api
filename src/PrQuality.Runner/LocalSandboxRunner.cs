@@ -29,7 +29,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var m => m,
     };
     /// <summary>Isolation actually applied: <c>linux</c>, <c>linux-uid</c> or <c>none</c>.</summary>
-    public string Isolation => Sandboxed ? Mode : "none";
+    public string Isolation => Sandboxed && (Mode != "linux" || NetNsAvailable.Value) ? Mode : "none";
     private bool Sandboxed => Mode is "linux" or "linux-uid" && OperatingSystem.IsLinux() && Environment.UserName == "root";
     private static readonly Lazy<bool> NetNsAvailable = new(() =>
     {
@@ -333,6 +333,12 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         using var client = AppClient(dir);
         while (DateTime.UtcNow < until && !ct.IsCancellationRequested)
         {
+            if (!_apps.TryGetValue(id, out var app)) return false;
+            if (app.HasExited)
+            {
+                await app.WaitForExitAsync(ct);
+                return false;
+            }
             try { using var res = await client.GetAsync(path.TrimStart('/'), ct); if ((int)res.StatusCode < 500) return true; }
             catch (Exception) when (!ct.IsCancellationRequested) { }
             await Task.Delay(200, ct);
@@ -355,9 +361,9 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var prq = StateDirectory(id);
         Directory.CreateDirectory(prq);
         var outDir = Path.Combine(prq, "out", Guid.NewGuid().ToString("N"));
-        var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace };
+        var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace, role = req.Role };
         var confPath = Path.Combine(prq, $"scenario-{Guid.NewGuid():N}.json");
-        await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf), ct);
+        await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf, RunnerService.Json), ct);
         try
         {
             var output = await RunNodeAsync(confPath, ct);

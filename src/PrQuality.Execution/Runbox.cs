@@ -247,7 +247,6 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         {
             await events.AppendAsync(sessionId, Channels.Env, "env.preparing", new { message = "Chuẩn bị workspace cô lập", files = files.Count });
             st.Workspace = $"rb-{sessionId:N}";
-            await runner.PrepareAsync(st.Workspace, files, CancellationToken.None);
             using (var scope = scopes.CreateScope())
             {
                 var sp = scope.ServiceProvider;
@@ -271,12 +270,19 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     await events.AppendAsync(sessionId, Channels.Env, "env.profile", new { message = $"Đã thiết lập: {proposed.Runtime ?? "ứng dụng"} · {proposed.Mocks.Count} mock", proposed.InstallCommand, proposed.BuildCommand, proposed.StartCommand, mocks = proposed.Mocks.Count });
                 }
             }
+            await runner.PrepareAsync(st.Workspace, files, st.Config, CancellationToken.None);
             await BootAsync(sessionId, st, "Khởi động ứng dụng");
         }
         catch (Exception ex)
         {
             log.LogWarning(ex, "Runbox {Id} failed to start", sessionId);
             await SetStatus(sessionId, "Failed");
+            if (!string.IsNullOrEmpty(st.Workspace))
+            {
+                try { await runner.DestroyAsync(st.Workspace, CancellationToken.None); }
+                catch (Exception cleanup) { log.LogWarning(cleanup, "Could not clean failed Runbox {Id}", sessionId); }
+                st.Workspace = "";
+            }
             // A failed boot already reported its reason (code error or unresolved environment) one line above: do not repeat it.
             await events.AppendAsync(sessionId, Channels.Env, "env.failed", new { message = ex is RunboxBootFailed ? "Không khởi động được ứng dụng (lý do ở dòng phía trên)." : ex.Message });
         }

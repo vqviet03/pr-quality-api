@@ -105,7 +105,11 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                 {
                     var viewport = viewportOverride ?? (cfg.TryGetValue("viewport", out var vp) ? System.Text.Json.JsonSerializer.Deserialize<int[]>(vp.GetRawText()) : null) ?? [1280, 800];
                     var route = routeOverride ?? (cfg.TryGetValue("route", out var r) ? r.GetString() : null) ?? rc.DefaultRoute;
-                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, true), ct);
+                    BrowserRole? role = null;
+                    if (cfg.TryGetValue("role", out var roleValue) && roleValue.GetString() is { Length: > 0 } roleName &&
+                        !rc.BrowserRoles.TryGetValue(roleName, out role))
+                        throw new InvalidOperationException($"Chưa cấu hình tài khoản thử nghiệm cho vai trò {roleName}.");
+                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, true, role), ct);
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
                     var n = 0;
@@ -221,7 +225,7 @@ public sealed class RunService(ExecutionDbContext db, ProjectsDbContext projects
 public sealed class RunPayload { public Guid RunId { get; set; } }
 public sealed class RunCheckpoint { public List<ScenarioResult> Done { get; set; } = []; }
 
-public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxBooter booter, RunboxEnvRunner envRunner,
+public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxEnvRunner envRunner,
     IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs) : IJobHandler
 {
     public string Kind => "run.verify";
@@ -254,15 +258,19 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             }
             var files = await builder.FilesAsync(repo, run.HeadSha, changes, ct);
             ws = $"run-{run.Id:N}";
-            await runner.PrepareAsync(ws, files, ct);
+            await runner.PrepareAsync(ws, files, rc, ct);
             await Log(run.Id, "system", "info", "", $"Workspace sẵn sàng tại commit {run.HeadSha[..Math.Min(7, run.HeadSha.Length)]} · phiên bản {run.VersionLabel}", ct);
             run.Status = "Running";
             await db.SaveChangesAsync(ct);
             if (scenarios.Any(ScenarioExecutor.NeedsApp))
             {
                 // Same start as Runbox: mocks, cached dependency install, build, start, readiness from the repository's environment profile.
-                var boot = await booter.BootAsync(ws, envRunner.WithSecrets(rc), (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None), ct);
-                if (!boot.Ok) throw new InvalidOperationException(boot.Message);
+                var boot = await envRunner.RunAsync(repo, ws, rc, files, null,
+                    (type, payload) => Log(run.Id, "system", "info", type, Json.Serialize(payload), CancellationToken.None),
+                    (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None),
+                    maxRepairs: 2, ct, sessionDraft: true);
+                if (!boot.Ok) throw new InvalidOperationException(boot.Diagnosis?.Summary ?? boot.Last.Message);
+                rc = boot.Config;
             }
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {

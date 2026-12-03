@@ -623,7 +623,14 @@ public static class ExecutionRegistration
     {
         s.AddModuleDb<ExecutionDbContext>(config, "Execution");
         // Runner:Mode=local runs workspaces in this process's machine; remote sends them to a runner service (Runner:Remote:Url).
-        if (string.Equals(config["Runner:Mode"], "remote", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IRunner, RemoteRunner>();
+        if (config.GetValue("Runner:Vm:Enabled", false))
+        {
+            s.AddSingleton<ComputeVm>();
+            s.AddSingleton<HybridRunner>();
+            s.AddSingleton<IRunner>(sp => sp.GetRequiredService<HybridRunner>());
+            s.AddHostedService(sp => sp.GetRequiredService<HybridRunner>());
+        }
+        else if (string.Equals(config["Runner:Mode"], "remote", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IRunner, RemoteRunner>();
         else s.AddSingleton<IRunner, LocalSandboxRunner>();
         s.AddSingleton<RunboxLive>();
         s.AddSingleton<RunboxEvents>();

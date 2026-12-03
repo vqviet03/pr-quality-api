@@ -1,0 +1,48 @@
+using System.Net;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using PrQuality.Execution;
+using PrQuality.Runner;
+
+namespace PrQuality.Tests;
+
+public sealed class RunboxRecoveryTests
+{
+    [Theory]
+    [InlineData("npx next dev --hostname 127.0.0.1 --port $PORT --strictPort", "npx next dev --hostname 127.0.0.1 --port $PORT")]
+    [InlineData("npx next dev --strictPort --port $PORT", "npx next dev --port $PORT")]
+    [InlineData("npx vite --host 127.0.0.1 --port $PORT --strictPort", null)]
+    public void Only_next_commands_drop_the_unsupported_flag(string command, string? expected)
+    {
+        var failure = new BootResult(false, "start", "App exited", "[app] error: unknown option '--strictPort'", false);
+        Assert.Equal(expected, RunboxEnvRunner.RepairStartCommand(command, failure));
+        Assert.Null(RunboxEnvRunner.RepairStartCommand(command, failure with { LogTail = "Error loading next.config.js" }));
+    }
+
+    [Fact]
+    public async Task A_rate_limited_exec_is_reported_as_transient_without_replaying_the_command()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Remote:Url"] = "http://runner.test",
+            ["Runner:Remote:Token"] = "test-runner",
+        }).Build();
+        using var handler = new RateLimitedRunner();
+        using var runner = new RemoteRunner(config, NullLogger<RemoteRunner>.Instance, handler);
+        var error = await Assert.ThrowsAsync<RunnerUnavailableException>(() =>
+            runner.ExecAsync("test-workspace", "node --version", new RuntimeConfig(), null, default));
+        Assert.Equal(HttpStatusCode.TooManyRequests, error.Status);
+        Assert.Equal(1, handler.Requests);
+    }
+
+    private sealed class RateLimitedRunner : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("Rate exceeded.") });
+        }
+    }
+}
