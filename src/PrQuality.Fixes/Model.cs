@@ -29,6 +29,13 @@ public sealed class Solution
     /// <summary>Set when a developer accepts the option; only accepted options can be written to Git.</summary>
     public Guid? AcceptedBy { get; set; }
     public DateTimeOffset? AcceptedAt { get; set; }
+    /// <summary>fix | no_change | needs_clarification (the AI's decision); null for options made before the contract.</summary>
+    public string? Decision { get; set; }
+    /// <summary>Why the code is wrong (fix), as the AI wrote it.</summary>
+    public string? Cause { get; set; }
+    /// <summary>The change, step by step, and how to test it (lists of short sentences).</summary>
+    public string StepsJson { get; set; } = "[]";
+    public string TestingJson { get; set; } = "[]";
     /// <summary>Git texts proposed by the AI and editable before writing: <see cref="GitTexts"/>.</summary>
     public string GitJson { get; set; } = "{}";
 }
