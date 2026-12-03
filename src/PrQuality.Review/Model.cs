@@ -16,6 +16,9 @@ public sealed class ReviewRun
     public Guid PrId { get; set; }
     public int PrNumber { get; set; }
     public string HeadSha { get; set; } = "";
+    public string? BaseSha { get; set; }
+    public int? DiffFilesTotal { get; set; }
+    public int? DiffFilesLoaded { get; set; }
     public int DescVersion { get; set; }
     public string Trigger { get; set; } = "";
     public string Actor { get; set; } = "";
@@ -48,6 +51,10 @@ public sealed class ReviewRun
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
+
+    public bool IsStale(PrQuality.Projects.PullRequest pr) =>
+        Status == "Stale" || HeadSha != pr.HeadSha ||
+        (Trigger != "repo_scan" && (DescVersion != pr.DescVersion || (BaseSha is not null && BaseSha != pr.BaseSha)));
 }
 
 public sealed class Requirement

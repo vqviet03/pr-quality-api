@@ -40,7 +40,7 @@ public static class Glob
     }
 }
 
-public sealed record SyncResult(PullRequest Pr, bool Created, bool CommitChanged, bool DescriptionChanged, string? OldSha);
+public sealed record SyncResult(PullRequest Pr, bool Created, bool CommitChanged, bool DescriptionChanged, string? OldSha, bool BaseChanged);
 
 public sealed class PrSyncService(ProjectsDbContext db, IClock clock, IEnumerable<IPrChangeListener> listeners)
 {
@@ -52,6 +52,7 @@ public sealed class PrSyncService(ProjectsDbContext db, IClock clock, IEnumerabl
         string? oldSha = pr?.HeadSha;
         var wasMerged = pr?.State == "merged";
         var commitChanged = !created && pr!.HeadSha != info.HeadSha;
+        var baseChanged = !created && (pr!.BaseSha != info.BaseSha || pr.BaseBranch != info.BaseBranch);
         var descChanged = !created && pr!.DescHash != descHash;
         pr ??= new PullRequest { Id = Guid.NewGuid(), RepoId = repo.Id, OrgId = repo.OrgId, Number = info.Number, DescVersion = 1 };
         if (created) db.Pulls.Add(pr);
@@ -77,7 +78,7 @@ public sealed class PrSyncService(ProjectsDbContext db, IClock clock, IEnumerabl
             if (commitChanged) await l.OnCommitChangedAsync(pr, repo, oldSha!, cancelOldOnCommit, ct);
             else if (descChanged) await l.OnDescriptionChangedAsync(pr, repo, ct);
         }
-        return new SyncResult(pr, created, commitChanged, descChanged, oldSha);
+        return new SyncResult(pr, created, commitChanged, descChanged, oldSha, baseChanged);
     }
 }
 
@@ -207,7 +208,7 @@ WHERE ""GitServerId""={serverId} AND ""DeliveryId""={deliveryId} AND ""ClaimId""
         var mapped = action switch { "opened" or "reopened" or "ready_for_review" => "opened", "synchronize" => "synchronize", "edited" => "edited", "labeled" => "labeled", _ => null };
         if (mapped is null || info.State != "open") return "synced";
         if (!synced.Pr.Tracked) return "untracked";
-        if (mapped == "edited" && !synced.DescriptionChanged && !retry) return "synced";
+        if (mapped == "edited" && !synced.DescriptionChanged && !synced.BaseChanged && !retry) return "synced";
         string? label = root.TryGetProperty("label", out var lb) ? lb.GetProperty("name").GetString() : null;
         var sender = root.TryGetProperty("sender", out var snd) ? snd.GetProperty("login").GetString() ?? "" : "";
         var files = (await host.GetPullFilesAsync(server, gref, number, ct)).Select(f => f.Path).ToArray();

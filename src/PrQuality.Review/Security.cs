@@ -172,7 +172,7 @@ public static class SecurityRules
 // ---------------------------------------------------------------------------------------------------------------------
 
 public sealed record SecurityAgentFinding(string Title, string Summary, string? Severity, string? Category, string? Cwe, string? Path, int? Line, int? EndLine,
-    SecurityPoint? Source, SecurityPoint? Sink, List<SecurityPoint>? Trace, string? Attack, string? Preconditions, string? Fix, string? Confidence);
+    SecurityPoint? Source, SecurityPoint? Sink, List<SecurityPoint>? Trace, string? Attack, string? Preconditions, string? Fix, string? Confidence, ChangeAnchor? Change = null);
 public sealed record SecurityAgentOutput(List<string>? Boundaries, List<SecurityCoverage>? Coverage, List<SecurityAgentFinding>? Findings);
 public sealed record RefuterVerdict(int Index, string Verdict, string? Reason);
 public sealed record RefuterOutput(List<RefuterVerdict>? Verdicts);
@@ -196,7 +196,7 @@ public static class SecurityPrompts
     public const string ReviewerOutput =
         "\nReturn JSON {boundaries:[\"...\"], coverage:[{category,status:checked|not_applicable|not_checked,note}], findings:[{title,summary,severity:critical|high|medium|low," +
         "category (checklist id),cwe,path,line,endLine,source:{path,line,note},sink:{path,line,note},trace:[{path,line,note}],attack (potential impact and affected trust boundary, without payloads or reproduction steps)," +
-        "preconditions,fix (exact change to make),confidence:high|medium|low}]}. path:line is the code that must change. Report only risks you can trace in the code; " +
+        "preconditions,fix (exact change to make),confidence:high|medium|low,change (when required by the scope)}]}. path:line is the code that must change. Report only risks you can trace in the code; " +
         "say low confidence when a step is assumed. No style issues. Write title, summary, attack and fix in the developer's language (Vietnamese by default).";
 
     public const string Refuter =
@@ -229,7 +229,7 @@ public sealed class SecurityReviewerFixture : IFixtureResponder
                 $"Giá trị từ request (dòng {src + 1}) đi thẳng vào lệnh chạy ở dòng {sink + 1}{(falsePositive ? " (false-positive)" : "")}.", "critical", "injection", "CWE-78",
                 f.Path, sink + 1, sink + 1, new SecurityPoint(f.Path, src + 1, "giá trị từ request"), new SecurityPoint(f.Path, sink + 1, "chạy lệnh"),
                 [new SecurityPoint(f.Path, src + 1, "đọc input"), new SecurityPoint(f.Path, sink + 1, "ghép vào lệnh")],
-                "Gửi tham số `; cat /etc/passwd` để chạy thêm lệnh trên máy chủ.", "Endpoint nhận request từ người dùng.", "Truyền đối số dạng mảng, không qua shell, và kiểm tra giá trị cho phép.", "high"));
+                "Dữ liệu từ request có thể làm thay đổi lệnh được thực thi trên máy chủ.", "Endpoint nhận request từ người dùng.", "Truyền đối số dạng mảng, không qua shell, và kiểm tra giá trị cho phép.", "high"));
         }
         var coverage = SecurityChecklist.All.Select(cat => new SecurityCoverage(cat.Id, cat.Id == "injection" || findings.Count == 0 ? "checked" : "not_applicable", "fixture")).ToList();
         return new SecurityAgentOutput(c.Files.Count == 0 ? [] : ["HTTP request → handler"], coverage, findings);

@@ -112,21 +112,22 @@ public sealed class DuplicateFinder(ProjectsDbContext projects)
         }
     }
 
-    /// <summary>Line numbers (in the new file) that a unified patch adds.</summary>
-    public static HashSet<int> AddedFromPatch(string patch)
+    /// <summary>Line numbers added on the right or removed on the left of a unified patch.</summary>
+    public static HashSet<int> AddedFromPatch(string patch, bool removed = false)
     {
-        var added = new HashSet<int>();
+        var changed = new HashSet<int>();
         var line = 0;
+        var marker = removed ? '-' : '+';
+        var other = removed ? '+' : '-';
         foreach (var raw in patch.Replace("\r\n", "\n").Split('\n'))
         {
-            var h = Regex.Match(raw, @"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@");
-            if (h.Success) { line = int.Parse(h.Groups[1].Value); continue; }
-            if (line == 0 || raw.StartsWith(@"\")) continue;
-            if (raw.StartsWith('+')) { added.Add(line); line++; }
-            else if (raw.StartsWith('-')) continue;
-            else line++;
+            var h = Regex.Match(raw, @"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@");
+            if (h.Success) { line = int.Parse(h.Groups[removed ? 1 : 2].Value); continue; }
+            if (line == 0 || raw.Length == 0 || raw[0] == other || raw[0] == '\\') continue;
+            if (raw[0] == marker) changed.Add(line);
+            if (raw[0] == marker || raw[0] == ' ') line++;
         }
-        return added;
+        return changed;
     }
 
     public static Finding ToFinding(CodeClone c, ReviewRun run, PullRequest pr, Repository repo, int number, DateTimeOffset now)

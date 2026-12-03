@@ -75,7 +75,7 @@ public static class ReviewEndpoints
     {
         f.Id, f.Code, f.Title, f.Summary, f.Severity, f.Verification, f.Status, f.FilePath, f.Line, f.EndLine, f.CommitSha, f.Category, f.CreatedAt, f.RequirementId,
         f.GitCommentUrl, f.ResolvedSha, f.ResolvedBy, gitThread = f.GitInline ? f.GitThreadState ?? "open" : null,
-        stale = run is not null && (run.Status == "Stale" || run.HeadSha != pr.HeadSha), reviewRunId = f.ReviewRunId, f.Origin, f.Condition, f.Impact,
+        stale = run is not null && (run.IsStale(pr)), reviewRunId = f.ReviewRunId, f.Origin, f.Condition, f.Impact,
         security = f.SecurityJson is null ? null : Json.Deserialize<SecurityDetail?>(f.SecurityJson, null),
     };
 
@@ -117,7 +117,7 @@ public static class ReviewEndpoints
                 {
                     p.Id, p.Number, p.Title, repo = a.Repo.FullName, repoId = p.RepoId, author = new { login = p.AuthorLogin, name = p.AuthorName }, p.CreatedAt, p.UpdatedAt,
                     p.HeadBranch, p.BaseBranch, p.HeadSha, p.State, p.Draft, p.HtmlUrl, p.Kind, p.Tracked,
-                    review = lr is null ? null : new { lr.Id, lr.Status, lr.HeadSha, stale = lr.HeadSha != p.HeadSha || lr.Status == "Stale", lr.CompletedAt },
+                    review = lr is null ? null : new { lr.Id, lr.Status, lr.HeadSha, stale = lr.IsStale(p), lr.CompletedAt },
                     findings = sev, findingsTotal = sev.Values.Sum(), access = a.State,
                 };
             }).ToList();
@@ -166,7 +166,7 @@ public static class ReviewEndpoints
         });
 
         // Manual re-run: a pull request is reviewed again (and tracked again); the repository scan entry scans the repository again.
-        g.MapPost("/pulls/{id:guid}/review", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, WebhookProcessor processor, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
+        g.MapPost("/pulls/{id:guid}/review", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, WebhookProcessor processor, PrSyncService sync, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
         {
             var (pr, a) = await LoadPr(id, projects, auth);
             if (!a.Actions().Contains("trigger")) throw AppException.Forbidden("action_denied", "Cần quyền ghi Git và quyền kích hoạt review.");
@@ -177,8 +177,12 @@ public static class ReviewEndpoints
                 await audit.WriteAsync("repo.scan_requested", "repository", a.Repo.Id.ToString(), new { }, pr.RepoId);
                 return Ok(new { outcome = "queued", Reason = "repo_scan", JobId = (Guid?)null });
             }
+            var host = auth.HostFor(a.Server);
+            var live = await host.GetPullAsync(a.Server, a.Ref, pr.Number, default)
+                ?? throw new AppException(404, "pull_not_found", "Không tìm thấy PR trên Git.");
+            pr = (await sync.UpsertAsync(a.Repo, live, false, default)).Pr;
             if (!pr.Tracked) await projects.Pulls.Where(p => p.Id == id).ExecuteUpdateAsync(u => u.SetProperty(p => p.Tracked, true));
-            var files = (await auth.HostFor(a.Server).GetPullFilesAsync(a.Server, a.Ref, pr.Number, default)).Select(f => f.Path).ToArray();
+            var files = (await host.GetPullFilesAsync(a.Server, a.Ref, pr.Number, default)).Select(f => f.Path).ToArray();
             var outcome = await processor.EvaluateAndQueueAsync(a.Repo, pr, "manual", user.DisplayName, files, null, null, default);
             await audit.WriteAsync("review.triggered", "pull_request", id.ToString(), new { pr.Number, outcome }, pr.RepoId);
             var run = await projects.TriggerRuns.AsNoTracking().Where(t => t.PrId == id).OrderByDescending(t => t.CreatedAt).FirstAsync();
@@ -262,7 +266,7 @@ public static class ReviewEndpoints
             var (pr, _) = await LoadPr(id, projects, auth);
             var run = runId is null ? await DisplayRun(db, id) : await LatestRun(db, id, runId);
             if (run is null) return Ok(new { run = (object?)null, items = Array.Empty<object>() });
-            var stale = run.HeadSha != pr.HeadSha || run.Status == "Stale";
+            var stale = run.IsStale(pr);
             var reqs = await db.Requirements.AsNoTracking().Where(r => r.ReviewRunId == run.Id).OrderBy(r => r.Order).ToListAsync();
             return Ok(new
             {
@@ -509,7 +513,7 @@ public static class ReviewEndpoints
     public static object RunDto(ReviewRun r, PullRequest pr) => new
     {
         r.Id, r.Status, r.StatusDetail, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
-        r.VerificationRunId, r.ReusedFromRunId, stale = r.Status == "Stale" || r.HeadSha != pr.HeadSha, currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
+        r.VerificationRunId, r.ReusedFromRunId, r.DiffFilesTotal, r.DiffFilesLoaded, stale = r.IsStale(pr), currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
         agentRuns = Json.Deserialize(r.AgentRunsJson, new List<Guid>()),
         security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null),
         securityChecklist = SecurityChecklist.All.Select(c => new { c.Id, c.Name, c.Cwe }),

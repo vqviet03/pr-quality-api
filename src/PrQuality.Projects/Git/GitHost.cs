@@ -19,12 +19,12 @@ public sealed record GitRepoRef(string Owner, string Name)
 
 public sealed record GitPullInfo(int Number, string Title, string Body, string AuthorId, string AuthorLogin, string? AuthorName,
     string HeadBranch, string BaseBranch, string HeadSha, string BaseSha, string State, bool Draft,
-    DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string HtmlUrl, string[] Labels);
+    DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string HtmlUrl, string[] Labels, int? ChangedFiles = null);
 
-public sealed record GitChangedFile(string Path, string Status, int Additions, int Deletions, string? Patch);
+public sealed record GitChangedFile(string Path, string Status, int Additions, int Deletions, string? Patch, string? PreviousPath = null);
 /// <summary>A file in a commit's tree. <see cref="Sha"/> identifies the content: same sha, same bytes.</summary>
 public sealed record GitTreeEntry(string Path, string Sha, long Size);
-public sealed record GitCheckRun(string Name, string Status, string? Conclusion, string? DetailsUrl, string? ConfigHash, DateTimeOffset? CompletedAt, string? Summary);
+public sealed record GitCheckRun(string Name, string Status, string? Conclusion, string? DetailsUrl, string? ConfigHash, DateTimeOffset? CompletedAt, string? Summary, string? HeadSha = null);
 public sealed record GitInlineComment(string Path, int Line, string Body);
 public sealed record GitPostedComment(string Id, string Url, string? Path, int? Line, string? Body = null);
 public sealed record GitReviewResult(string? ReviewId, string? ReviewUrl, List<GitPostedComment> Comments, bool InlineFellBackToSummary);

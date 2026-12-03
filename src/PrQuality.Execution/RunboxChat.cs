@@ -25,7 +25,7 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
         "You can see the whole working context with tools: the pull request on Git (get_pull_request), the platform's review (get_review) and fix options (get_solutions), " +
         "this session's state, environment and changes (get_session), its logs (get_session_logs) and the code of the running workspace (list_files, read_file, search_code, find_symbol, find_references). " +
         "Look things up before answering instead of saying you cannot see them; the conversation so far is given with each message. " +
-        "Reply to the developer in plain text first. Then write a line containing exactly " + Marker +
+        "Reply to the developer in Markdown first. Use fenced code blocks with language labels for code. Then write a line containing exactly " + Marker +
         " followed by JSON {\"proposal\":{\"kind\":\"code|test|mock|fixture|request\",\"title\":\"\",\"changes\":[{\"path\":\"\",\"before\":\"\",\"after\":\"\"}],\"request\":null}|null,\"filesRead\":[]}.";
 
     public async Task<JobOutcome> HandleAsync(JobContext ctx)
