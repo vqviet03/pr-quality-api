@@ -258,7 +258,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             }
             var files = await builder.FilesAsync(repo, run.HeadSha, changes, ct);
             ws = $"run-{run.Id:N}";
-            await runner.PrepareAsync(ws, files, rc, ct);
+            await runner.PrepareAsync(ws, files, rc, ct, waitForVm: false);
             await Log(run.Id, "system", "info", "", $"Workspace sẵn sàng tại commit {run.HeadSha[..Math.Min(7, run.HeadSha.Length)]} · phiên bản {run.VersionLabel}", ct);
             run.Status = "Running";
             await db.SaveChangesAsync(ct);
@@ -291,6 +291,13 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             await usage.RecordAsync(run.OrgId, "runner_seconds", (decimal)started.Elapsed.TotalSeconds, 0, repoId: run.RepoId, ct: CancellationToken.None);
             foreach (var l in listeners) await l.OnRunCompletedAsync(run, CancellationToken.None);
             return new JobOutcome.Done(new { run.Status });
+        }
+        catch (RunnerBusyException)
+        {
+            ws = ""; // The busy VM never reserved or prepared this workspace.
+            run.Status = "Queued";
+            await db.SaveChangesAsync(ct);
+            return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(15), "waiting_vm_runner");
         }
         catch (OperationCanceledException)
         {

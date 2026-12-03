@@ -160,12 +160,14 @@ public static partial class Workspaces
 /// <summary>Raised when a workspace no longer exists on the runner (for example after the runner restarted).</summary>
 public sealed class WorkspaceGoneException(string workspace) : Exception($"Workspace {workspace} no longer exists on the runner.");
 
+public sealed class RunnerBusyException() : InvalidOperationException("Runner VM đang chạy một workspace khác.");
+
 public static class RunnerPlacement
 {
     public static Task PrepareAsync(this IRunner runner, string workspace, IReadOnlyDictionary<string, string> files,
-        RuntimeConfig profile, CancellationToken ct)
+        RuntimeConfig profile, CancellationToken ct, bool waitForVm = true)
     {
-        if (runner is HybridRunner hybrid) return hybrid.PrepareAsync(workspace, files, profile.RunnerKind == "vm", ct);
+        if (runner is HybridRunner hybrid) return hybrid.PrepareAsync(workspace, files, profile.RunnerKind == "vm", ct, waitForVm);
         if (profile.RunnerKind == "vm") throw new InvalidOperationException("Hồ sơ cần VM nhưng runner VM chưa được cấu hình.");
         return runner.PrepareAsync(workspace, files, ct);
     }

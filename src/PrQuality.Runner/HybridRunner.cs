@@ -43,11 +43,11 @@ public sealed class HybridRunner : BackgroundService, IRunner
     public Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct) =>
         PrepareAsync(ws, files, false, ct);
 
-    public async Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, bool useVm, CancellationToken ct)
+    public async Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, bool useVm, CancellationToken ct, bool waitForVm = true)
     {
         if (!useVm) { await cloud.PrepareAsync(ws, files, ct); return; }
-        if (!await slot.WaitAsync(TimeSpan.FromMinutes(2), ct))
-            throw new RunnerUnavailableException(System.Net.HttpStatusCode.TooManyRequests, "Runner VM đang bận; job có thể thử lại.");
+        if (!await slot.WaitAsync(waitForVm ? TimeSpan.FromMinutes(2) : TimeSpan.Zero, ct))
+            throw new RunnerBusyException();
         try
         {
             await lifecycle.WaitAsync(ct);

@@ -31,6 +31,8 @@ A repository administrator can put `runnerKind: "vm"` into the existing Runbox p
 
 A saved Playwright scenario can set `config.role` to a configured name. The review planner receives the configured names and can reference one in a generated test. Each scenario opens a fresh browser context, signs in and verifies the role before enabling trace capture. The browser only navigates the app under test. Tests can interact with forms, assert visibility and check that a downloadable file arrives. Seed and reset application data through repository mocks or a test-only database owned by the workspace.
 
+The solution-check agent can reuse these roles for its before/after runs. On a single managed VM, the second job waits in the queue. Replay frames start after role verification, and an incomplete runner execution stops the check without turning the setup issue into a code-fix instruction.
+
 ## Staging acceptance
 
 - Run a job requiring the VM with no instance present and confirm creation, readiness, a browser result, workspace cleanup and idle stop.

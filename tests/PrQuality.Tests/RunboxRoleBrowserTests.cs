@@ -52,6 +52,11 @@ public sealed class RunboxRoleBrowserTests
             Assert.True(good.Result.GetProperty("status").GetString() == "passed", good.Result.GetRawText());
             Assert.NotNull(good.Screenshot);
             Assert.NotNull(good.Trace);
+            var replay = good.Result.GetProperty("steps").EnumerateArray().ToList();
+            Assert.False(replay.First().TryGetProperty("frame", out _));
+            Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "open" && step.TryGetProperty("frame", out _));
+            Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "expectText" &&
+                step.TryGetProperty("box", out _) && step.TryGetProperty("frame", out _));
             var bad = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role with { VerifyText = "Viewer" }), default);
             Assert.Equal("error", bad.Result.GetProperty("status").GetString());
             Assert.Null(bad.Screenshot);
