@@ -59,6 +59,9 @@ else
 fi
 gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$VM_SA" \
   --role "projects/$PROJECT/roles/$ROLE" --condition None >/dev/null
+# Starting a VM that carries a service account requires acting as that account (iam.serviceAccounts.actAs), on it only.
+gcloud iam service-accounts add-iam-policy-binding "$RUNNER_VM_SA" \
+  --member "serviceAccount:$VM_SA" --role roles/iam.serviceAccountUser >/dev/null
 
 echo "› Deploy account may create and update the runner VM"
 gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$DEPLOY_SA" \

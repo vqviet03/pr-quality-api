@@ -154,6 +154,8 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
             await Task.Delay(TimeSpan.FromSeconds(2), ct);
             op = (await RequestAsync(HttpMethod.Get, $"{Zonal}/operations/{operation}", null, ct))!;
         }
+        if (op["error"]?["errors"] is JsonArray { Count: > 0 } errors)
+            throw new InvalidOperationException("Compute Engine: " + string.Join("; ", errors.Select(e => $"{e?["code"]}: {e?["message"]}")));
         if (op["error"] is not null) throw new InvalidOperationException($"Compute Engine operation failed ({op["error"]?["errors"]?[0]?["code"]}).");
     }
 
@@ -171,7 +173,13 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         if (body is not null) request.Content = JsonContent.Create(body);
         using var result = await http.SendAsync(request, ct);
         if (allowMissing && result.StatusCode == HttpStatusCode.NotFound) return null;
-        result.EnsureSuccessStatusCode();
+        if (!result.IsSuccessStatusCode)
+        {
+            // Keep Google's explanation (e.g. "Required 'iam.serviceAccounts.actAs' permission"): the status alone says nothing.
+            string? detail = null;
+            try { detail = (await result.Content.ReadFromJsonAsync<JsonObject>(ct))?["error"]?["message"]?.GetValue<string>(); } catch (Exception) { }
+            throw new HttpRequestException($"Compute Engine {(int)result.StatusCode} on {method} {path.Split('/').Last()}: {detail ?? result.ReasonPhrase}", null, result.StatusCode);
+        }
         return await result.Content.ReadFromJsonAsync<JsonObject>(ct);
     }
 
