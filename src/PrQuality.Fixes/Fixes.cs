@@ -543,6 +543,14 @@ public static class FixesEndpoints
                 await db.SaveChangesAsync();
                 await AddEventAsync(db, id, user, "đã chấp nhận giải pháp", clock);
                 await audit.WriteAsync("solution.accepted", "solution", id.ToString(), new { s.Label, f.Code }, a.Repo.Id);
+                // A fix is on its way: an open or acknowledged finding is now being fixed.
+                if (f.Status is FindingStatus.Open or FindingStatus.Acknowledged)
+                {
+                    var from = f.Status;
+                    await review.Findings.Where(x => x.PrId == f.PrId && x.Code == f.Code).ExecuteUpdateAsync(u => u.SetProperty(x => x.Status, FindingStatus.Fixing));
+                    review.StatusChanges.Add(new FindingStatusChange { Id = Guid.NewGuid(), PrId = f.PrId, Code = f.Code, From = from, To = FindingStatus.Fixing, Note = $"Chấp nhận giải pháp {s.Label}", ByKind = "solution", ByUser = user.UserId, ByName = user.DisplayName, At = clock.UtcNow });
+                    await review.SaveChangesAsync();
+                }
             }
             return Ok(new { ok = true });
         });
@@ -742,8 +750,14 @@ public static class FixesEndpoints
                 };
                 op.Status = "Done"; op.ResultSha = result.Sha; op.ResultUrl = result.Url; op.PullNumber = result.PullNumber; op.CompletedAt = clock.UtcNow;
                 ap.ConsumedAt = clock.UtcNow; s.Status = "Published";
+                // Written to Git: the finding waits for the pull request to be reviewed (a later review resolves it).
                 var finding = await review.Findings.FirstAsync(x => x.Id == f.Id);
-                finding.Status = "fixing";
+                if (FindingStatus.IsActive(finding.Status))
+                {
+                    var from = finding.Status;
+                    foreach (var copy in await review.Findings.Where(x => x.PrId == finding.PrId && x.Code == finding.Code).ToListAsync()) copy.Status = FindingStatus.AwaitingReview;
+                    review.StatusChanges.Add(new FindingStatusChange { Id = Guid.NewGuid(), PrId = finding.PrId, Code = finding.Code, From = from, To = FindingStatus.AwaitingReview, Note = $"Giải pháp {s.Label} đã ghi Git", ByKind = "solution", ByUser = user.UserId, ByName = user.DisplayName, At = clock.UtcNow });
+                }
                 await review.SaveChangesAsync();
                 await db.SaveChangesAsync();
                 await transaction.CommitAsync();
