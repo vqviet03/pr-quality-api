@@ -151,10 +151,48 @@ public static class ExecutionEndpoints
             });
         });
 
+        // Runner VM: how long it stays on after the last workspace on it ended (0 = stop at once). The VM serves the whole
+        // installation, so only organization admins may change it.
+        app.MapGet("/v1/admin/runner-vm", async (IServiceProvider sp, Access.AccessPolicy policy, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Access.Permissions.OpsHealth);
+            return Ok(await RunnerVmDto(sp, ct));
+        });
+        app.MapPut("/v1/admin/runner-vm", async (RunnerVmRequest req, IServiceProvider sp, ExecutionDbContext db, Access.AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Access.Permissions.OrgAdmin);
+            if (sp.GetService<HybridRunner>() is null) throw AppException.Conflict("runner_vm_disabled", "Máy chạy thử chưa được bật cho hệ thống này.");
+            if (req.IdleMinutes is < 0 or > HybridRunner.MaxIdleMinutes)
+                throw AppException.BadRequest("invalid_idle_minutes", $"Thời gian chờ tắt phải từ 0 đến {HybridRunner.MaxIdleMinutes} phút.");
+            var row = await db.RunnerSettings.FirstOrDefaultAsync(s => s.Key == "vm", ct);
+            if (row is null) db.RunnerSettings.Add(row = new RunnerSetting { Key = "vm" });
+            row.IdleMinutes = req.IdleMinutes; row.UpdatedBy = user.UserId; row.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync(ct);
+            sp.GetService<RunnerVmSettings>()?.Forget();
+            return Ok(await RunnerVmDto(sp, ct));
+        });
+
         var runbox = app.MapGroup("/v1/runbox");
         MapRunbox(runbox);
         RunboxEnvEndpoints.MapRunboxGuide(runbox);
         app.MapRunboxEnvironments();
+    }
+
+    private static async Task<object> RunnerVmDto(IServiceProvider sp, CancellationToken ct)
+    {
+        var hybrid = sp.GetService<HybridRunner>();
+        if (hybrid is null) return new { enabled = false };
+        var db = sp.GetRequiredService<ExecutionDbContext>();
+        var row = await db.RunnerSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "vm", ct);
+        string status;
+        try { status = await hybrid.VmStatusAsync(ct); } catch (Exception) { status = "UNKNOWN"; }
+        var (busy, idleSince) = hybrid.Usage;
+        return new
+        {
+            enabled = true, name = hybrid.VmName, status, busy, idleSince = busy ? (DateTimeOffset?)null : idleSince,
+            idleMinutes = row?.IdleMinutes, defaultIdleMinutes = (int)hybrid.DefaultIdle.TotalMinutes, maxIdleMinutes = HybridRunner.MaxIdleMinutes,
+            updatedAt = row?.UpdatedAt,
+        };
     }
 
     public static void RequireRunOwner(Run run, ICurrentUser user)
@@ -714,6 +752,7 @@ public sealed record TerminalRequest(string Command);
 public sealed record HttpToolRequest(string Method, string Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, string? Body);
 public sealed record RerunRequest(string? Target);
 public sealed record ScreenshotRequest(string? Route, int[]? Viewport);
+public sealed record RunnerVmRequest(int? IdleMinutes);
 
 public static class ExecutionRegistration
 {
@@ -724,6 +763,8 @@ public static class ExecutionRegistration
         if (config.GetValue("Runner:Vm:Enabled", false))
         {
             s.AddSingleton<ComputeVm>();
+            s.AddSingleton<RunnerVmSettings>();
+            s.AddSingleton<IRunnerVmSettings>(sp => sp.GetRequiredService<RunnerVmSettings>());
             s.AddSingleton<HybridRunner>();
             s.AddSingleton<IRunner>(sp => sp.GetRequiredService<HybridRunner>());
             s.AddHostedService(sp => sp.GetRequiredService<HybridRunner>());

@@ -73,6 +73,12 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         }
     }
 
+    public string InstanceName => Name;
+
+    /// <summary>Compute Engine status of the runner VM (RUNNING, STOPPING, TERMINATED…), or MISSING when it does not exist.</summary>
+    public async Task<string> StatusAsync(CancellationToken ct) =>
+        (await RequestAsync(HttpMethod.Get, Instance, null, ct, allowMissing: true))?["status"]?.GetValue<string>() ?? "MISSING";
+
     public async Task<bool> StopAsync(CancellationToken ct)
     {
         var vm = await RequestAsync(HttpMethod.Get, Instance, null, ct, allowMissing: true);

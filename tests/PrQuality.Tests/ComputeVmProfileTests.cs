@@ -56,6 +56,31 @@ public sealed class ComputeVmProfileTests
     public void Plain_http_only_to_a_private_address(string url, bool ok) =>
         Assert.Equal(ok, HybridRunner.IsPrivate(new Uri(url)));
 
+    [Theory]
+    [InlineData(null, 15)]
+    [InlineData(0, 0)]
+    [InlineData(5, 5)]
+    [InlineData(500, 60)]
+    public async Task The_owner_decides_how_long_the_VM_stays_on_after_its_last_workspace(int? setting, int expectedMinutes)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Remote:Url"] = "https://runner.example.com", ["Runner:Vm:Url"] = "http://10.138.0.9:8080",
+            ["Runner:Vm:Token"] = new string('t', 32), ["Runner:Vm:IdleMinutes"] = "15",
+            ["Runner:Vm:Project"] = "project", ["Runner:Vm:Zone"] = "zone", ["Runner:Vm:Instance"] = "prq-runner-vm",
+        }).Build();
+        using var vm = new ComputeVm(config, new FakeCompute());
+        var runner = new HybridRunner(config, Microsoft.Extensions.Logging.Abstractions.NullLogger<RemoteRunner>.Instance,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<HybridRunner>.Instance, vm, new FixedSettings(setting));
+        Assert.Equal(TimeSpan.FromMinutes(expectedMinutes), await runner.IdleAsync(default));
+        Assert.Equal(TimeSpan.FromMinutes(15), runner.DefaultIdle);
+    }
+
+    private sealed class FixedSettings(int? minutes) : IRunnerVmSettings
+    {
+        public Task<int?> IdleMinutesAsync(CancellationToken ct) => Task.FromResult(minutes);
+    }
+
     [Fact]
     public async Task Creates_a_VM_once_reuses_its_disk_and_caps_resize_at_20_GB()
     {

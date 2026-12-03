@@ -203,3 +203,11 @@ public static class RunnerPlacement
         return runner.PrepareAsync(workspace, files, ct);
     }
 }
+
+
+/// <summary>Owner-editable settings of the managed runner VM (stored by the application, read by <see cref="HybridRunner"/>).</summary>
+public interface IRunnerVmSettings
+{
+    /// <summary>Minutes the VM stays on after the last workspace on it ended (0 = stop at once); null = use the configured default.</summary>
+    Task<int?> IdleMinutesAsync(CancellationToken ct);
+}

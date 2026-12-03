@@ -36,6 +36,7 @@ Overrides for `provision.sh` (environment variables): `ZONE`, `PRQ_RUNNER_MACHIN
 - **First run after idle:** the VM boots in about one minute. The run log says "Đang bật máy chạy thử…".
 - **The VM is busy:** a second run at the same time goes to Cloud Run.
 - **Spot capacity:** Google may refuse to start a Spot VM (stockout) or stop it during a run (preemption). On a refused start, the run goes to Cloud Run with a notice. On a preemption, the run restarts its environment, and the next start falls back if the VM cannot come back.
+- **Idle stop:** an organization admin sets how long the VM stays on after the last workspace on it ended, under **Quản trị → Máy chạy thử**. The range is 0 (stop at once) to 60 minutes. The setting is stored in `execution.runner_settings` and applies within seconds, without a deploy. Without a setting, `Runner__Vm__IdleMinutes` applies (15 from `provision.sh`). The VM is never stopped while a workspace is on it.
 - **Disk:** setup that reports `ENOSPC` grows the disk to 15 GB and then 20 GB at most (`Runner__Vm__MaxDiskGb`).
 - **Cost:** the 10 GB balanced disk costs about $1 a month. Running time is billed at the Spot price for 2 vCPU and 4 GB plus an ephemeral IP, a few cents an hour. A stopped VM incurs no compute charge.
 - **Transient runner errors (429/502/503/504):** retried with backoff. Environment restarts wait 5, 15, 30 and 45 seconds, and the log says why.
