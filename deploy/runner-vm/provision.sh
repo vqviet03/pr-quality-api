@@ -82,7 +82,7 @@ else
 fi
 
 wait_for_boot() {
-  echo "› Checking network isolation on $NAME for release $RELEASE" >&2
+  echo "› Checking network isolation and the npm registry on $NAME for release $RELEASE" >&2
   local out marker="release=$RELEASE attempt=$BOOT_ATTEMPT"
   for _ in $(seq 1 48); do
     out=$(instance get-serial-port-output "$NAME" --port 1 2>/dev/null || true)
@@ -127,11 +127,11 @@ if [ "$VERIFY_BOOT" = 1 ]; then
     wait_for_boot || status=$?
     if [ "$status" = 0 ]; then break; fi
     if [ "$status" = 2 ]; then grow_boot_disk; continue; fi
-    echo "::error::Runner VM did not verify Linux network isolation for release $RELEASE." >&2
+    echo "::error::Runner VM did not verify Linux network isolation and npm registry access for release $RELEASE." >&2
     exit 1
   done
   instance add-metadata "$NAME" --metadata "prq-runner-verified-bootstrap=$BOOTSTRAP_HASH" >/dev/null
-  echo "› Runner VM verified Linux network isolation for release $RELEASE" >&2
+  echo "› Runner VM verified Linux network isolation and an npm tarball download for release $RELEASE" >&2
 fi
 
 [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$TOKEN"

@@ -57,9 +57,13 @@ if disk_pressure; then clear_cache; fi
 # allows it with this capability); NET_ADMIN brings loopback up inside it. Commands of repository code drop both: they run
 # as an unprivileged per-workspace uid.
 STAGE=container-start
-RUN_CONFIG=netns-2
+RUN_CONFIG=netns-3
 CURRENT="$(docker inspect -f '{{.Config.Image}} {{index .Config.Labels "prq-runner-config"}}' prq-runner 2>/dev/null || true)"
 if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
+  old_resolver=$(docker inspect -f '{{.ResolvConfPath}}' prq-runner 2>/dev/null || true)
+  if [ -f "$old_resolver" ] && grep -Eq '^nameserver[[:space:]]+169\.254\.169\.254([[:space:]]|$)' "$old_resolver"; then
+    log 'previous runner inherited its DNS resolver from the blocked GCE metadata address'
+  fi
   # A legacy container can auto-start with Docker before this script has pulled the new release.
   # Withdraw it before pulling so callers cannot mistake its health response for the new runner.
   docker stop prq-runner >/dev/null 2>&1 || true
@@ -96,6 +100,7 @@ if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
   docker run -d --name prq-runner --restart on-failure:3 --user 0:0 \
     --label "prq-runner-config=$RUN_CONFIG" \
     --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+    --dns 8.8.8.8 --dns 8.8.4.4 \
     -p "$IP:8080:8080" \
     -e Runner__Sandbox=linux \
     -e Runner__Service__Token="$TOKEN" -e Runner__Id="vm:$NAME" \
@@ -108,13 +113,37 @@ else
   docker start prq-runner >/dev/null 2>&1 || true
 fi
 
+# GCE's default resolver shares the metadata IP that the Docker firewall blocks. Check actual
+# registry access with the same privilege drop as dependency commands and an empty npm cache.
+probe_npm() {
+  timeout 20s docker exec prq-runner setpriv --reuid=nobody --regid=nogroup --clear-groups \
+    --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs sh -eu -c '
+      scratch=$(mktemp -d)
+      trap '\''rm -rf "$scratch"'\'' EXIT
+      cd "$scratch"
+      export HOME="$scratch"
+      npm pack --dry-run --ignore-scripts --fetch-retries=0 --fetch-timeout=10000 --cache "$scratch/cache" \
+        https://registry.npmjs.org/word-wrap/-/word-wrap-1.2.5.tgz
+    '
+}
+
 STAGE=isolation-check
 for _ in $(seq 1 60); do
   if health=$(curl -fsS --max-time 3 "http://$IP:8080/healthz" 2>/dev/null); then
     # The API only uses a runner that isolates each workspace's network; say so here instead of on the first session.
     if grep -q '"isolation":"linux"' <<<"$health"; then
-      log "ready release=$RELEASE attempt=$BOOT_ATTEMPT"
-      exit 0
+      STAGE=dependency-registry
+      for _ in 1 2; do
+        if npm_output=$(probe_npm 2>&1); then
+          log "npm registry download verified release=$RELEASE attempt=$BOOT_ATTEMPT"
+          log "ready release=$RELEASE attempt=$BOOT_ATTEMPT"
+          exit 0
+        fi
+        sleep 2
+      done
+      npm_error=$(grep -m 1 -E '^npm (error|ERR!) code [A-Z0-9_]+' <<<"$npm_output" || true)
+      log "startup-failed release=$RELEASE attempt=$BOOT_ATTEMPT stage=$STAGE ${npm_error:-npm tarball probe failed}"
+      exit 1
     fi
     # Print only the kernel/tool diagnostic, never the token or the container environment.
     diagnostic=$(docker exec prq-runner unshare -n sh -c 'ip link set lo up' 2>&1) || true
