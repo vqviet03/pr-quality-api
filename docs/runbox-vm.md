@@ -1,8 +1,50 @@
 # Runbox VM runner
 
-Cloud Run remains the default runner. Enable VM provisioning only in the single API/worker process that owns the workspace queue and live Runbox sessions. VM reservations are process-local. Keep the mode disabled if the API and worker are deployed as separate processes or replicas.
+Runbox runs repository apps on a **Spot VM** (2 vCPU, 4 GB RAM plus 2 GB swap, 10 GB disk), and Cloud Run is the fallback. The API turns the VM on for a run and stops it after 15 idle minutes, keeping the disk. A stopped VM is billed only for its disk. Cloud Run (1 vCPU, 2 GiB, one instance) was too small for `npm install` and a dev server, and returned `429 Rate exceeded` under load.
 
-## Google Cloud configuration
+The VM mode is process-local. Keep it on only while one API process owns the workspace queue, which is how `deploy/vm` runs.
+
+## Setup (once per Google Cloud project)
+
+Every setting is a script in `deploy/runner-vm/`, so a new project or environment is set up the same way.
+
+1. A project owner runs this in Cloud Shell, after `deploy/vm/gcp-create.sh`:
+
+   ```bash
+   bash deploy/runner-vm/setup-gcp.sh <project-id> [region]
+   ```
+
+   It is idempotent. It creates:
+   - the `prq-runner-vm` service account, which may only pull images from the `prq` repository;
+   - a firewall rule that opens port 8080 to the API VM (tag `prq-vm`) only;
+   - a fixed private address;
+   - a custom role that lets the API VM get, start and stop the runner VM, and nothing else;
+   - deploy-account rights to create and update that one VM.
+
+   It also sets the GitHub variable `RUNNER_VM_ENABLED=true`.
+2. The next deploy (`.github/workflows/deploy.yml`, step **Runner VM**) runs `deploy/runner-vm/provision.sh`. That script creates the VM on the first deploy and, on later deploys, only points the VM's metadata at the new runner image. The script writes the `Runner__Vm__*` settings into the API's `.env`, including a generated runner token that is never committed. If the step fails, the deploy continues with Cloud Run only.
+3. On every boot, `deploy/runner-vm/startup.sh` does the following:
+   - installs Docker once and adds the 2 GB swap;
+   - blocks the metadata server for containers;
+   - prunes old images, and clears the dependency caches when the disk is over 85% full;
+   - pulls the runner image named in metadata when it changed, and starts it on the private address.
+
+Overrides for `provision.sh` (environment variables): `ZONE`, `PRQ_RUNNER_MACHINE` (default `e2-custom-2-4096`), `PRQ_RUNNER_DISK_GB` (default `10`), `PRQ_RUNNER_SPOT` (`false` for a standard VM). To turn the VM off, set `RUNNER_VM_ENABLED=false` and deploy. The API then uses Cloud Run only.
+
+## Behaviour
+
+- **First run after idle:** the VM boots in about one minute. The run log says "Đang bật máy chạy thử…".
+- **The VM is busy:** a second run at the same time goes to Cloud Run.
+- **Spot capacity:** Google may refuse to start a Spot VM (stockout) or stop it during a run (preemption). On a refused start, the run goes to Cloud Run with a notice. On a preemption, the run restarts its environment, and the next start falls back if the VM cannot come back.
+- **Disk:** setup that reports `ENOSPC` grows the disk to 15 GB and then 20 GB at most (`Runner__Vm__MaxDiskGb`).
+- **Cost:** the 10 GB balanced disk costs about $1 a month. Running time is billed at the Spot price for 2 vCPU and 4 GB plus an ephemeral IP, a few cents an hour. A stopped VM incurs no compute charge.
+- **Transient runner errors (429/502/503/504):** retried with backoff. Environment restarts wait 5, 15, 30 and 45 seconds, and the log says why.
+
+## Template mode (alternative)
+
+Instead of `provision.sh`, the API can create the VM itself from an instance template (`Runner__Vm__Template`) with no service account and no public IP, described below.
+
+### Template configuration
 
 1. Build a Compute Engine runner image with the RunnerHost from this release, Node and Playwright Chromium. Run it at boot with `Runner__Sandbox=linux` and a persistent workspace/cache root. Configure the guest to grow the boot filesystem when the disk is enlarged.
 2. Create a global instance template using that image and a **10 GB** boot disk. Disable boot disk auto-delete. Give the template one private network interface, no public IP and no attached service account. Permit VPC ingress to the guest's HTTPS runner endpoint only from the controller. Deny guest access to metadata and internal services from workspace users. Limit dependency downloads to your package proxy or approved registries. Do not expose a privileged Docker socket to repository processes. Configure a Compute Engine maximum run duration with stop as the termination action if you need a limit independent of the controller.

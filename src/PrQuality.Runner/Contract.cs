@@ -170,6 +170,29 @@ public sealed class WorkspaceGoneException(string workspace) : Exception($"Works
 
 public sealed class RunnerBusyException() : InvalidOperationException("Runner VM đang chạy một workspace khác.");
 
+/// <summary>
+/// Short notes about the runner for the person waiting (starting the VM, using the fallback runner). The caller sets where
+/// they go for the current flow (a Runbox session's log); without one they are dropped.
+/// </summary>
+public static class RunnerNotice
+{
+    private static readonly AsyncLocal<Func<string, Task>?> Current = new();
+
+    public static IDisposable Use(Func<string, Task> say)
+    {
+        var previous = Current.Value;
+        Current.Value = say;
+        return new Restore(previous);
+    }
+
+    public static Task SayAsync(string text) => Current.Value is { } say ? say(text) : Task.CompletedTask;
+
+    private sealed class Restore(Func<string, Task>? previous) : IDisposable
+    {
+        public void Dispose() => Current.Value = previous;
+    }
+}
+
 public static class RunnerPlacement
 {
     public static Task PrepareAsync(this IRunner runner, string workspace, IReadOnlyDictionary<string, string> files,

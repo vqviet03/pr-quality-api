@@ -109,6 +109,19 @@ jobs:
           [ "$code" = 403 ] || [ "$code" = 401 ] || { echo "::error::Runner answered $code to an anonymous request"; exit 1; }
           echo "Runner at $url (anonymous request refused with $code)"
 
+      # Spot VM runner (2 vCPU, 4 GB, 10 GB disk), the default runner; Cloud Run above stays as the fallback. Turned on by the
+      # repository variable RUNNER_VM_ENABLED=true after deploy/runner-vm/setup-gcp.sh ran once. If this step fails the API
+      # is still deployed, with Cloud Run only.
+      - name: Runner VM
+        id: runner_vm
+        if: vars.RUNNER_VM_ENABLED == 'true'
+        continue-on-error: true
+        env:
+          IMAGE: ${{ steps.runner_image.outputs.image }}
+        run: |
+          bash deploy/runner-vm/provision.sh "$RUNNER_TEMP/runner-vm.env"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
       - name: SSH
         env:
           VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
@@ -131,9 +144,10 @@ jobs:
           ls -lh "$RUNNER_TEMP/release.tgz"
           scp "$RUNNER_TEMP/release.tgz" deploy/vm/deploy.sh prq:/opt/prq/incoming/
           # The runner settings come from this deploy; everything else from the PRQ_ENV_FILE secret.
-          { printf '%s\n' "$PRQ_ENV_FILE" | grep -vE '^Runner__(Mode|Remote__Url|Remote__Token)='
+          { printf '%s\n' "$PRQ_ENV_FILE" | grep -vE '^Runner__(Mode|Remote__Url|Remote__Token|Vm__[A-Za-z]+)='
             echo "Runner__Mode=remote"
             echo "Runner__Remote__Url=${{ steps.runner.outputs.url }}"
+            if [ "${{ steps.runner_vm.outputs.ok }}" = true ]; then cat "$RUNNER_TEMP/runner-vm.env"; fi
           } | ssh prq 'umask 077 && cat > /opt/prq/.env'
 
       - name: Deploy API to the VM

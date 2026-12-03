@@ -18,30 +18,56 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
     private string Zonal => $"projects/{Project}/zones/{Zone}";
     private string Instance => $"{Zonal}/instances/{Uri.EscapeDataString(Name)}";
 
-    public async Task StartAsync(CancellationToken ct)
+    /// <summary>The runner VM's own service account (it only pulls the runner image), if it has one.</summary>
+    private string? AllowedServiceAccount => config["Runner:Vm:ServiceAccount"] is { Length: > 0 } sa ? sa : null;
+    /// <summary>An ephemeral public address for downloads (no inbound rule reaches it), instead of Cloud NAT.</summary>
+    private bool AllowExternalIp => config.GetValue("Runner:Vm:AllowExternalIp", false);
+    private int MaxDiskGb => Math.Clamp(config.GetValue("Runner:Vm:MaxDiskGb", 20), 10, 20);
+
+    /// <summary>
+    /// Makes sure the runner VM is running. Returns true when it had to be started (or created), so callers can say that
+    /// starting takes about a minute. A Spot VM that Google stopped is simply started again; when Google has no Spot capacity
+    /// the start fails with the operation's error code (for example ZONE_RESOURCE_POOL_EXHAUSTED).
+    /// </summary>
+    public async Task<bool> StartAsync(CancellationToken ct, Func<string, Task>? notice = null)
     {
         var vm = await RequestAsync(HttpMethod.Get, Instance, null, ct, allowMissing: true);
+        var started = false;
         if (vm is null)
         {
+            if (config["Runner:Vm:Template"] is not { Length: > 0 })
+                throw new InvalidOperationException($"Runner VM {Name} does not exist. Run deploy/runner-vm/provision.sh (the deploy workflow runs it).");
+            if (notice is not null) await notice("Đang tạo máy chạy thử (lần đầu mất vài phút)…");
+            started = true;
             var template = Uri.EscapeDataString(Setting("Template"));
             var path = $"projects/{Project}/global/instanceTemplates/{template}";
             var properties = (await RequestAsync(HttpMethod.Get, path, null, ct))!["properties"];
-            ValidateTemplate(properties);
+            ValidateTemplate(properties, AllowedServiceAccount, AllowExternalIp);
             await ChangeAsync(HttpMethod.Post, $"{Zonal}/instances?sourceInstanceTemplate={Uri.EscapeDataString("https://www.googleapis.com/compute/v1/" + path)}",
                 new { name = Name, labels = new Dictionary<string, string> { ["prq-runner"] = "managed" } }, ct);
         }
         else
         {
             ValidateInstance(vm);
-            if (vm["status"]?.GetValue<string>() == "TERMINATED")
-                await ChangeAsync(HttpMethod.Post, Instance + "/start", null, ct);
+            // Being stopped (idle stop, or Google reclaiming a Spot VM): wait until it is down, then start it again.
+            while (vm["status"]?.GetValue<string>() is "STOPPING" or "SUSPENDING")
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                vm = (await RequestAsync(HttpMethod.Get, Instance, null, ct))!;
+            }
+            if (vm["status"]?.GetValue<string>() is "TERMINATED" or "STOPPED" or "SUSPENDED")
+            {
+                if (notice is not null) await notice("Đang bật máy chạy thử, khoảng 1 phút…");
+                started = true;
+                await ChangeAsync(HttpMethod.Post, Instance + (vm["status"]?.GetValue<string>() == "SUSPENDED" ? "/resume" : "/start"), null, ct);
+            }
         }
         while (true)
         {
             vm = (await RequestAsync(HttpMethod.Get, Instance, null, ct))!;
             ValidateInstance(vm);
             var status = vm["status"]?.GetValue<string>();
-            if (status == "RUNNING") return;
+            if (status == "RUNNING") return started;
             if (status is not ("PROVISIONING" or "STAGING" or "REPAIRING")) throw new InvalidOperationException($"Runner VM is {status}.");
             await Task.Delay(TimeSpan.FromSeconds(2), ct);
         }
@@ -68,25 +94,26 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         var path = $"{Zonal}/disks/{Uri.EscapeDataString(diskName)}";
         var size = int.Parse((await RequestAsync(HttpMethod.Get, path, null, ct))!["sizeGb"]!.ToString(), System.Globalization.CultureInfo.InvariantCulture);
         var next = size < 15 ? 15 : size < 20 ? 20 : 0;
+        if (next > MaxDiskGb) next = 0;
         if (next == 0) return false;
         if (!await StopAsync(ct)) throw new InvalidOperationException("Runner VM must stop before resizing.");
         await ChangeAsync(HttpMethod.Post, path + "/resize", new { sizeGb = next.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct);
         return true;
     }
 
-    internal static void ValidateTemplate(JsonNode? properties)
+    internal static void ValidateTemplate(JsonNode? properties, string? serviceAccount = null, bool externalIp = false)
     {
         var disk = (properties?["disks"] as JsonArray)?.SingleOrDefault(d => IsTrue(d?["boot"]));
         if (disk?["initializeParams"]?["diskSizeGb"]?.ToString() != "10" || disk["autoDelete"]?.GetValue<bool>() != false)
             throw new InvalidOperationException("Runner template must use a retained 10 GB boot disk.");
-        ValidateNetworkAndIdentity(properties);
+        ValidateNetworkAndIdentity(properties, serviceAccount, externalIp);
     }
 
-    private static void ValidateInstance(JsonNode instance)
+    private void ValidateInstance(JsonNode instance)
     {
         if (instance["labels"]?["prq-runner"]?.GetValue<string>() != "managed")
             throw new InvalidOperationException("The configured instance is not a managed PR Quality runner.");
-        ValidateNetworkAndIdentity(instance);
+        ValidateNetworkAndIdentity(instance, AllowedServiceAccount, AllowExternalIp);
         var disk = (instance["disks"] as JsonArray)?.SingleOrDefault(d => IsTrue(d?["boot"]));
         if (disk?["autoDelete"]?.GetValue<bool>() != false)
             throw new InvalidOperationException("Runner VM must retain its boot disk.");
@@ -94,12 +121,20 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
             throw new InvalidOperationException("Runner VM exceeds the 20 GB disk limit.");
     }
 
-    private static void ValidateNetworkAndIdentity(JsonNode? vm)
+    /// <summary>
+    /// One network interface; no service account unless it is the configured runner account (which may only pull the runner
+    /// image, and which workspace containers cannot reach because the guest blocks the metadata server for them); no public
+    /// address unless an ephemeral one is allowed for downloads.
+    /// </summary>
+    internal static void ValidateNetworkAndIdentity(JsonNode? vm, string? serviceAccount = null, bool externalIp = false)
     {
-        if (vm?["serviceAccounts"] is JsonArray { Count: > 0 } ||
+        var accounts = vm?["serviceAccounts"] as JsonArray ?? [];
+        var accountOk = accounts.Count == 0 || serviceAccount is not null && accounts.Count == 1 &&
+            string.Equals(accounts[0]?["email"]?.GetValue<string>(), serviceAccount, StringComparison.OrdinalIgnoreCase);
+        if (!accountOk ||
             vm?["networkInterfaces"] is not JsonArray { Count: 1 } networks ||
-            networks.Any(n => n?["accessConfigs"] is JsonArray { Count: > 0 } || n?["ipv6AccessConfigs"] is JsonArray { Count: > 0 }))
-            throw new InvalidOperationException("Runner VM requires a private interface and no attached service account.");
+            networks.Any(n => (!externalIp && n?["accessConfigs"] is JsonArray { Count: > 0 }) || n?["ipv6AccessConfigs"] is JsonArray { Count: > 0 }))
+            throw new InvalidOperationException("Runner VM must have one network interface, no public address unless allowed, and no service account other than the runner's.");
     }
 
     private static bool IsTrue(JsonNode? node) => node?.GetValue<bool>() == true;

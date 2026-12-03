@@ -26,6 +26,36 @@ public sealed class ComputeVmProfileTests
         else Assert.Throws<InvalidOperationException>(() => ComputeVm.ValidateTemplate(properties));
     }
 
+    [Theory]
+    [InlineData("prq-runner-vm@p.iam.gserviceaccount.com", true, true)]
+    [InlineData("other@p.iam.gserviceaccount.com", true, false)]
+    [InlineData(null, true, true)]
+    public void A_Spot_runner_may_carry_only_its_own_account(string? email, bool externalIp, bool allowed)
+    {
+        var vm = JsonNode.Parse("""{"networkInterfaces":[{"accessConfigs":[{}]}]}""")!;
+        if (email is not null) vm["serviceAccounts"] = new JsonArray(new JsonObject { ["email"] = email });
+        void Check() => ComputeVm.ValidateNetworkAndIdentity(vm, "prq-runner-vm@p.iam.gserviceaccount.com", externalIp);
+        if (allowed) Check(); else Assert.Throws<InvalidOperationException>(Check);
+    }
+
+    [Fact]
+    public void An_external_address_needs_to_be_allowed()
+    {
+        var vm = JsonNode.Parse("""{"networkInterfaces":[{"accessConfigs":[{}]}]}""")!;
+        Assert.Throws<InvalidOperationException>(() => ComputeVm.ValidateNetworkAndIdentity(vm));
+        ComputeVm.ValidateNetworkAndIdentity(vm, externalIp: true);
+    }
+
+    [Theory]
+    [InlineData("http://10.138.0.5:8080", true)]
+    [InlineData("http://172.20.1.1:8080", true)]
+    [InlineData("http://192.168.1.2", true)]
+    [InlineData("http://172.32.0.1", false)]
+    [InlineData("http://8.8.8.8", false)]
+    [InlineData("http://runner.example.com", false)]
+    public void Plain_http_only_to_a_private_address(string url, bool ok) =>
+        Assert.Equal(ok, HybridRunner.IsPrivate(new Uri(url)));
+
     [Fact]
     public async Task Creates_a_VM_once_reuses_its_disk_and_caps_resize_at_20_GB()
     {
