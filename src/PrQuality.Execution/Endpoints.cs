@@ -176,6 +176,7 @@ public static class ExecutionEndpoints
         MapRunbox(runbox);
         RunboxEnvEndpoints.MapRunboxGuide(runbox);
         app.MapRunboxEnvironments();
+        app.MapRunnerHistory();
     }
 
     private static async Task<object> RunnerVmDto(IServiceProvider sp, CancellationToken ct)
