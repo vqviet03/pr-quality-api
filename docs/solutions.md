@@ -160,3 +160,21 @@ and that `no_change` gives a reason and no changes. A wrong answer goes back to 
 The screen shows the sections Cause, How to fix, Changed files and Testing. `no_change` and `needs_clarification`
 cannot be accepted. "Tạo lại giải pháp" (`POST /v1/solutions/{id}/retry` with an optional `instruction`) makes the
 proposal again, with the user's guidance, unless it is being made, checked or already published.
+
+## Finding statuses
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `open` | New, nobody has acted on it | default |
+| `acknowledged` | A person agrees it is a real problem | person |
+| `fixing` | A solution was accepted | accepting a solution, or a person |
+| `awaiting_review` | The fix was written to Git and waits for review | writing a solution to Git, or a person |
+| `resolved` | Gone at a later commit, resolved on Git, or marked by a person | review, Git, person |
+| `ignored` | A person does not want to see it (reason: `not_a_bug`, `accepted_risk`, `wont_fix`, `duplicate`) | person |
+
+`GET /v1/pulls/{id}/findings?status=unresolved|all|<status>` lists them with counts per status (`unresolved` is every
+status except resolved and ignored). `PATCH /v1/findings/{id}` `{status, reason, note}` changes one (ignoring needs a
+reason; `dismissed` from older clients means ignored), `POST /v1/pulls/{id}/findings/status` `{codes, status, reason,
+note}` changes several, and `GET /v1/findings/{id}/history` lists the changes (who, from, to, reason). An ignored finding
+keeps its code: later reviews do not raise it again, it is not posted on Git, and its Git thread is resolved. Overview
+counts include only unresolved findings.

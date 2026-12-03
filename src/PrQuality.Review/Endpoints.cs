@@ -74,10 +74,24 @@ public static class ReviewEndpoints
     public static object FindingDto(Finding f, ReviewRun? run, PullRequest pr) => new
     {
         f.Id, f.Code, f.Title, f.Summary, f.Severity, f.Verification, f.Status, f.FilePath, f.Line, f.EndLine, f.CommitSha, f.Category, f.CreatedAt, f.RequirementId,
-        f.GitCommentUrl, f.ResolvedSha, f.ResolvedBy, gitThread = f.GitInline ? f.GitThreadState ?? "open" : null,
+        f.GitCommentUrl, f.ResolvedSha, f.ResolvedBy, f.IgnoreReason, statusNote = f.StatusNote, f.StatusAt, gitThread = f.GitInline ? f.GitThreadState ?? "open" : null,
         stale = run is not null && (run.IsStale(pr)), reviewRunId = f.ReviewRunId, f.Origin, f.Condition, f.Impact,
         security = f.SecurityJson is null ? null : Json.Deserialize<SecurityDetail?>(f.SecurityJson, null),
     };
+
+    /// <summary>A status a person may set; ignoring needs a reason ("dismissed" from older clients means ignored).</summary>
+    private static (string Status, string? Reason, string? Note) ValidateStatus(FindingStatusRequest req)
+    {
+        var status = req.Status == "dismissed" ? FindingStatus.Ignored : req.Status;
+        if (!FindingStatus.All.Contains(status)) throw AppException.BadRequest("invalid_status", "Trạng thái không hợp lệ.");
+        var note = string.IsNullOrWhiteSpace(req.Note) ? null : req.Note.Trim();
+        if (note is { Length: > 2000 }) throw AppException.BadRequest("invalid_note", "Ghi chú tối đa 2000 ký tự.");
+        if (status != FindingStatus.Ignored) return (status, null, note);
+        var reason = req.Reason ?? (req.Status == "dismissed" ? "not_a_bug" : null);
+        if (reason is null || !FindingStatus.IgnoreReasons.Contains(reason))
+            throw AppException.BadRequest("ignore_reason_required", "Chọn lý do bỏ qua: không phải lỗi, chấp nhận rủi ro, không sửa hoặc trùng.");
+        return (status, reason, note);
+    }
 
     public static void MapReview(this IEndpointRouteBuilder app)
     {
@@ -106,7 +120,7 @@ public static class ReviewEndpoints
             var latest = runs.GroupBy(r => r.PrId).ToDictionary(x => x.Key, x => x.OrderByDescending(r => r.CreatedAt).First());
             var shown = runs.Where(r => r.Status is "Completed" or "Stale" or "Verifying" or "Publishing").GroupBy(r => r.PrId).ToDictionary(x => x.Key, x => x.OrderByDescending(r => r.CreatedAt).First().Id);
             var shownIds = shown.Values.ToList();
-            var counts = await db.Findings.AsNoTracking().Where(f => shownIds.Contains(f.ReviewRunId) && f.Status != "dismissed").GroupBy(f => new { f.ReviewRunId, f.Severity }).Select(x => new { x.Key.ReviewRunId, x.Key.Severity, n = x.Count() }).ToListAsync();
+            var counts = await db.Findings.AsNoTracking().Where(f => shownIds.Contains(f.ReviewRunId) && FindingStatus.Active.Contains(f.Status)).GroupBy(f => new { f.ReviewRunId, f.Severity }).Select(x => new { x.Key.ReviewRunId, x.Key.Severity, n = x.Count() }).ToListAsync();
             var rows = pulls.Select(p =>
             {
                 var lr = latest.GetValueOrDefault(p.Id);
@@ -215,7 +229,7 @@ public static class ReviewEndpoints
             var scan = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.RepoId == id && p.Kind == "repo_scan");
             var runs = scan is null ? [] : await db.Runs.AsNoTracking().Where(r => r.PrId == scan.Id).OrderByDescending(r => r.CreatedAt).Take(10).ToListAsync();
             var shown = runs.FirstOrDefault(r => r.Status == "Completed");
-            var counts = shown is null ? [] : await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == shown.Id).GroupBy(f => f.Severity).Select(g => new { g.Key, n = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.n);
+            var counts = shown is null ? [] : await db.Findings.AsNoTracking().Where(f => f.ReviewRunId == shown.Id && FindingStatus.Active.Contains(f.Status)).GroupBy(f => f.Severity).Select(g => new { g.Key, n = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.n);
             return Ok(new
             {
                 scanId = scan?.Id, canScan = a.Actions().Contains(RepoActions.Configure),
@@ -287,9 +301,21 @@ public static class ReviewEndpoints
             if (run is null) return Ok(new { run = (object?)null, items = Array.Empty<object>() });
             var q = db.Findings.AsNoTracking().Where(f => f.ReviewRunId == run.Id);
             if (!string.IsNullOrEmpty(severity)) q = q.Where(f => f.Severity == severity);
-            if (!string.IsNullOrEmpty(status)) q = q.Where(f => f.Status == status);
-            var list = await q.ToListAsync();
-            return Ok(new { run = RunDto(run, pr), items = list.OrderBy(f => Array.IndexOf(SeverityOrder, f.Severity)).ThenBy(f => f.Code).Select(f => FindingDto(f, run, pr)) });
+            var all = await q.ToListAsync();
+            // status: unresolved (every active status), all, or one status. Counts are per status of the same list.
+            var list = status switch
+            {
+                null or "" or "all" => all,
+                "unresolved" => all.Where(f => FindingStatus.IsActive(f.Status)).ToList(),
+                "dismissed" => all.Where(f => f.Status == FindingStatus.Ignored).ToList(),
+                _ => all.Where(f => f.Status == status).ToList(),
+            };
+            var counts = FindingStatus.All.ToDictionary(s => s, s => all.Count(f => f.Status == s));
+            return Ok(new
+            {
+                run = RunDto(run, pr), items = list.OrderBy(f => Array.IndexOf(SeverityOrder, f.Severity)).ThenBy(f => f.Code).Select(f => FindingDto(f, run, pr)),
+                counts = new { unresolved = all.Count(f => FindingStatus.IsActive(f.Status)), all = all.Count, byStatus = counts },
+            });
         });
 
         g.MapGet("/findings/{id:guid}", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user) =>
@@ -380,16 +406,38 @@ public static class ReviewEndpoints
             });
         });
 
-        g.MapPatch("/findings/{id:guid}", async (Guid id, FindingStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit, ReviewThreadSync threads) =>
+        g.MapPatch("/findings/{id:guid}", async (Guid id, FindingStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit, ReviewThreadSync threads, ICurrentUser user, IClock clock) =>
         {
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
             var (pr, a) = await LoadPr(f.PrId, projects, auth, RepoAction.Operate);
-            if (req.Status is not ("open" or "fixing" or "resolved" or "dismissed")) throw AppException.BadRequest("invalid_status", "Trạng thái không hợp lệ.");
+            var (status, reason, note) = ValidateStatus(req);
             // The finding is the same on every review of the pull request; its Git thread follows (resolved or reopened).
-            var copies = await threads.SetStatusAsync(f.PrId, f.Code, req.Status, "user", null, default);
+            var copies = await threads.SetStatusAsync(f.PrId, f.Code, status, "user", null, default, reason, note, user.UserId, user.DisplayName, clock.UtcNow);
             await threads.SyncAsync(a.Server, auth.HostFor(a.Server), a.Ref, pr.Number, copies, default);
-            await audit.WriteAsync("finding.status_changed", "finding", id.ToString(), new { req.Status, req.Reason }, f.RepoId);
-            return Ok(new { ok = true });
+            await audit.WriteAsync("finding.status_changed", "finding", id.ToString(), new { status, reason, note }, f.RepoId);
+            return Ok(new { ok = true, status });
+        });
+
+        // Several findings of one pull request (or scan) at once: ignore, acknowledge, reopen…
+        g.MapPost("/pulls/{id:guid}/findings/status", async (Guid id, FindingBulkStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit, ReviewThreadSync threads, ICurrentUser user, IClock clock) =>
+        {
+            var (pr, a) = await LoadPr(id, projects, auth, RepoAction.Operate);
+            if (req.Codes is not { Count: > 0 and <= 200 }) throw AppException.BadRequest("invalid_codes", "Chọn từ 1 đến 200 phát hiện.");
+            var (status, reason, note) = ValidateStatus(new FindingStatusRequest(req.Status, req.Reason, req.Note));
+            var known = await db.Findings.AsNoTracking().Where(f => f.PrId == id && req.Codes.Contains(f.Code)).Select(f => f.Code).Distinct().ToListAsync();
+            var changed = new List<Finding>();
+            foreach (var code in known) changed.AddRange(await threads.SetStatusAsync(id, code, status, "user", null, default, reason, note, user.UserId, user.DisplayName, clock.UtcNow));
+            await threads.SyncAsync(a.Server, auth.HostFor(a.Server), a.Ref, pr.Number, changed, default);
+            await audit.WriteAsync("finding.status_changed", "pull", id.ToString(), new { status, reason, note, codes = known }, a.Repo.Id);
+            return Ok(new { ok = true, status, codes = known });
+        });
+
+        g.MapGet("/findings/{id:guid}/history", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth) =>
+        {
+            var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
+            await LoadPr(f.PrId, projects, auth);
+            return Ok(await db.StatusChanges.AsNoTracking().Where(c => c.PrId == f.PrId && c.Code == f.Code).OrderByDescending(c => c.At)
+                .Select(c => new { c.From, c.To, c.Reason, c.Note, c.ByKind, c.ByName, c.At }).ToListAsync());
         });
 
         g.MapGet("/findings/{id:guid}/agent", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth) =>
@@ -475,7 +523,7 @@ public static class ReviewEndpoints
             var runs = await db.Runs.AsNoTracking().Where(r => ids.Contains(r.RepoId)).OrderByDescending(r => r.CreatedAt).Take(200).ToListAsync();
             var activeStatuses = new[] { "Queued", "Reading", "Reviewing", "WaitingCi", "Verifying", "Publishing", "WaitingQuota" };
             var latestCompleted = runs.Where(r => r.Status == "Completed").GroupBy(r => r.PrId).Select(x => x.First().Id).ToList();
-            var high = await db.Findings.AsNoTracking().Where(f => latestCompleted.Contains(f.ReviewRunId) && (f.Severity == "critical" || f.Severity == "high") && f.Status == "open").CountAsync();
+            var high = await db.Findings.AsNoTracking().Where(f => latestCompleted.Contains(f.ReviewRunId) && (f.Severity == "critical" || f.Severity == "high") && FindingStatus.Active.Contains(f.Status)).CountAsync();
             var recentRuns = await execution.Runs.AsNoTracking().Where(r => ids.Contains(r.RepoId)).OrderByDescending(r => r.CreatedAt).Take(5).ToListAsync();
             return Ok(new
             {
@@ -526,7 +574,8 @@ public static class ReviewEndpoints
     };
 }
 
-public sealed record FindingStatusRequest(string Status, string? Reason);
+public sealed record FindingStatusRequest(string Status, string? Reason, string? Note = null);
+public sealed record FindingBulkStatusRequest(List<string> Codes, string Status, string? Reason, string? Note);
 public sealed record AskRequest(string Text, Guid? RepoId);
 public sealed record MarkReadRequest(Guid[] Ids);
 
