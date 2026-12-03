@@ -169,7 +169,30 @@ public static partial class Workspaces
 /// <summary>Raised when a workspace no longer exists on the runner (for example after the runner restarted).</summary>
 public sealed class WorkspaceGoneException(string workspace) : Exception($"Workspace {workspace} no longer exists on the runner.");
 
-public sealed class RunnerBusyException() : InvalidOperationException("Runner VM đang chạy một workspace khác.");
+public sealed class RunnerBusyException(string? message = null) : InvalidOperationException(message ?? "Runner VM đang chạy một workspace khác.");
+
+/// <summary>
+/// Short notes about the runner for the person waiting (starting the VM, using the fallback runner). The caller sets where
+/// they go for the current flow (a Runbox session's log); without one they are dropped.
+/// </summary>
+public static class RunnerNotice
+{
+    private static readonly AsyncLocal<Func<string, Task>?> Current = new();
+
+    public static IDisposable Use(Func<string, Task> say)
+    {
+        var previous = Current.Value;
+        Current.Value = say;
+        return new Restore(previous);
+    }
+
+    public static Task SayAsync(string text) => Current.Value is { } say ? say(text) : Task.CompletedTask;
+
+    private sealed class Restore(Func<string, Task>? previous) : IDisposable
+    {
+        public void Dispose() => Current.Value = previous;
+    }
+}
 
 public static class RunnerPlacement
 {
@@ -180,4 +203,15 @@ public static class RunnerPlacement
         if (profile.RunnerKind == "vm") throw new InvalidOperationException("Hồ sơ cần VM nhưng runner VM chưa được cấu hình.");
         return runner.PrepareAsync(workspace, files, ct);
     }
+}
+
+
+/// <summary>Owner-editable settings of the managed runner VM (stored by the application, read by <see cref="HybridRunner"/>).</summary>
+public interface IRunnerVmSettings
+{
+    /// <summary>Minutes the VM stays on after the last workspace on it ended (0 = stop at once); null = use the configured default.</summary>
+    Task<int?> IdleMinutesAsync(CancellationToken ct);
+
+    /// <summary>How many workspaces the VM runs at once (1–4); null = use the configured default.</summary>
+    Task<int?> MaxSessionsAsync(CancellationToken ct) => Task.FromResult<int?>(null);
 }

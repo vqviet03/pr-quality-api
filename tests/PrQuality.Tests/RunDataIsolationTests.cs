@@ -9,7 +9,7 @@ using PrQuality.Projects.Git;
 
 namespace PrQuality.Tests;
 
-public sealed class RunDataIsolationTests(ApiFactory factory) : IClassFixture<ApiFactory>
+public sealed class RunDataIsolationTests(ConfiguredRunnerFactory factory) : IClassFixture<ConfiguredRunnerFactory>
 {
     [Fact]
     public async Task A_shared_browser_check_generates_mocks_and_serves_them_to_the_page()

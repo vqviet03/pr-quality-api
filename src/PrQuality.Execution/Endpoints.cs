@@ -50,11 +50,11 @@ public static class ExecutionEndpoints
         });
 
         // RUN-02: start verification with chosen scenarios.
-        runs.MapPost("", async (StartRunRequest req, RepoAuthorizer auth, ProjectsDbContext projects, RunService svc, ICurrentUser user, IAuditSink audit) =>
+        runs.MapPost("", async (StartRunRequest req, RepoAuthorizer auth, ProjectsDbContext projects, RunService svc, ICurrentUser user, IAuditSink audit, IConfiguration config) =>
         {
             var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
             var a = await auth.RequireAsync(pr.RepoId, RepoAction.Operate);
-            var mode = await RunModeAsync(req.DataMode, req.Confirm, pr.RepoId, auth);
+            var mode = await RunModeAsync(req.DataMode, req.Confirm, pr.RepoId, auth, config);
             var valid = await projects.Scenarios.Where(s => s.RepoId == pr.RepoId && s.Enabled && req.ScenarioIds.Contains(s.Id)).Select(s => s.Id).ToListAsync();
             if (valid.Count == 0) throw AppException.BadRequest("no_scenarios", "Chọn ít nhất một kịch bản đã cấu hình.");
             var run = await svc.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], valid, user.DisplayName, null, null, null, default, privateOwnerId: mode ? user.UserId : null);
@@ -62,7 +62,7 @@ public static class ExecutionEndpoints
             return Ok(RunDto(run));
         });
 
-        runs.MapGet("/{id:guid}", async (Guid id, RepoAuthorizer auth, ExecutionDbContext db, ArtifactService artifacts, ICurrentUser user, JobQueue jobs) =>
+        runs.MapGet("/{id:guid}", async (Guid id, RepoAuthorizer auth, ExecutionDbContext db, ArtifactService artifacts, ICurrentUser user, JobQueue jobs, IConfiguration config) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(r, user);
@@ -71,19 +71,19 @@ public static class ExecutionEndpoints
             var job = r.JobId is null ? null : await jobs.GetAsync(r.JobId.Value, default);
             return Ok(new
             {
-                run = RunDto(r, a.Repo), dataModes = new { configured = a.Actions().Contains("configure") && a.Actions().Contains("runbox"), mock = a.Actions().Contains("runbox") },
+                run = RunDto(r, a.Repo), dataModes = new { configured = MockCoverage.ConfiguredAllowed(config) && a.Actions().Contains("configure") && a.Actions().Contains("runbox"), mock = a.Actions().Contains("runbox") },
                 mocks = Json.Deserialize(r.PublicMocksJson, new System.Text.Json.Nodes.JsonArray()),
                 artifacts = arts.Select(x => ArtifactDto(x, artifacts, user.UserId)),
                 job = job is null ? null : new { job.Status, job.Attempt, job.MaxAttempts, job.Error, job.WaitReason, job.RunAfter },
             });
         });
 
-        runs.MapPost("/{id:guid}/retry", async (Guid id, RetryRunRequest? req, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, RunService svc, ICurrentUser user) =>
+        runs.MapPost("/{id:guid}/retry", async (Guid id, RetryRunRequest? req, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, RunService svc, ICurrentUser user, IConfiguration config) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(r, user);
             var a = await auth.RequireAsync(r.RepoId, RepoAction.Operate);
-            var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth);
+            var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null && MockCoverage.ConfiguredAllowed(config) ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth, config);
             var pr = r.PrId is null ? null : await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == r.PrId);
             var generated = Json.Deserialize(r.GeneratedJson, new List<GeneratedScenario>());
             var generatedIds = generated.Select(g => g.Id).ToHashSet();
@@ -152,10 +152,53 @@ public static class ExecutionEndpoints
             });
         });
 
+        // Runner VM: how long it stays on after the last workspace on it ended (0 = stop at once). The VM serves the whole
+        // installation, so only organization admins may change it.
+        app.MapGet("/v1/admin/runner-vm", async (IServiceProvider sp, Access.AccessPolicy policy, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Access.Permissions.OpsHealth);
+            return Ok(await RunnerVmDto(sp, ct));
+        });
+        app.MapPut("/v1/admin/runner-vm", async (RunnerVmRequest req, IServiceProvider sp, ExecutionDbContext db, Access.AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
+        {
+            await policy.RequireAsync(Access.Permissions.OrgAdmin);
+            if (sp.GetService<HybridRunner>() is null) throw AppException.Conflict("runner_vm_disabled", "Máy chạy thử chưa được bật cho hệ thống này.");
+            if (req.IdleMinutes is < 0 or > HybridRunner.MaxIdleMinutes)
+                throw AppException.BadRequest("invalid_idle_minutes", $"Thời gian chờ tắt phải từ 0 đến {HybridRunner.MaxIdleMinutes} phút.");
+            if (req.MaxSessions is < 1 or > HybridRunner.MaxSessionsLimit)
+                throw AppException.BadRequest("invalid_max_sessions", $"Số phiên cùng lúc phải từ 1 đến {HybridRunner.MaxSessionsLimit}.");
+            var row = await db.RunnerSettings.FirstOrDefaultAsync(s => s.Key == "vm", ct);
+            if (row is null) db.RunnerSettings.Add(row = new RunnerSetting { Key = "vm" });
+            row.IdleMinutes = req.IdleMinutes; row.MaxSessions = req.MaxSessions; row.UpdatedBy = user.UserId; row.UpdatedAt = clock.UtcNow;
+            await db.SaveChangesAsync(ct);
+            sp.GetService<RunnerVmSettings>()?.Forget();
+            return Ok(await RunnerVmDto(sp, ct));
+        });
+
         var runbox = app.MapGroup("/v1/runbox");
         MapRunbox(runbox);
         RunboxEnvEndpoints.MapRunboxGuide(runbox);
         app.MapRunboxEnvironments();
+        app.MapRunnerHistory();
+    }
+
+    private static async Task<object> RunnerVmDto(IServiceProvider sp, CancellationToken ct)
+    {
+        var hybrid = sp.GetService<HybridRunner>();
+        if (hybrid is null) return new { enabled = false };
+        var db = sp.GetRequiredService<ExecutionDbContext>();
+        var row = await db.RunnerSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "vm", ct);
+        string status;
+        try { status = await hybrid.VmStatusAsync(ct); } catch (Exception) { status = "UNKNOWN"; }
+        var (active, waiting, idleSince) = hybrid.Usage;
+        return new
+        {
+            enabled = true, name = hybrid.VmName, status, busy = active > 0, active, waiting, idleSince = active > 0 ? (DateTimeOffset?)null : idleSince,
+            idleMinutes = row?.IdleMinutes, defaultIdleMinutes = (int)hybrid.DefaultIdle.TotalMinutes, maxIdleMinutes = HybridRunner.MaxIdleMinutes,
+            maxSessions = row?.MaxSessions, defaultMaxSessions = hybrid.DefaultSessions, maxSessionsLimit = HybridRunner.MaxSessionsLimit,
+            cloudFallback = hybrid.HasCloudFallback,
+            updatedAt = row?.UpdatedAt,
+        };
     }
 
     public static void RequireRunOwner(Run run, ICurrentUser user)
@@ -174,9 +217,12 @@ public static class ExecutionEndpoints
         await auth.RequireAsync(a.RepoId, RepoAction.Read);
     }
 
-    private static async Task<bool> RunModeAsync(string? mode, bool confirm, Guid repoId, RepoAuthorizer auth)
+    public const string MockOnlyMessage = "Tạm thời chỉ hỗ trợ dữ liệu giả lập: runner không nhận cấu hình hay biến môi trường bí mật của người dùng.";
+
+    private static async Task<bool> RunModeAsync(string? mode, bool confirm, Guid repoId, RepoAuthorizer auth, IConfiguration config)
     {
         if (mode is null or "mock") return false;
+        if (mode == "configured" && !MockCoverage.ConfiguredAllowed(config)) throw AppException.Conflict("runner_mock_only", MockOnlyMessage);
         if (mode != "configured" || !confirm)
             throw AppException.BadRequest("runbox_data_mode", "Xác nhận dùng cấu hình cá nhân với mã nguồn của commit này.");
         await auth.RequireAsync(repoId, RepoAction.Configure);
@@ -220,6 +266,7 @@ public static class ExecutionEndpoints
             var pr = req.PrId is { } id
                 ? await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id) ?? throw AppException.NotFoundOrForbidden("pull request")
                 : null;
+            if (mode == "configured" && !MockCoverage.ConfiguredAllowed(config)) throw AppException.Conflict("runner_mock_only", MockOnlyMessage);
             var repoId = pr?.RepoId ?? req.RepoId!.Value;
             var a = await auth.RequireAsync(repoId, RepoAction.Operate);
             if (mode == "configured") await auth.RequireAsync(repoId, RepoAction.Configure);
@@ -258,6 +305,13 @@ public static class ExecutionEndpoints
             var list = await db.Sessions.AsNoTracking().Where(s => s.OwnerUserId == user.UserId).OrderByDescending(s => s.CreatedAt).Take(20).ToListAsync();
             return Ok(list.Select(s => SessionDto(s, clock)));
         });
+
+        // What runs may use: while configured mode is off, only synthetic data (mocks) and the repository's own mock modes.
+        g.MapGet("/policy", (IConfiguration config) => Ok(new
+        {
+            configuredAllowed = MockCoverage.ConfiguredAllowed(config),
+            message = MockCoverage.ConfiguredAllowed(config) ? null : MockOnlyMessage,
+        }));
 
         g.MapGet("/{id:guid}", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock, ProjectsDbContext projects, RepoAuthorizer auth, RunboxLive live, IConfiguration config, LinkSigner signer) =>
         {
@@ -729,6 +783,7 @@ public sealed record TerminalRequest(string Command);
 public sealed record HttpToolRequest(string Method, string Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, string? Body);
 public sealed record RerunRequest(string? Target);
 public sealed record ScreenshotRequest(string? Route, int[]? Viewport);
+public sealed record RunnerVmRequest(int? IdleMinutes, int? MaxSessions = null);
 
 public static class ExecutionRegistration
 {
@@ -739,6 +794,8 @@ public static class ExecutionRegistration
         if (config.GetValue("Runner:Vm:Enabled", false))
         {
             s.AddSingleton<ComputeVm>();
+            s.AddSingleton<RunnerVmSettings>();
+            s.AddSingleton<IRunnerVmSettings>(sp => sp.GetRequiredService<RunnerVmSettings>());
             s.AddSingleton<HybridRunner>();
             s.AddSingleton<IRunner>(sp => sp.GetRequiredService<HybridRunner>());
             s.AddHostedService(sp => sp.GetRequiredService<HybridRunner>());

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -132,13 +133,15 @@ public static class RunboxEnvEndpoints
         });
 
         // Edit the profile by hand (commands, environment, mocks); the next session uses it.
-        g.MapPut("", async (Guid repoId, EnvProfileRequest req, RepoAuthorizer auth, RunboxEnvironments envs, ProjectsDbContext projects, ICurrentUser user, IAuditSink audit, CancellationToken ct) =>
+        g.MapPut("", async (Guid repoId, EnvProfileRequest req, RepoAuthorizer auth, RunboxEnvironments envs, ProjectsDbContext projects, ICurrentUser user, IAuditSink audit, IConfiguration config, CancellationToken ct) =>
         {
             var a = await auth.RequireAsync(repoId, RepoAction.Configure);
             await envs.GetAsync(a.Repo, ct);
             RuntimeConfig rc;
             try { rc = RunboxProfiles.FromJson(req.Profile, new RuntimeConfig()); }
             catch (Exception ex) when (ex is JsonException or ArgumentException) { throw AppException.BadRequest("invalid_profile", "Hồ sơ không hợp lệ: " + ex.Message); }
+            if (rc.SecretEnv.Count > 0 && !MockCoverage.ConfiguredAllowed(config))
+                throw AppException.Conflict("runner_mock_only", ExecutionEndpoints.MockOnlyMessage);
             if (rc.SecretEnv.Values.Any(reference => !RunboxEnvRunner.IsRepositorySecret(repoId, reference)))
                 throw AppException.BadRequest("invalid_runner_secret", "Chỉ dùng secret thử nghiệm có tên runbox-{mã repository không có dấu gạch}-{tên}.");
             await envs.SaveProfileAsync(repoId, rc, ct);

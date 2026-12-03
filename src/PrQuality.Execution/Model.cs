@@ -68,6 +68,17 @@ public sealed class Artifact
     public DateTimeOffset CreatedAt { get; set; }
 }
 
+/// <summary>Settings of the managed runner VM, one row ("vm") for the installation: the VM is shared by every organization.</summary>
+public sealed class RunnerSetting
+{
+    public string Key { get; set; } = "vm";
+    public int? IdleMinutes { get; set; }
+    /// <summary>Workspaces the runner VM runs at once; null = the configured default.</summary>
+    public int? MaxSessions { get; set; }
+    public Guid? UpdatedBy { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 public sealed class RunnerPool
 {
     public Guid Id { get; set; }
@@ -164,6 +175,7 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) :
     public DbSet<RunLog> Logs => Set<RunLog>();
     public DbSet<Artifact> Artifacts => Set<Artifact>();
     public DbSet<RunnerPool> Pools => Set<RunnerPool>();
+    public DbSet<RunnerSetting> RunnerSettings => Set<RunnerSetting>();
     public DbSet<RunboxSession> Sessions => Set<RunboxSession>();
     public DbSet<RunboxEvent> Events => Set<RunboxEvent>();
     public DbSet<RunboxChange> Changes => Set<RunboxChange>();
@@ -176,6 +188,7 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) :
         b.Entity<RunLog>(e => { e.ToTable("run_logs"); e.Property(x => x.Id).UseIdentityAlwaysColumn(); e.HasIndex(x => new { x.RunId, x.Id }); });
         b.Entity<Artifact>(e => { e.ToTable("artifacts"); e.HasIndex(x => x.RunId); e.HasIndex(x => x.ExpiresAt); });
         b.Entity<RunnerPool>(e => e.ToTable("runner_pools"));
+        b.Entity<RunnerSetting>(e => { e.ToTable("runner_settings"); e.HasKey(x => x.Key); });
         b.Entity<RunboxSession>(e => { e.ToTable("runbox_sessions"); e.Property(x => x.Status).IsConcurrencyToken(); e.HasIndex(x => new { x.Status, x.ExpiresAt }); e.HasIndex(x => x.Code).IsUnique(); });
         b.Entity<RunboxEvent>(e => { e.ToTable("runbox_events"); e.HasKey(x => new { x.SessionId, x.Seq }); });
         b.Entity<RunboxChange>(e => { e.ToTable("runbox_changes"); e.HasIndex(x => x.SessionId); });

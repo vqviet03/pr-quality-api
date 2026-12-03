@@ -593,6 +593,7 @@ public static class ReviewRegistration
         s.AddScoped<IJobHandler, VerifyFindingsHandler>();
         s.AddScoped<IReviewThreadListener, ReviewThreadListener>();
         s.AddScoped<IJobHandler, ReviewHandler>();
+        s.AddHostedService<ReviewRunRecovery>();
         s.AddScoped<IJobHandler, RepoScanHandler>();
         s.AddScoped<DuplicateFinder>();
         s.AddScoped<ReviewContextBuilder>();

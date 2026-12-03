@@ -347,6 +347,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         var needsApp = scenarios.Any(ScenarioExecutor.NeedsApp);
         var ws = "";
         var started = Stopwatch.StartNew();
+        // Runner notes (starting the VM, waiting for a place on it, why it could not start) go to this run's log.
+        using var notice = RunnerNotice.Use(text => Log(run.Id, "system", "info", "runner", text, CancellationToken.None));
         try
         {
             if (privateRun)
@@ -376,6 +378,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     throw new InvalidOperationException("Không tìm thấy bản sửa cần kiểm thử tại commit này.");
                 changes = seed.Changes;
             }
+            await Log(run.Id, "system", "info", "", $"Bắt đầu lượt chạy ({scenarios.Count} kịch bản) do {run.TriggeredBy} khởi chạy. Đang lấy mã nguồn tại commit {run.HeadSha[..Math.Min(7, run.HeadSha.Length)]}{(changes is null ? "" : $" kèm bản sửa {run.VersionLabel}")}.", ct);
             var files = await builder.FilesAsync(repo, run.HeadSha, changes, ct);
             if (needsApp)
             {
@@ -388,6 +391,16 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                             ? "Đang xác định cấu hình cá nhân mà dự án cần."
                             : "Đang phân tích và tạo dữ liệu giả lập cho các API cần kiểm thử.", ct);
                         var proposal = await envAgent.ProposeTrialAsync(repo, files, useMocks: !privateRun, ct);
+                        if (proposal is null)
+                            await Log(run.Id, "system", "warn", "env.setup", "Agent chưa phân tích được dự án (lỗi AI hoặc trả lời không hợp lệ); dùng hồ sơ đã lưu hoặc lệnh chạy phát hiện tự động.", ct);
+                        if (!privateRun && proposal is not null)
+                        {
+                            if (proposal.Dependencies is { Count: > 0 } deps)
+                                await Log(run.Id, "system", "info", "env.dependencies", "Kết nối ra ngoài: " + string.Join("; ", deps.Select(d =>
+                                    $"{d.Name} → {d.Handling switch { "mock" => "giả lập", "builtin" => "chế độ giả lập có sẵn", "not_needed" => "không cần", _ => "không giả lập được" }}")), ct);
+                            // Synthetic data only: stop before install when a needed connection cannot be mocked.
+                            if (MockCoverage.Blocker(proposal) is { } blocked) throw new InvalidOperationException(blocked);
+                        }
                         if (proposal?.Profile is { } proposed)
                         {
                             var suggested = RunboxProfiles.FromJson(proposed, rc);
@@ -502,6 +515,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     return await WaitForInputsAsync(run, ctx, cp, trial);
                 }
                 cp.Done.Add(r);
+                await Log(run.Id, "system", r.Status == "passed" ? "info" : "warn", s.Name,
+                    $"Kịch bản {s.Name}: {r.Status} sau {r.DurationMs / 1000.0:0.#} giây · {r.Steps.Count} bước · {r.EvidenceIds.Count} bằng chứng.", ct);
                 if (mocks is { Count: > 0 } && rc.Mocks.Count > 0) await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
                 if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
                 run.ResultsJson = Json.Serialize(cp.Done);
@@ -516,6 +531,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             run.Status = cp.Done.Any(d => d.Status == "error") ? "Error" : cp.Done.All(d => d.Status == "passed") ? "Passed" : "Failed";
             run.EndedAt = clock.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
+            await Log(run.Id, "system", run.Status == "Passed" ? "info" : "warn", "",
+                $"Kết thúc: {run.Status} · {cp.Done.Count(d => d.Status == "passed")}/{cp.Done.Count} kịch bản đạt · {started.Elapsed.TotalSeconds:0} giây.", CancellationToken.None);
             await usage.RecordAsync(run.OrgId, "runner_seconds", (decimal)started.Elapsed.TotalSeconds, 0, repoId: run.RepoId, ct: CancellationToken.None);
             foreach (var l in privateRun ? [] : listeners) await l.OnRunCompletedAsync(run, CancellationToken.None);
             return new JobOutcome.Done(new { run.Status });

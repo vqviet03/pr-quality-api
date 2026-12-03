@@ -7,4 +7,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Migrations/*.sql" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PrQuality.Tests" />
+  </ItemGroup>
 </Project>

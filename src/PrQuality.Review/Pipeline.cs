@@ -3,6 +3,8 @@ using PrQuality.Runner;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using PrQuality.Access;
 using PrQuality.AI;
 using PrQuality.Execution;
@@ -191,6 +193,10 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
     ReviewContextBuilder contextBuilder, AiDbContext ai, Projects.Code.RepoCode code, ReviewThreadSync threads, FindingVerification verification, SecurityReview security, JobsDbContext jobsDb) : IJobHandler
 {
     public string Kind => "review.run";
+
+    /// <summary>The job gave up (an unexpected error on its last attempt): the run says so instead of staying "in progress".</summary>
+    public Task OnFailedAsync(Job job, string error, CancellationToken ct) =>
+        ReviewRunRecovery.MarkFailedAsync(db, Json.Deserialize(job.PayloadJson, new ReviewPayload()).ReviewRunId, error, clock.UtcNow, ct);
 
     public async Task<JobOutcome> HandleAsync(JobContext ctx)
     {
@@ -932,5 +938,57 @@ public static class GeneratedTests
         if (steps is not { ValueKind: System.Text.Json.JsonValueKind.Array } arr) return [];
         return arr.EnumerateArray().Where(x => x.ValueKind == System.Text.Json.JsonValueKind.Object && x.TryGetProperty("action", out var a) && Actions.Contains(a.GetString()))
             .Take(20).Select(x => (object)Json.Deserialize(x.GetRawText(), new Dictionary<string, object?>())).ToArray();
+    }
+}
+
+
+/// <summary>
+/// Keeps review runs from looking "in progress" after their job has ended: marks the run failed when its job failed for good, and
+/// at startup (and every few minutes) repairs runs whose job ended while the process was stopped or before this existed.
+/// </summary>
+public sealed class ReviewRunRecovery(IServiceScopeFactory scopes, IClock clock, ILogger<ReviewRunRecovery> log) : BackgroundService
+{
+    public static readonly string[] Finished = ["Completed", "Failed", "Cancelled", "Stale"];
+
+    public static async Task MarkFailedAsync(ReviewDbContext db, Guid runId, string error, DateTimeOffset now, CancellationToken ct)
+    {
+        var detail = $"Review dừng vì lỗi hệ thống, không tốn thêm token. Bấm \"Chạy lại review\". Chi tiết: {error}";
+        if (detail.Length > 2000) detail = detail[..2000];
+        await db.Runs.Where(r => r.Id == runId && !Finished.Contains(r.Status))
+            .ExecuteUpdateAsync(u => u.SetProperty(r => r.Status, "Failed").SetProperty(r => r.StatusDetail, detail).SetProperty(r => r.CompletedAt, now), ct);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try { await RepairAsync(stop); }
+            catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Review run recovery failed"); }
+            try { await Task.Delay(TimeSpan.FromMinutes(5), stop); } catch (OperationCanceledException) { return; }
+        }
+    }
+
+    internal async Task<int> RepairAsync(CancellationToken ct)
+    {
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReviewDbContext>();
+        var jobsDb = scope.ServiceProvider.GetRequiredService<JobsDbContext>();
+        var open = await db.Runs.AsNoTracking().Where(r => !Finished.Contains(r.Status) && r.JobId != null)
+            .Select(r => new { r.Id, JobId = r.JobId!.Value }).Take(500).ToListAsync(ct);
+        if (open.Count == 0) return 0;
+        var jobIds = open.Select(r => r.JobId).ToList();
+        var ended = await jobsDb.Jobs.AsNoTracking().Where(j => jobIds.Contains(j.Id) && (j.Status == JobStatus.Failed || j.Status == JobStatus.Cancelled))
+            .Select(j => new { j.Id, j.Status, j.Error }).ToListAsync(ct);
+        foreach (var job in ended)
+        {
+            var run = open.First(r => r.JobId == job.Id);
+            if (job.Status == JobStatus.Failed)
+                await MarkFailedAsync(db, run.Id, job.Error ?? "job failed", clock.UtcNow, ct);
+            else
+                await db.Runs.Where(r => r.Id == run.Id && !Finished.Contains(r.Status))
+                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.Status, "Cancelled").SetProperty(r => r.CompletedAt, clock.UtcNow), ct);
+        }
+        if (ended.Count > 0) log.LogInformation("Closed {Count} review runs whose job had ended", ended.Count);
+        return ended.Count;
     }
 }
