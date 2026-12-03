@@ -56,8 +56,8 @@ public sealed class SolutionCheckApprovalTests(ApiFactory f) : SolutionCheckCase
         Assert.Contains(replay, r => r.GetProperty("side").GetString() == "after");
         Assert.All(replay, r => Assert.Contains(r.GetProperty("steps").EnumerateArray(), x => x.GetProperty("action").GetString() == "open" && x.GetProperty("frame").GetString()!.StartsWith("/v1/artifacts/")));
         // People can ask the agent while following the check; question and answer join the log.
-        var asked = await (await owner.Post($"/v1/solutions/{solId}/check/ask", new { text = "Bản sửa có ảnh hưởng màn hình điện thoại không?" })).Data();
-        Assert.False(string.IsNullOrWhiteSpace(asked.GetProperty("answer").GetString()));
+        var asked = await (await owner.Post($"/v1/solutions/{solId}/check/ask", new { text = "Bản sửa có ảnh hưởng màn hình điện thoại không? Vẽ minh họa giúp tôi." })).Data();
+        Assert.Contains("```html-visual", asked.GetProperty("answer").GetString());
         done = (await owner.GetData($"/v1/solutions/{solId}/check")).GetProperty("check");
         Assert.Contains(done.GetProperty("log").EnumerateArray(), l => l.GetProperty("kind").GetString() == "user");
         Assert.Contains(done.GetProperty("log").EnumerateArray(), l => l.GetProperty("kind").GetString() == "agent");

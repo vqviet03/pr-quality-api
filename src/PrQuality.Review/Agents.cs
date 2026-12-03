@@ -231,6 +231,10 @@ public sealed class ExplainerFixture : IFixtureResponder
     public string Respond(ModelRequest r)
     {
         var o = Explain((ExplainContext)r.Context!);
+        // Asked for an illustration, it adds a small self-contained visual, as a model may.
+        if (((ExplainContext)r.Context!).Question.Contains("minh họa", StringComparison.OrdinalIgnoreCase))
+            o = o with { Answer = o.Answer + "\n\n```html-visual\n<div style=\"display:flex;gap:8px\"><div style=\"padding:8px;border:1px solid #c62828;border-radius:6px\">Trước: có log debug</div>" +
+                "<div style=\"padding:8px;border:1px solid #2e7d32;border-radius:6px\">Sau: không còn log</div></div>\n```" };
         return r.System.Contains(AgentAnswerHandler.Marker)
             ? $"{o.Answer}\n{AgentAnswerHandler.Marker}\n{Json.Serialize(new { kind = o.Kind, sources = o.Sources, requestChange = o.RequestChange })}"
             : Json.Serialize(o);
