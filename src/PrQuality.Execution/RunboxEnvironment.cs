@@ -79,6 +79,48 @@ public sealed class EnvProposal
     public bool Supported { get; set; } = true;
     public string? Reason { get; set; }
     public List<string>? RequiredVariables { get; set; }
+    /// <summary>Every outside connection the app makes when started and browsed, and how this run covers it.</summary>
+    public List<OutboundDependency>? Dependencies { get; set; }
+}
+
+/// <summary>An outside connection of the app (API, database, cache, queue, auth or other SDK) and how a mock run covers it.</summary>
+public sealed class OutboundDependency
+{
+    public string Name { get; set; } = "";
+    [System.ComponentModel.DataAnnotations.AllowedValues("http", "database", "cache", "queue", "auth", "sdk", "other")]
+    public string Kind { get; set; } = "other";
+    /// <summary>Where the code connects (variable, host or client), as found in the repository.</summary>
+    public string? Target { get; set; }
+    /// <summary>mock: served by a profile mock; builtin: the repository's own mock or in-memory mode; not_needed: not reached
+    /// when starting and browsing; unmockable: needed, and nothing can stand in for it.</summary>
+    [System.ComponentModel.DataAnnotations.AllowedValues("mock", "builtin", "not_needed", "unmockable")]
+    public string Handling { get; set; } = "mock";
+    public string? MockId { get; set; }
+    public string? Reason { get; set; }
+}
+
+/// <summary>
+/// Runs use synthetic data only (Runbox:AllowConfigured is off): a project whose needed connections cannot be mocked is not
+/// started at all, and the run says which connection blocks it and why.
+/// </summary>
+public static class MockCoverage
+{
+    public static bool ConfiguredAllowed(IConfiguration config) => config.GetValue("Runbox:AllowConfigured", false);
+
+    public static string? Blocker(EnvProposal p)
+    {
+        if (!p.Supported) return $"Dự án không chạy được trong runner với dữ liệu giả lập: {p.Reason ?? "không rõ lý do"}";
+        var blocked = (p.Dependencies ?? []).Where(d => d.Handling == "unmockable").ToList();
+        if (blocked.Count == 0) return null;
+        return "Không chạy thử: dự án cần kết nối không giả lập được — " +
+            string.Join("; ", blocked.Select(d => $"{d.Name}{(d.Target is { Length: > 0 } t ? $" ({t})" : "")}: {d.Reason}")) +
+            ". Runner hiện chỉ chạy với dữ liệu giả lập.";
+    }
+
+    public static void Require(EnvProposal p)
+    {
+        if (Blocker(p) is { } why) throw AppException.Conflict("runbox_unmockable", why);
+    }
 }
 
 /// <summary>The guide agent's answer: places to check (mocks as a list of mock id → scenario pairs).</summary>
@@ -112,6 +154,12 @@ public static class EnvRules
             if (!rc.StartCommand.Contains("$PORT") && rc.Listen == "tcp") e.Add("profile.startCommand phải cho app nghe ở 127.0.0.1:$PORT (listen=tcp).");
             foreach (var m in rc.Mocks.Where(m => string.IsNullOrWhiteSpace(m.Description))) e.Add($"mock {m.Id}: thiếu description (mock thay cho API nào, dùng ở đâu).");
             if (rc.Env.Values.Any(v => v?.Contains("{{mock}}") == true) && rc.Mocks.Count == 0) e.Add("env trỏ tới {{mock}} nhưng không có mock nào.");
+            foreach (var d in a.Dependencies ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(d.Name)) e.Add("dependencies: mỗi mục phải có name.");
+                if (d.Handling == "mock" && !rc.Mocks.Any(m => m.Id == d.MockId)) e.Add($"dependency {d.Name}: handling=mock thì mockId phải là id của một mock trong profile.mocks.");
+                if (d.Handling is "unmockable" or "builtin" && string.IsNullOrWhiteSpace(d.Reason)) e.Add($"dependency {d.Name}: handling={d.Handling} thì phải ghi reason.");
+            }
         }
         catch (Exception ex) when (ex is AppException or ArgumentException or JsonException or InvalidOperationException)
         {
@@ -437,7 +485,12 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         "\"scenarios\":[{\"name\":\"\",\"description\":\"\",\"status\":200,\"body\":\"\"}]}],\"notes\":\"\"}}. Rules: the app must listen on 127.0.0.1:$PORT (Next.js: next dev --hostname 127.0.0.1 --port $PORT; Vite: vite --host 127.0.0.1 --port $PORT --strictPort; use only flags supported by that framework); " +
         "prefer the dev server for front ends; set every backend or third-party base URL variable to {{mock}} (optionally with a path prefix) and add a mock with realistic sample data " +
         "(in the app's language) for every endpoint the code calls, plus empty and error scenarios for lists; leave secretEnv empty; explain each mock in description and usedBy; " +
-        "set supported=false with a reason when the project cannot run with Node.js alone.";
+        "set supported=false with a reason when the project cannot run with Node.js alone. " +
+        "List in dependencies every outside connection the app makes when it starts or a reviewer browses it (HTTP APIs, databases, caches, queues, auth providers, other SDKs): " +
+        "[{\"name\":\"\",\"kind\":\"http|database|cache|queue|auth|sdk|other\",\"target\":\"variable, host or client in the code\",\"handling\":\"mock|builtin|not_needed|unmockable\",\"mockId\":null,\"reason\":\"\"}]. " +
+        "handling=mock: a mock you added serves it (mockId = that mock's id); builtin: the repository's own mock or in-memory mode replaces it (name the setting in reason and set it in env); " +
+        "not_needed: not reached when starting and browsing; unmockable: the app cannot start or its main screens cannot work without it and neither an HTTP mock nor a mode of the repository can stand in " +
+        "(for example a direct database driver with no in-memory option); explain why in Vietnamese in reason. Prefer a mock whenever one can work.";
 
     public const string DoctorPrompt =
         "A Runbox start failed. Decide whether the cause is the environment (commands, working folder, environment variables, a missing or wrong mock, " +
@@ -687,7 +740,7 @@ public sealed class RunboxEnvironments(ExecutionDbContext db, ProjectsDbContext 
 /// <paramref name="maxRepairs"/> times) and recording every attempt on the repository. A failure in the repository's own
 /// code is reported (with a suggested fix) instead of being "repaired" in the profile.
 /// </summary>
-public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxEnvironments envs, RunboxEnvAgent agent, DbSecretStore secrets, ILogger<RunboxEnvRunner> log)
+public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxEnvironments envs, RunboxEnvAgent agent, DbSecretStore secrets, IConfiguration config, ILogger<RunboxEnvRunner> log)
 {
     public sealed record Outcome(bool Ok, RuntimeConfig Config, BootResult Last, EnvDiagnosis? Diagnosis);
 
@@ -702,6 +755,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
     {
         var copy = rc.With(_ => { });
         copy.ResolvedSecrets = [];
+        if (!MockCoverage.ConfiguredAllowed(config)) return copy;   // synthetic data only: no repository secrets reach the app
         foreach (var (variable, reference) in rc.SecretEnv)
         {
             if (!IsRepositorySecret(repoId, reference))
@@ -912,7 +966,7 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
     public async Task<RuntimeConfig?> ProposeOrKeepAsync(Repository repo, Dictionary<string, string> files, Guid? by, CancellationToken ct) =>
         await Propose(envs, agent, repo, files, by, ct);
 
-    public static async Task<RuntimeConfig?> Propose(RunboxEnvironments envs, RunboxEnvAgent agent, Repository repo, Dictionary<string, string> files, Guid? by, CancellationToken ct)
+    public static async Task<RuntimeConfig?> Propose(RunboxEnvironments envs, RunboxEnvAgent agent, Repository repo, Dictionary<string, string> files, Guid? by, CancellationToken ct, bool mockOnly = true)
     {
         var env = await envs.GetAsync(repo, ct);
         await envs.RecordAsync(repo.Id, "setup", true, "analyze", "Tôi đang đọc repository để xác định cách chạy", null, by, "setting_up", null, null, ct);
@@ -931,9 +985,10 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
             await envs.RecordAsync(repo.Id, "setup", false, "analyze", $"AI đề xuất hồ sơ không đúng yêu cầu sau {ex.Attempts} lần: {string.Join("; ", ex.Errors.Take(5))}", null, by, "failed", null, null, ct);
             return null;
         }
-        if (!proposal.Supported || proposal.Profile is null)
+        var blocker = mockOnly ? MockCoverage.Blocker(proposal) : null;
+        if (!proposal.Supported || proposal.Profile is null || blocker is not null)
         {
-            await envs.RecordAsync(repo.Id, "setup", false, "analyze", proposal.Reason ?? "Dự án chưa chạy được trong Runbox.", null, by, "failed", null, null, ct);
+            await envs.RecordAsync(repo.Id, "setup", false, "analyze", blocker ?? proposal.Reason ?? "Dự án chưa chạy được trong Runbox.", null, by, "failed", null, null, ct);
             return null;
         }
         RuntimeConfig rc;

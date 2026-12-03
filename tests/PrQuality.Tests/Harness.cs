@@ -183,3 +183,9 @@ public sealed class NoWorkerFactory : ApiFactory
 {
     protected override Dictionary<string, string?> Overrides => new() { ["Worker:Enabled"] = "false" };
 }
+
+/// <summary>Runner with configured (personal/secret) mode re-enabled, for the tests of that mode.</summary>
+public sealed class ConfiguredRunnerFactory : ApiFactory
+{
+    protected override Dictionary<string, string?> Overrides => new() { ["Runbox:AllowConfigured"] = "true" };
+}

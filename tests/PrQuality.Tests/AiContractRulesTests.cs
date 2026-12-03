@@ -21,7 +21,7 @@ public sealed class AiContractRulesTests
         var schema = AiSchema.For<EnvProposal>();
         Assert.True(AiSchema.IsOpen(schema));
         Assert.False(AiSchema.IsOpen(AiSchema.For<GuideAnswer>()));
-        Assert.Empty(AiSchema.Check(System.Text.Json.JsonDocument.Parse("""{"profile":{"any":1},"supported":true,"reason":null,"requiredVariables":null}""").RootElement, schema));
+        Assert.Empty(AiSchema.Check(System.Text.Json.JsonDocument.Parse("""{"profile":{"any":1},"supported":true,"reason":null,"requiredVariables":null,"dependencies":[]}""").RootElement, schema));
     }
 
     [Fact]

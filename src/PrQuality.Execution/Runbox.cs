@@ -343,12 +343,26 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                 {
                     await events.AppendAsync(sessionId, Channels.Env, "env.setup", new { message = "Tôi đang phân tích cách chạy dự án tại commit đã chọn." });
                     var setupContext = RunboxEnvironments.SetupContext(repo, st.Files) with { UseMocks = session.DataMode == "mock" };
+                    var analysisFailed = false;
                     var proposal = await RetryStartAsync(sessionId, async () =>
                     {
                         try { return await sp.GetRequiredService<RunboxEnvAgent>().ProposeAsync(repo.OrgId, repo.Id, setupContext, ct); }
                         catch (Exception ex) when (ex is AiOutputException or TransientAiException && RunboxFallback.Detect(st.Files) is not null)
-                        { return new EnvProposal { Supported = false, Reason = "Không nhận được hồ sơ phù hợp." }; }
+                        {
+                            await events.AppendAsync(sessionId, Channels.Env, "env.setup", new { message = $"Agent chưa phân tích được dự án ({ex.Message}); dùng lệnh chạy phát hiện tự động, các kết nối ra ngoài chưa được kiểm tra giả lập." });
+                            analysisFailed = true;
+                            return new EnvProposal { Supported = false, Reason = "Không nhận được hồ sơ phù hợp." };
+                        }
                     }, ct);
+                    if (proposal.Dependencies is { Count: > 0 } deps)
+                        await events.AppendAsync(sessionId, Channels.Env, "env.dependencies", new
+                        {
+                            message = "Kết nối ra ngoài: " + string.Join("; ", deps.Select(d => $"{d.Name} → {d.Handling switch { "mock" => "giả lập", "builtin" => "chế độ giả lập có sẵn", "not_needed" => "không cần", _ => "không giả lập được" }}")),
+                            dependencies = deps,
+                        });
+                    // Synthetic data only: an explicit "cannot run" or a connection that cannot be mocked stops here, before install.
+                    if (session.DataMode == "mock" && !analysisFailed && MockCoverage.Blocker(proposal) is { } blocked)
+                        throw AppException.Conflict("runbox_unmockable", blocked);
                     st.Config = (proposal.Supported && proposal.Profile is not null
                         ? RunboxProfiles.FromJson(proposal.Profile, st.Config)
                         : RunboxFallback.Detect(st.Files) ?? (RunboxProfiles.IsConfigured(profile.ConfigJson) ? st.Config : null))
@@ -379,7 +393,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     await sp.GetRequiredService<ExecutionDbContext>().SaveChangesAsync(ct);
                     setup = (repo.Id, env.SetupStartedAt.Value);
                     var proposed = await RetryStartAsync(sessionId, () => RunboxSetupHandler.Propose(
-                        envs, sp.GetRequiredService<RunboxEnvAgent>(), repo, st.Files, session.OwnerUserId, ct), ct);
+                        envs, sp.GetRequiredService<RunboxEnvAgent>(), repo, st.Files, session.OwnerUserId, ct,
+                        mockOnly: !MockCoverage.ConfiguredAllowed(sp.GetRequiredService<IConfiguration>())), ct);
                     if (proposed is null)
                     {
                         var latest = await sp.GetRequiredService<ExecutionDbContext>().Environments.AsNoTracking().FirstAsync(e => e.RepoId == repo.Id);

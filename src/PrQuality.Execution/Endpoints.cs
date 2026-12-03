@@ -49,11 +49,11 @@ public static class ExecutionEndpoints
         });
 
         // RUN-02: start verification with chosen scenarios.
-        runs.MapPost("", async (StartRunRequest req, RepoAuthorizer auth, ProjectsDbContext projects, RunService svc, ICurrentUser user, IAuditSink audit) =>
+        runs.MapPost("", async (StartRunRequest req, RepoAuthorizer auth, ProjectsDbContext projects, RunService svc, ICurrentUser user, IAuditSink audit, IConfiguration config) =>
         {
             var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
             var a = await auth.RequireAsync(pr.RepoId, RepoAction.Operate);
-            var mode = await RunModeAsync(req.DataMode, req.Confirm, pr.RepoId, auth);
+            var mode = await RunModeAsync(req.DataMode, req.Confirm, pr.RepoId, auth, config);
             var valid = await projects.Scenarios.Where(s => s.RepoId == pr.RepoId && s.Enabled && req.ScenarioIds.Contains(s.Id)).Select(s => s.Id).ToListAsync();
             if (valid.Count == 0) throw AppException.BadRequest("no_scenarios", "Chọn ít nhất một kịch bản đã cấu hình.");
             var run = await svc.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], valid, user.DisplayName, null, null, null, default, privateOwnerId: mode ? user.UserId : null);
@@ -61,7 +61,7 @@ public static class ExecutionEndpoints
             return Ok(RunDto(run));
         });
 
-        runs.MapGet("/{id:guid}", async (Guid id, RepoAuthorizer auth, ExecutionDbContext db, ArtifactService artifacts, ICurrentUser user, JobQueue jobs) =>
+        runs.MapGet("/{id:guid}", async (Guid id, RepoAuthorizer auth, ExecutionDbContext db, ArtifactService artifacts, ICurrentUser user, JobQueue jobs, IConfiguration config) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(r, user);
@@ -70,19 +70,19 @@ public static class ExecutionEndpoints
             var job = r.JobId is null ? null : await jobs.GetAsync(r.JobId.Value, default);
             return Ok(new
             {
-                run = RunDto(r, a.Repo), dataModes = new { configured = a.Actions().Contains("configure") && a.Actions().Contains("runbox"), mock = a.Actions().Contains("runbox") },
+                run = RunDto(r, a.Repo), dataModes = new { configured = MockCoverage.ConfiguredAllowed(config) && a.Actions().Contains("configure") && a.Actions().Contains("runbox"), mock = a.Actions().Contains("runbox") },
                 mocks = Json.Deserialize(r.PublicMocksJson, new System.Text.Json.Nodes.JsonArray()),
                 artifacts = arts.Select(x => ArtifactDto(x, artifacts, user.UserId)),
                 job = job is null ? null : new { job.Status, job.Attempt, job.MaxAttempts, job.Error, job.WaitReason, job.RunAfter },
             });
         });
 
-        runs.MapPost("/{id:guid}/retry", async (Guid id, RetryRunRequest? req, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, RunService svc, ICurrentUser user) =>
+        runs.MapPost("/{id:guid}/retry", async (Guid id, RetryRunRequest? req, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, RunService svc, ICurrentUser user, IConfiguration config) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(r, user);
             var a = await auth.RequireAsync(r.RepoId, RepoAction.Operate);
-            var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth);
+            var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null && MockCoverage.ConfiguredAllowed(config) ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth, config);
             var pr = r.PrId is null ? null : await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == r.PrId);
             var generated = Json.Deserialize(r.GeneratedJson, new List<GeneratedScenario>());
             var generatedIds = generated.Select(g => g.Id).ToHashSet();
@@ -211,9 +211,12 @@ public static class ExecutionEndpoints
         await auth.RequireAsync(a.RepoId, RepoAction.Read);
     }
 
-    private static async Task<bool> RunModeAsync(string? mode, bool confirm, Guid repoId, RepoAuthorizer auth)
+    public const string MockOnlyMessage = "Tạm thời chỉ hỗ trợ dữ liệu giả lập: runner không nhận cấu hình hay biến môi trường bí mật của người dùng.";
+
+    private static async Task<bool> RunModeAsync(string? mode, bool confirm, Guid repoId, RepoAuthorizer auth, IConfiguration config)
     {
         if (mode is null or "mock") return false;
+        if (mode == "configured" && !MockCoverage.ConfiguredAllowed(config)) throw AppException.Conflict("runner_mock_only", MockOnlyMessage);
         if (mode != "configured" || !confirm)
             throw AppException.BadRequest("runbox_data_mode", "Xác nhận dùng cấu hình cá nhân với mã nguồn của commit này.");
         await auth.RequireAsync(repoId, RepoAction.Configure);
@@ -257,6 +260,7 @@ public static class ExecutionEndpoints
             var pr = req.PrId is { } id
                 ? await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id) ?? throw AppException.NotFoundOrForbidden("pull request")
                 : null;
+            if (mode == "configured" && !MockCoverage.ConfiguredAllowed(config)) throw AppException.Conflict("runner_mock_only", MockOnlyMessage);
             var repoId = pr?.RepoId ?? req.RepoId!.Value;
             var a = await auth.RequireAsync(repoId, RepoAction.Operate);
             if (mode == "configured") await auth.RequireAsync(repoId, RepoAction.Configure);
@@ -295,6 +299,13 @@ public static class ExecutionEndpoints
             var list = await db.Sessions.AsNoTracking().Where(s => s.OwnerUserId == user.UserId).OrderByDescending(s => s.CreatedAt).Take(20).ToListAsync();
             return Ok(list.Select(s => SessionDto(s, clock)));
         });
+
+        // What runs may use: while configured mode is off, only synthetic data (mocks) and the repository's own mock modes.
+        g.MapGet("/policy", (IConfiguration config) => Ok(new
+        {
+            configuredAllowed = MockCoverage.ConfiguredAllowed(config),
+            message = MockCoverage.ConfiguredAllowed(config) ? null : MockOnlyMessage,
+        }));
 
         g.MapGet("/{id:guid}", async (Guid id, ExecutionDbContext db, ICurrentUser user, IClock clock, ProjectsDbContext projects, RepoAuthorizer auth, RunboxLive live, IConfiguration config, LinkSigner signer) =>
         {

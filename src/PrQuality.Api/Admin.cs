@@ -43,10 +43,12 @@ public static class AdminEndpoints
             return Ok(list);
         });
 
-        a.MapPut("/secrets/{name}", async (string name, SecretValueRequest req, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IAuditSink audit,
+        a.MapPut("/secrets/{name}", async (string name, SecretValueRequest req, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IAuditSink audit, IConfiguration config,
             PrQuality.Projects.WebhookInstaller webhooks, CancellationToken ct) =>
         {
             await policy.RequireAsync(Permissions.SecretsManage);
+            if (name.StartsWith("runbox-", StringComparison.Ordinal) && !MockCoverage.ConfiguredAllowed(config))
+                throw AppException.Conflict("runner_mock_only", ExecutionEndpoints.MockOnlyMessage);
             await store.SetAsync(name, req.Value ?? "", user.UserId, ct);
             await audit.WriteAsync("secret.updated", "secret", name);
             // A webhook secret changed: update the webhook on every repository that uses it, so Git keeps reaching the app.
