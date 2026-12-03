@@ -150,7 +150,7 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public async Task A_failing_machine_is_retried_once_and_reported_without_asking_the_model()
+    public async Task A_failing_machine_is_not_retried_here_and_is_reported_without_asking_the_doctor()
     {
         var (_, prId) = await Flows.Reviewed(f);
         var repoId = await RepoIdAsync(prId);
@@ -172,10 +172,10 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
 
         Assert.False(outcome.Ok);
         Assert.Equal("infrastructure", outcome.Diagnosis!.Kind);
-        Assert.Equal(2, attempts!.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);   // the install and its one retry
+        Assert.Single(attempts!.Split('\n', StringSplitOptions.RemoveEmptyEntries));   // no blind retry: the caller asks the agent and the person
         Assert.Contains("env.unresolved", seen);
         Assert.DoesNotContain("env.diagnosing", seen);
-        Assert.Equal(before, await ai.AgentRuns.CountAsync(r => r.Role == "runbox_env"));   // no model call
+        Assert.Equal(before, await ai.AgentRuns.CountAsync(r => r.Role == "runbox_env"));   // the doctor is not asked
     }
 
     [Fact]
@@ -259,7 +259,7 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
     [Theory]
     [InlineData(1, "npm error Exit handler never called!", true)]
     [InlineData(137, "", true)]
-    [InlineData(1, "npm error code ECONNRESET", false)]   // retried once, but may be the project's own download: the model still looks
+    [InlineData(1, "npm error code ECONNRESET", false)]   // a network glitch, told apart by Transient
     [InlineData(1, "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/nope", false)]
     [InlineData(1, "SyntaxError: Unexpected token", false)]
     public void Machine_failures_are_told_apart_from_repository_failures(int exitCode, string output, bool infrastructure) =>
@@ -269,8 +269,8 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
     [InlineData("npm error code ECONNRESET", true)]
     [InlineData("npm error Exit handler never called!", true)]
     [InlineData("npm error code E404", false)]
-    public void Network_glitches_and_machine_failures_are_retried_once(string output, bool retried) =>
-        Assert.Equal(retried, InfraFailure.Transient(1, output) is not null);
+    public void Network_glitches_and_machine_failures_go_to_the_failure_analysis(string output, bool transient) =>
+        Assert.Equal(transient, InfraFailure.Transient(1, output) is not null);
 
     [Fact]
     public async Task Tcp_apps_reach_their_mocks_and_dependency_installs_are_reused()

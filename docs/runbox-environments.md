@@ -27,7 +27,8 @@ Khi gọi `POST /v1/repos/{repoId}/runbox-env/setup` có thể truyền `prId` �
 Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log và hồ sơ rồi phân loại lỗi:
 
 - **Lỗi môi trường** (sai lệnh, thiếu biến, thiếu mock, sai cổng, hết thời gian, cài thư viện):
-  - AI sửa hồ sơ rồi chạy lại, tối đa `Runbox:MaxRepairs` lần (mặc định 2);
+  - AI sửa hồ sơ rồi chạy lại, tối đa 4 lần (đặt trong **Quản trị → Máy chạy thử**, mặc định `Runner:MaxRetries`);
+  - hai cách sửa đã biết (bỏ `--strictPort` khỏi lệnh Next.js, dùng lệnh trong `package.json`) chỉ là gợi ý cho AI, không tự áp dụng;
   - bản sửa được lưu cho repository nên lần sau không gặp lại;
   - mỗi lần sửa có trong lịch sử.
 - **Lỗi trong code** (cú pháp, crash do code):
@@ -35,6 +36,19 @@ Khi app không khởi động được, AI (vai trò `runbox_env`) đọc log v�
   - ghi lại file, dòng và gợi ý sửa;
   - nút **Nhờ AI sửa** trong Runbox gửi lỗi vào chat để AI đề xuất bản sửa code như bình thường.
   - Nếu lỗi nằm trong bản nháp của phiên, trạng thái môi trường của repository không bị đổi.
+
+## Lỗi do máy chạy thử hoặc mạng
+
+Không có lần chạy lại tự động nào mà không qua phân tích. Khi runner hoặc máy gặp lỗi (VM đang bật hoặc khởi động lại, runner bận, Spot bị thu hồi, lỗi mạng khi cài, hết RAM), agent đọc lỗi và log (`RetryAdvisor`, hoạt động `analyze_failure`) rồi chọn một trong hai hướng:
+
+- **Hỏi người dùng** khi thử lại có thể được (mạng, quá tải). Agent nói vấn đề và gợi ý thời gian chờ. Người dùng chọn: *Chờ … rồi thử lại*, *Thử lại ngay* hoặc *Dừng*.
+  - Runbox chuyển sang trạng thái `WaitingDecision` (`POST /v1/runbox/{id}/decision`).
+  - Lượt chạy chuyển sang `WaitingDecision` (`POST /v1/runs/{id}/decision`), kèm thông báo ở chuông.
+  - Lượt chạy do agent khởi tạo (review, kiểm chứng phát hiện, kiểm tra giải pháp) tự chờ rồi thử lại **một lần** trước, sau đó mới hỏi.
+  - Không ai chọn trong 10 phút (`Runner:DecisionMinutes`) thì dừng.
+- **Dừng** khi thử lại không giúp được (runner cấu hình sai, thiếu quyền, hết hạn mức). Agent ghi rõ ai cần làm gì.
+
+Mỗi bước được thử lại tối đa theo cùng giới hạn (mặc định 4). Thiết lập môi trường chạy nền: thử lại một lần sau thời gian agent gợi ý, sau đó dừng kèm phân tích; bấm **Thiết lập lại** để chạy lại.
 
 ## Trong phiên
 

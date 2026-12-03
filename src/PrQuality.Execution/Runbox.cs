@@ -35,10 +35,15 @@ public static class RunboxAccess
 }
 
 /// <summary>The app did not start; the reason was already sent as an env.code_error or env.unresolved event.</summary>
-public sealed class RunboxBootFailed(string message, bool infrastructure = false) : InvalidOperationException(message)
+public sealed class RunboxBootFailed(string message, bool infrastructure = false, string? step = null, string? logTail = null) : InvalidOperationException(message)
 {
     public bool Infrastructure { get; } = infrastructure;
+    public string? Step { get; } = step;
+    public string? LogTail { get; } = logTail;
 }
+
+/// <summary>A failed start that is not tried again: the agent said retrying cannot help, the person chose to stop, or nobody chose in time.</summary>
+public sealed class RunboxRetryStopped(string message) : InvalidOperationException(message);
 
 public static class Channels { public const string Chat = "chat", Activity = "activity", Env = "env"; }
 
@@ -75,6 +80,9 @@ public sealed class RunboxLive
         public bool Loaded;
         public bool ConfigPrepared;
         public RunboxTrial? Trial;
+        /// <summary>A failure waiting for the person's choice, and where the choice goes.</summary>
+        public RetryDecision? Decision;
+        public TaskCompletionSource<string>? DecisionChoice;
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly CancellationTokenSource Lifetime = new();
         public readonly ConcurrentQueue<HttpExchangeRequest> RecentRequests = new();
@@ -423,7 +431,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     await runner.PrepareAsync(st.Workspace, st.Files, st.Config, ct);
                     await BootAsync(sessionId, st, "Khởi động ứng dụng trên runner VM");
                 }
-                catch (Exception ex) when (IsTransientStartFailure(ex) && !ct.IsCancellationRequested)
+                catch (Exception ex) when (RetryAdvisor.IsTransient(ex) && !ct.IsCancellationRequested)
                 {
                     await runner.DestroyAsync(st.Workspace, CancellationToken.None);
                     throw;
@@ -498,30 +506,91 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         finally { st.Gate.Release(); }
     }
 
-    private static bool IsTransientStartFailure(Exception ex) =>
-        ex is RunnerUnavailableException or HttpRequestException or WorkspaceGoneException or TransientAiException or RunnerBusyException;
-
+    /// <summary>
+    /// Runs a start step. When the runner or the machine fails, nothing is retried blindly: the agent reads the failure and
+    /// either stops (retrying cannot help) or the person chooses (wait and retry, retry now, stop). Nobody choosing within
+    /// the time limit stops the session. A step is tried again at most the configured number of times (4 by default).
+    /// </summary>
     private async Task<T> RetryStartAsync<T>(Guid sessionId, Func<Task<T>> action, CancellationToken ct)
     {
-        // Notes from the runner (starting the VM, using the fallback runner) go to this session's log.
+        // Notes from the runner (starting the VM, waiting for a place on it) go to this session's log.
         using var notice = RunnerNotice.Use(text => events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message = text }));
-        // About 1.5 minutes in all: long enough for a busy or restarting runner (or a Spot VM coming back) to answer again.
-        TimeSpan[] delays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(45)];
+        var previous = new List<string>();
         for (var attempt = 1; ; attempt++)
         {
             try { return await action(); }
-            catch (Exception ex) when (attempt <= delays.Length && IsTransientStartFailure(ex) && !ct.IsCancellationRequested)
+            catch (Exception ex) when (RetryAdvisor.IsTransient(ex) && !ct.IsCancellationRequested)
             {
-                var delay = delays[attempt - 1];
-                var why = ex is RunnerUnavailableException { Status: System.Net.HttpStatusCode.TooManyRequests } ? "Runner đang quá tải" :
-                    ex is WorkspaceGoneException ? "Runner vừa khởi động lại nên mất môi trường đang dựng" :
-                    ex is RunnerBusyException ? ex.Message.TrimEnd('.') :
-                    ex is RunnerUnavailableException ? ex.Message.TrimEnd('.') : $"Runner tạm gián đoạn ({ex.Message.Split('\n')[0]})";
-                await events.AppendAsync(sessionId, Channels.Env, "env.restarting",
-                    new { message = $"{why}. Tôi dựng lại sau {delay.TotalSeconds:0} giây (lần {attempt}/{delays.Length})." });
-                await Task.Delay(delay, ct);
+                await DecideAsync(sessionId, ex, attempt, previous, ct);
             }
         }
+    }
+
+    /// <summary>Has the agent read a failure, then waits for the person's choice. Returns to try again; throws to stop.</summary>
+    private async Task DecideAsync(Guid sessionId, Exception ex, int attempt, List<string> previous, CancellationToken ct)
+    {
+        var st = live.Sessions.GetValueOrDefault(sessionId) ?? throw new RunboxRetryStopped(RetryAdvisor.Reason(ex));
+        using var scope = scopes.CreateScope();
+        var sp = scope.ServiceProvider;
+        var advisor = sp.GetRequiredService<RetryAdvisor>();
+        var session = await sp.GetRequiredService<ExecutionDbContext>().Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId, ct);
+        var max = await advisor.MaxRetriesAsync(ct);
+        var reason = RetryAdvisor.Reason(ex);
+        if (st.Trial is { } trial) reason = trial.Redact(reason);
+        var boot = ex as RunboxBootFailed;
+        var facts = new FailureFacts(boot is null ? "runner" : "boot", reason, boot?.Step, boot?.LogTail, attempt, max, previous, runner.Id);
+        await events.AppendAsync(sessionId, Channels.Env, "env.diagnosing", new { message = $"{reason}. Tôi đang phân tích lỗi để đề xuất hướng tiếp theo." });
+        var advice = await advisor.AdviseAsync(session.OrgId, session.RepoId, facts, ct);
+        previous.Add($"lần {attempt}: {reason} — {advice.Summary}");
+        if (advice.Action == "stop")
+            throw new RunboxRetryStopped(advice.AdminAction is { Length: > 0 } who ? $"{advice.Summary} {who}" : advice.Summary);
+
+        var decision = RetryDecision.From(advice, facts, clock.UtcNow, advisor.DecisionTimeout);
+        var choice = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        st.Decision = decision;
+        st.DecisionChoice = choice;
+        try
+        {
+            await SetStatus(sessionId, "WaitingDecision");
+            await events.AppendAsync(sessionId, Channels.Env, "env.decision_required", new { message = decision.Summary, decision });
+            var timeout = decision.ExpiresAt - clock.UtcNow;
+            var picked = await Task.WhenAny(choice.Task, Task.Delay(timeout > TimeSpan.Zero ? timeout : TimeSpan.Zero, ct)) == choice.Task ? choice.Task.Result : null;
+            ct.ThrowIfCancellationRequested();
+            switch (picked)
+            {
+                case null:
+                    throw new RunboxRetryStopped($"Không ai chọn hướng tiếp theo trong {Math.Round(advisor.DecisionTimeout.TotalMinutes)} phút nên tôi đã dừng phiên. Lỗi: {decision.Summary}");
+                case RetryDecision.Stop:
+                    throw new RunboxRetryStopped($"Đã dừng theo lựa chọn của bạn. Lỗi: {decision.Summary}");
+                case RetryDecision.WaitRetry:
+                    await SetStatus(sessionId, "Restarting");
+                    await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message = $"Bạn chọn chờ {RetryAdvisor.Describe(decision.WaitSeconds)} rồi thử lại (lần {attempt + 1}/{max + 1})." });
+                    await Task.Delay(TimeSpan.FromSeconds(decision.WaitSeconds), ct);
+                    break;
+                default:
+                    await SetStatus(sessionId, "Restarting");
+                    await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message = $"Bạn chọn thử lại ngay (lần {attempt + 1}/{max + 1})." });
+                    break;
+            }
+        }
+        finally
+        {
+            st.Decision = null;
+            st.DecisionChoice = null;
+        }
+    }
+
+    /// <summary>The person's choice for a session waiting on a failure.</summary>
+    public async Task ChooseAsync(Guid sessionId, string choice, Guid userId)
+    {
+        if (choice is not (RetryDecision.WaitRetry or RetryDecision.RetryNow or RetryDecision.Stop))
+            throw AppException.BadRequest("invalid_choice", "Lựa chọn không hợp lệ.");
+        var st = live.Sessions.GetValueOrDefault(sessionId);
+        if (st?.Decision is not { } decision || st.DecisionChoice is not { } pending || !pending.TrySetResult(choice))
+            throw AppException.Conflict("runbox_not_deciding", "Phiên này hiện không chờ bạn chọn.");
+        decision.Choice = choice;
+        decision.ChosenBy = userId;
+        await events.AppendAsync(sessionId, Channels.Env, "env.decision_made", new { choice, message = decision.Options.First(o => o.Id == choice).Label });
     }
 
     private async Task EndSetupAsync((Guid RepoId, DateTimeOffset StartedAt) setup, string message, string status = "failed")
@@ -556,7 +625,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         var outcome = await sp.GetRequiredService<RunboxEnvRunner>().RunAsync(repo, st.Workspace, st.Config, st.Files, session.OwnerUserId,
             (type, payload) => events.AppendAsync(sessionId, Channels.Env, type, payload),
             (source, stream, line) => events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream, text = line, source }),
-            sp.GetRequiredService<IConfiguration>().GetValue("Runbox:MaxRepairs", 4), ct, draft, st.Trial);
+            await sp.GetRequiredService<RetryAdvisor>().MaxRetriesAsync(ct), ct, draft, st.Trial);
         ct.ThrowIfCancellationRequested();
         st.Config = outcome.Config;
         st.AppStarted = outcome.Ok;
@@ -570,7 +639,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             await store.LoadAsync(key, trial, ct);
             if (before > 0) throw new RunboxNeedsInputs();
         }
-        if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message, outcome.Diagnosis?.Kind == "infrastructure");
+        if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message, outcome.Diagnosis?.Kind == "infrastructure",
+            outcome.Last.Step, st.Trial is null ? outcome.Last.LogTail : null);
         await SetStatus(sessionId, "Ready");
         await events.AppendAsync(sessionId, Channels.Env, "env.ready", new { message = outcome.Last.UsedCache ? "Readiness đạt · dùng lại thư viện đã cài" : "Readiness đạt", readinessPath = st.Config.ReadinessPath });
         if (session.DataMode != "configured" && Json.Deserialize(session.GuideJson, new RunboxGuide()).Status == "pending") _ = Task.Run(() => GuideAsync(sessionId));

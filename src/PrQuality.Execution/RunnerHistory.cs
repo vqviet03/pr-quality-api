@@ -18,7 +18,7 @@ public static class RunnerHistory
     public static readonly string[] Types = ["runbox", "trial", "run", "review", "scan", "check", "setup"];
     public static readonly string[] Outcomes = ["running", "passed", "failed", "cancelled", "ended"];
 
-    private static readonly string[] RunRunning = ["Queued", "Preparing", "Running", "WaitingInput", "Interrupted"];
+    private static readonly string[] RunRunning = ["Queued", "Preparing", "Running", "WaitingInput", "WaitingDecision", "Interrupted"];
     private static readonly string[] RunFailed = ["Failed", "Error"];
 
     public sealed record Entry(string Type, Guid Id, Guid RepoId, string Repo, int? PrNumber, string? Commit, string? Version,
