@@ -338,7 +338,7 @@ public sealed class FixService(FixesDbContext db, ReviewDbContext review, AgentR
 public static class FixesEndpoints
 {
     private static object Ok(object? data) => new { data };
-    public const string AiAuthor = "AI suggestion";
+    public const string AiAuthor = "Fix Proposer";
 
     private static async Task<(Solution S, Finding F, PullRequest Pr, RepoAccess A)> Load(Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, RepoAction action = RepoAction.Read)
     {
@@ -495,7 +495,7 @@ public static class FixesEndpoints
                 pr = new { pr.Id, pr.Number, pr.HeadSha, pr.HeadBranch, pr.BaseBranch, pr.HtmlUrl, pr.State },
                 access = new { state = a.State, actions = a.Actions() }, needsRecheck, requiredChecks = hasRequired,
                 git = GitDefaults.For(s, f, pr),
-                thread = thread.Select(c => new { c.Id, c.Kind, c.Body, c.CreatedAt, author = c.UserId is null ? AiAuthor : c.AuthorName, mine = false }),
+                thread = thread.Select(c => new { c.Id, c.Kind, c.Body, c.CreatedAt, author = c.UserId is null ? AiAuthor : c.AuthorName, agentRole = c.UserId is null ? AgentRole.FixProposer.Name : null, mine = false }),
                 drafts = drafts.Select(DraftDto), runs = runs.Select(r => ExecutionEndpoints.RunDto(r)),
                 approvals = approvals.Select(x => new { x.Id, x.Action, x.BaseSha, x.TargetBranch, x.PatchHash, x.DraftVersion, approvedBy = names.GetValueOrDefault(x.ApprovedBy, "—"), x.ApprovedAt, x.ExpiresAt, x.ConsumedAt, x.InvalidatedAt, x.InvalidReason }),
                 operations = ops.Select(o => new { o.Id, o.Action, o.Status, o.ResultSha, o.ResultUrl, o.PullNumber, o.Error, o.CreatedAt, o.CompletedAt }),
