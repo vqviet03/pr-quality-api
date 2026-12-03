@@ -15,6 +15,10 @@ public sealed class Run
     public int? DraftVersion { get; set; }
     public string Kind { get; set; } = "verify";
     public string? SnapshotJson { get; set; }
+    public Guid? PrivateOwnerId { get; set; }
+    public string InputsJson { get; set; } = "[]";
+    public string PublicMocksJson { get; set; } = "[]";
+    public DateTimeOffset? InputWaitSince { get; set; }
     public string? EffectiveProfileHash { get; set; }
     public string ScenarioIdsJson { get; set; } = "[]";
     /// <summary>Tests the review agent wrote for this run from the pull request's criteria (<see cref="GeneratedScenario"/>), run like configured scenarios.</summary>
@@ -154,6 +158,7 @@ public sealed class RunboxEnvironment
 public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) : ModuleDbContext(o)
 {
     public override string Schema => "execution";
+    public DbSet<PersonalRuntimeInput> PersonalInputs => Set<PersonalRuntimeInput>();
     public DbSet<Run> Runs => Set<Run>();
     public DbSet<RunLog> Logs => Set<RunLog>();
     public DbSet<Artifact> Artifacts => Set<Artifact>();
@@ -165,7 +170,8 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) :
 
     protected override void OnModelCreating(ModelBuilder b)
     {
-        b.Entity<Run>(e => { e.ToTable("runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.HasIndex(x => x.PrId); });
+        b.Entity<PersonalRuntimeInput>(e => { e.ToTable("personal_runtime_inputs"); e.HasKey(x => new { x.OrgId, x.RepoId, x.UserId, x.Name }); });
+        b.Entity<Run>(e => { e.ToTable("runs"); e.Property(x => x.InputsJson).HasColumnType("jsonb"); e.Property(x => x.PublicMocksJson).HasColumnType("jsonb"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.HasIndex(x => x.PrId); });
         b.Entity<RunLog>(e => { e.ToTable("run_logs"); e.Property(x => x.Id).UseIdentityAlwaysColumn(); e.HasIndex(x => new { x.RunId, x.Id }); });
         b.Entity<Artifact>(e => { e.ToTable("artifacts"); e.HasIndex(x => x.RunId); e.HasIndex(x => x.ExpiresAt); });
         b.Entity<RunnerPool>(e => e.ToTable("runner_pools"));

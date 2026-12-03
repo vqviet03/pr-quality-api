@@ -28,6 +28,7 @@ public static class RunboxAccess
         var s = await db.Sessions.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phiên Runbox");
         if (s.OwnerUserId != user.UserId && (s.DataMode == "configured" || (await auth.GetAsync(s.RepoId))?.Actions().Contains("runbox") != true))
             throw AppException.NotFoundOrForbidden("phiên Runbox");
+        if (s.DataMode == "configured") await auth.RequireAsync(s.RepoId, RepoAction.Operate);
         if (!allowEnded && s.Status == "Ended") throw new AppException(410, "session_ended", "Phiên Runbox đã kết thúc. Mở phiên mới để tiếp tục.", new { s.EndReason });
         return s;
     }
@@ -313,6 +314,13 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                 gitUser.UserId = session.OwnerUserId;
                 gitUser.OrgId = session.OrgId;
                 gitUser.IsAuthenticated = true;
+                if (session.DataMode == "configured")
+                {
+                    await sp.GetRequiredService<PersonalRuntimeInputs>().EstablishOwnerAsync(new(session.OrgId, session.RepoId, session.OwnerUserId), gitUser, ct);
+                    var auth = sp.GetRequiredService<RepoAuthorizer>();
+                    await auth.RequireAsync(session.RepoId, RepoAction.Operate, ct);
+                    await auth.RequireAsync(session.RepoId, RepoAction.Configure, ct);
+                }
                 if (!st.Loaded)
                 {
                     await events.AppendAsync(sessionId, Channels.Env, "env.preparing", new { message = "Đang tải mã nguồn cho workspace cô lập." });
@@ -345,18 +353,17 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                         ? RunboxProfiles.FromJson(proposal.Profile, st.Config)
                         : RunboxFallback.Detect(st.Files) ?? (RunboxProfiles.IsConfigured(profile.ConfigJson) ? st.Config : null))
                         ?? throw AppException.Conflict("runbox_runtime_missing", proposal.Reason ?? "Chưa xác định được lệnh chạy phù hợp cho dự án.");
-                    st.Config.SecretEnv = [];
-                    st.Config.ResolvedSecrets = [];
-                    st.Config.BrowserRoles = [];
                     if (session.DataMode == "configured")
                     {
                         st.Trial = new RunboxTrial();
-                        var mockVariables = st.Config.Env.Where(pair => pair.Value.Contains("{{mock}}")).Select(pair => pair.Key).ToList();
-                        st.Trial.Discover(st.Files, (proposal.RequiredVariables ?? []).Concat(mockVariables));
-                        foreach (var key in mockVariables) st.Config.Env.Remove(key);
-                        foreach (var key in st.Config.Env.Keys.Where(k => k.EndsWith("USE_MOCK", StringComparison.Ordinal) || k.EndsWith("ENABLE_MOCK", StringComparison.Ordinal)).ToList())
-                            st.Config.Env[key] = "false";
-                        st.Config.Mocks = [];
+                        st.Config = st.Trial.ConfigureProfile(st.Config, st.Files, proposal.RequiredVariables ?? []);
+                        await sp.GetRequiredService<PersonalRuntimeInputs>().LoadAsync(new(session.OrgId, session.RepoId, session.OwnerUserId), st.Trial, ct);
+                    }
+                    else
+                    {
+                        st.Config.SecretEnv = [];
+                        st.Config.ResolvedSecrets = [];
+                        st.Config.BrowserRoles = [];
                     }
                     st.ConfigPrepared = true;
                 }
@@ -416,7 +423,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             try { await runner.DestroyAsync(st.Workspace, CancellationToken.None); }
             catch (Exception ex) { log.LogWarning(ex, "Could not release waiting Runbox {Id}", sessionId); }
             st.Workspace = "";
-            await RequestInputsAsync(sessionId, st.Trial!);
+            if (st.Trial!.Missing().Count > 0) await RequestInputsAsync(sessionId, st.Trial);
+            else _ = Task.Run(() => StartAsync(sessionId, null));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -449,7 +457,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         await events.AppendAsync(sessionId, Channels.Env, "env.inputs_required", new { fields = trial.Missing() });
     }
 
-    public async Task SupplyAsync(Guid sessionId, Dictionary<string, string> values)
+    public async Task SupplyAsync(Guid sessionId, Dictionary<string, string> values, DateTimeOffset? expiresAt)
     {
         var st = live.Sessions.GetValueOrDefault(sessionId) ?? throw AppException.Conflict("runbox_inactive", "Phiên chạy thử không còn khả dụng.");
         await st.Gate.WaitAsync(st.Lifetime.Token);
@@ -459,7 +467,10 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             var session = await scope.ServiceProvider.GetRequiredService<ExecutionDbContext>().Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId);
             if (session.Status != "WaitingInput" || st.Trial is not { } trial)
                 throw AppException.Conflict("runbox_not_waiting", "Phiên này hiện không chờ cấu hình.");
-            trial.Supply(values);
+            var store = scope.ServiceProvider.GetRequiredService<PersonalRuntimeInputs>();
+            var key = new PersonalRuntimeScope(session.OrgId, session.RepoId, session.OwnerUserId);
+            await store.SaveAsync(key, trial.Missing(), values, expiresAt, st.Lifetime.Token);
+            await store.LoadAsync(key, trial, st.Lifetime.Token);
             if (trial.Missing().Count > 0)
             {
                 await RequestInputsAsync(sessionId, trial);
@@ -528,8 +539,13 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         st.AppStarted = outcome.Ok;
         if (st.Trial is { } trial && outcome.Diagnosis?.MissingVariables is { Count: > 0 } missing)
         {
+            var store = sp.GetRequiredService<PersonalRuntimeInputs>();
+            var key = new PersonalRuntimeScope(session.OrgId, session.RepoId, session.OwnerUserId);
+            await store.InvalidateAsync(key, trial, missing, ct);
             trial.Add(missing, "startup");
-            if (trial.Missing().Count > 0) throw new RunboxNeedsInputs();
+            var before = trial.Missing().Count;
+            await store.LoadAsync(key, trial, ct);
+            if (before > 0) throw new RunboxNeedsInputs();
         }
         if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message, outcome.Diagnosis?.Kind == "infrastructure");
         await SetStatus(sessionId, "Ready");

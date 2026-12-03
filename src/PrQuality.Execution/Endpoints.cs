@@ -22,7 +22,8 @@ public static class ExecutionEndpoints
     public static object RunDto(Run r, Repository? repo = null) => new
     {
         r.Id, r.RepoId, repo = repo?.FullName, r.PrId, r.PrNumber, r.Kind, r.Status, r.HeadSha, r.VersionLabel, r.TriggeredBy, r.Error,
-        r.CreatedAt, r.StartedAt, r.EndedAt, r.ReviewRunId, r.SolutionId, r.DraftVersion, r.RunnerId,
+        r.CreatedAt, r.StartedAt, r.EndedAt, r.ReviewRunId, r.SolutionId, r.DraftVersion, r.RunnerId, r.InputWaitSince,
+        privateRun = r.PrivateOwnerId != null, inputs = Json.Deserialize(r.InputsJson, new List<RunboxInput>()),
         results = Json.Deserialize(r.ResultsJson, new List<ScenarioResult>()),
     };
 
@@ -36,11 +37,11 @@ public static class ExecutionEndpoints
     {
         var runs = app.MapGroup("/v1/runs");
 
-        runs.MapGet("", async (Guid? repoId, string? status, int? page, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects) =>
+        runs.MapGet("", async (Guid? repoId, string? status, int? page, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, ICurrentUser user) =>
         {
             var readable = (await auth.ReadableAsync()).ToDictionary(a => a.Repo.Id, a => a.Repo);
             var ids = readable.Keys.Where(k => repoId is null || k == repoId).ToList();
-            var q = db.Runs.AsNoTracking().Where(r => ids.Contains(r.RepoId));
+            var q = db.Runs.AsNoTracking().Where(r => ids.Contains(r.RepoId) && (r.PrivateOwnerId == null || r.PrivateOwnerId == user.UserId));
             if (!string.IsNullOrEmpty(status)) q = q.Where(r => r.Status == status);
             var p = Math.Max(1, page ?? 1);
             var items = await q.OrderByDescending(r => r.CreatedAt).Skip((p - 1) * 20).Take(20).ToListAsync();
@@ -52,9 +53,10 @@ public static class ExecutionEndpoints
         {
             var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
             var a = await auth.RequireAsync(pr.RepoId, RepoAction.Operate);
+            var mode = await RunModeAsync(req.DataMode, req.Confirm, pr.RepoId, auth);
             var valid = await projects.Scenarios.Where(s => s.RepoId == pr.RepoId && s.Enabled && req.ScenarioIds.Contains(s.Id)).Select(s => s.Id).ToListAsync();
             if (valid.Count == 0) throw AppException.BadRequest("no_scenarios", "Chọn ít nhất một kịch bản đã cấu hình.");
-            var run = await svc.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], valid, user.DisplayName, null, null, null, default);
+            var run = await svc.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], valid, user.DisplayName, null, null, null, default, privateOwnerId: mode ? user.UserId : null);
             await audit.WriteAsync("run.started", "run", run.Id.ToString(), new { pr.Number, scenarios = valid.Count }, pr.RepoId);
             return Ok(RunDto(run));
         });
@@ -62,32 +64,52 @@ public static class ExecutionEndpoints
         runs.MapGet("/{id:guid}", async (Guid id, RepoAuthorizer auth, ExecutionDbContext db, ArtifactService artifacts, ICurrentUser user, JobQueue jobs) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
+            RequireRunOwner(r, user);
             var a = await auth.RequireAsync(r.RepoId, RepoAction.Read);
             var arts = await db.Artifacts.AsNoTracking().Where(x => x.RunId == id).OrderBy(x => x.CreatedAt).ToListAsync();
             var job = r.JobId is null ? null : await jobs.GetAsync(r.JobId.Value, default);
             return Ok(new
             {
-                run = RunDto(r, a.Repo), artifacts = arts.Select(x => ArtifactDto(x, artifacts, user.UserId)),
+                run = RunDto(r, a.Repo), dataModes = new { configured = a.Actions().Contains("configure") && a.Actions().Contains("runbox"), mock = a.Actions().Contains("runbox") },
+                mocks = Json.Deserialize(r.PublicMocksJson, new System.Text.Json.Nodes.JsonArray()),
+                artifacts = arts.Select(x => ArtifactDto(x, artifacts, user.UserId)),
                 job = job is null ? null : new { job.Status, job.Attempt, job.MaxAttempts, job.Error, job.WaitReason, job.RunAfter },
             });
         });
 
-        runs.MapPost("/{id:guid}/retry", async (Guid id, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, RunService svc, ICurrentUser user) =>
+        runs.MapPost("/{id:guid}/retry", async (Guid id, RetryRunRequest? req, RepoAuthorizer auth, ExecutionDbContext db, ProjectsDbContext projects, RunService svc, ICurrentUser user) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
+            RequireRunOwner(r, user);
             var a = await auth.RequireAsync(r.RepoId, RepoAction.Operate);
+            var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth);
             var pr = r.PrId is null ? null : await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == r.PrId);
             var generated = Json.Deserialize(r.GeneratedJson, new List<GeneratedScenario>());
             var generatedIds = generated.Select(g => g.Id).ToHashSet();
             var configured = Json.Deserialize(r.ScenarioIdsJson, new List<Guid>()).Where(id => !generatedIds.Contains(id));
-            var again = await svc.CreateAsync(a.Repo, pr, r.HeadSha, r.VersionLabel, configured, $"{user.DisplayName} (thử lại)", r.ReviewRunId, r.SolutionId, r.DraftVersion, default,
-                idempotencyKey: $"run:retry:{Guid.NewGuid()}", generated: generated, snapshot: Json.Deserialize<RunSnapshot?>(r.SnapshotJson, null));
+            var again = await svc.CreateAsync(a.Repo, pr, r.HeadSha, r.VersionLabel, configured, $"{user.DisplayName} (thử lại)", mode ? null : r.ReviewRunId, r.SolutionId, r.DraftVersion, default,
+                idempotencyKey: $"run:retry:{Guid.NewGuid()}", generated: generated, snapshot: Json.Deserialize<RunSnapshot?>(r.SnapshotJson, null),
+                privateOwnerId: mode ? user.UserId : null);
             return Ok(RunDto(again));
         });
 
-        runs.MapGet("/{id:guid}/logs", async (Guid id, string? source, string? level, long? after, RepoAuthorizer auth, ExecutionDbContext db) =>
+        runs.MapPost("/{id:guid}/inputs", async (Guid id, RunboxInputsRequest req, ExecutionDbContext db, ICurrentUser user,
+            RepoAuthorizer auth, PersonalRuntimeInputs inputs, CancellationToken ct) =>
+        {
+            var run = await db.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
+            RequireRunOwner(run, user);
+            await auth.RequireAsync(run.RepoId, RepoAction.Operate, ct);
+            await auth.RequireAsync(run.RepoId, RepoAction.Configure, ct);
+            if (run.PrivateOwnerId is null || run.Status != "WaitingInput")
+                throw AppException.Conflict("runbox_not_waiting", "Lượt chạy này hiện không chờ cấu hình cá nhân.");
+            await inputs.SaveAsync(new(run.OrgId, run.RepoId, user.UserId), Json.Deserialize(run.InputsJson, new List<RunboxInput>()), req.Values ?? [], req.ExpiresAt, ct);
+            return Ok(new { status = "WaitingInput" });
+        });
+
+        runs.MapGet("/{id:guid}/logs", async (Guid id, string? source, string? level, long? after, RepoAuthorizer auth, ExecutionDbContext db, ICurrentUser user) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
+            RequireRunOwner(r, user);
             await auth.RequireAsync(r.RepoId, RepoAction.Read);
             var q = db.Logs.AsNoTracking().Where(l => l.RunId == id && l.Id > (after ?? 0));
             if (!string.IsNullOrEmpty(source)) q = q.Where(l => l.Source == source);
@@ -102,7 +124,7 @@ public static class ExecutionEndpoints
             if (!user.IsAuthenticated) throw AppException.Unauthorized();
             if (!signer.Verify($"artifact:{id}", user.UserId, exp, sig)) throw AppException.Forbidden("link_expired", "Liên kết bằng chứng đã hết hạn. Mở lại từ Portal.");
             var a = await db.Artifacts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.DeletedAt == null) ?? throw AppException.NotFoundOrForbidden("bằng chứng");
-            await auth.RequireAsync(a.RepoId, RepoAction.Read);
+            await RequireArtifactAccessAsync(a, db, user, auth);
             var file = await store.OpenAsync(a.StorageKey) ?? throw AppException.NotFoundOrForbidden("bằng chứng");
             return Results.Stream(file.Content, file.ContentType, a.Kind == "trace" ? a.Name : null);
         });
@@ -110,7 +132,7 @@ public static class ExecutionEndpoints
         app.MapGet("/v1/artifacts/{id:guid}", async (Guid id, ExecutionDbContext db, RepoAuthorizer auth, ArtifactService svc, ICurrentUser user) =>
         {
             var a = await db.Artifacts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("bằng chứng");
-            await auth.RequireAsync(a.RepoId, RepoAction.Read);
+            await RequireArtifactAccessAsync(a, db, user, auth);
             return Ok(ArtifactDto(a, svc, user.UserId));
         });
 
@@ -133,6 +155,31 @@ public static class ExecutionEndpoints
         MapRunbox(runbox);
         RunboxEnvEndpoints.MapRunboxGuide(runbox);
         app.MapRunboxEnvironments();
+    }
+
+    public static void RequireRunOwner(Run run, ICurrentUser user)
+    {
+        if (!user.IsAuthenticated) throw AppException.Unauthorized();
+        if (run.OrgId != user.OrgId || run.PrivateOwnerId is { } owner && owner != user.UserId)
+            throw AppException.NotFoundOrForbidden("lượt chạy");
+    }
+
+    private static async Task RequireArtifactAccessAsync(Artifact a, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth)
+    {
+        if (a.RunId is { } runId && await db.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == runId) is { } run)
+            RequireRunOwner(run, user);
+        if (a.SessionId is { } sessionId && await db.Sessions.AsNoTracking().AnyAsync(s => s.Id == sessionId && s.DataMode == "configured"))
+            await RunboxAccess.SessionAsync(db, user, auth, sessionId, allowEnded: true);
+        await auth.RequireAsync(a.RepoId, RepoAction.Read);
+    }
+
+    private static async Task<bool> RunModeAsync(string? mode, bool confirm, Guid repoId, RepoAuthorizer auth)
+    {
+        if (mode is null or "mock") return false;
+        if (mode != "configured" || !confirm)
+            throw AppException.BadRequest("runbox_data_mode", "Xác nhận dùng cấu hình cá nhân với mã nguồn của commit này.");
+        await auth.RequireAsync(repoId, RepoAction.Configure);
+        return true;
     }
 
     private static Task<RunboxSession> Owned(ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, Guid id, bool allowEnded = false) =>
@@ -233,7 +280,7 @@ public static class ExecutionEndpoints
             var s = await Owned(db, user, auth, id);
             if (s.OwnerUserId != user.UserId || s.DataMode != "configured") throw AppException.NotFoundOrForbidden("phiên Runbox");
             await auth.RequireAsync(s.RepoId, RepoAction.Configure);
-            await engine.SupplyAsync(id, req.Values ?? []);
+            await engine.SupplyAsync(id, req.Values ?? [], req.ExpiresAt);
             return Ok(new { status = "Restarting" });
         });
 
@@ -657,9 +704,10 @@ public sealed class RunboxSettings
     public bool AutoResendWrites { get; set; }
 }
 
-public sealed record StartRunRequest(Guid PrId, Guid[] ScenarioIds);
+public sealed record StartRunRequest(Guid PrId, Guid[] ScenarioIds, string? DataMode = null, bool Confirm = false);
+public sealed record RetryRunRequest(string? DataMode = null, bool Confirm = false);
 public sealed record OpenRunboxRequest(Guid? PrId, Guid? SolutionId, int? DraftVersion, Guid? RepoId = null, string? DataMode = null, bool? Confirm = null);
-public sealed record RunboxInputsRequest(Dictionary<string, string>? Values);
+public sealed record RunboxInputsRequest(Dictionary<string, string>? Values, DateTimeOffset? ExpiresAt = null);
 public sealed record ChatRequest(string Text);
 public sealed record UserChangeRequest(string Kind, string Title, List<FileChange>? Changes, HttpExchangeRequest? Request);
 public sealed record TerminalRequest(string Command);
@@ -690,6 +738,7 @@ public static class ExecutionRegistration
         s.AddScoped<WorkspaceBuilder>();
         s.AddScoped<ScenarioExecutor>();
         s.AddScoped<RunService>();
+        s.AddScoped<PersonalRuntimeInputs>();
         s.AddScoped<IJobHandler, RunVerifyHandler>();
         s.AddScoped<IJobHandler, RunboxChatHandler>();
         s.AddScoped<IFixtureResponder, FixProposerFixture>();

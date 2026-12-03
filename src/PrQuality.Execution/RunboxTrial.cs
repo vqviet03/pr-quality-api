@@ -5,11 +5,13 @@ namespace PrQuality.Execution;
 
 public sealed record RunboxInput(string Name, string Kind, string Reason);
 
-/// <summary>Only field names are retained in activity. Supplied values live for the lifetime of one workspace.</summary>
+/// <summary>Inputs resolved for one private launch. Only their names are retained in activity.</summary>
 public sealed class RunboxTrial
 {
     private readonly Dictionary<string, RunboxInput> fields = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> values = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<string, Guid> revisions = new(StringComparer.Ordinal);
 
     private static readonly Regex EnvName = new(@"^[A-Z][A-Z0-9_]{0,79}$", RegexOptions.CultureInvariant);
     private static readonly Regex Sensitive = new(@"SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE|CREDENTIAL|(?:^|_)KEY(?:_|$)|(?:^|_)DSN(?:_|$)|DATABASE_URL", RegexOptions.IgnoreCase);
@@ -51,6 +53,24 @@ public sealed class RunboxTrial
     public static List<string> MissingIn(string log) =>
         MissingName.Matches(log).Select(m => m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value).Where(ValidName).Distinct().ToList();
 
+    public IReadOnlyList<RunboxInput> Fields => fields.Values.ToList();
+    public IReadOnlyList<string> AuthInputs => fields.Values
+        .Where(f => values.ContainsKey(f.Name) && (f.Kind is "secret" or "url" || Sensitive.IsMatch(f.Name) || f.Name.EndsWith("_URL", StringComparison.Ordinal)))
+        .Select(f => f.Name).ToList();
+
+    public void UseSaved(string name, string value, Guid revision)
+    {
+        if (!fields.ContainsKey(name)) return;
+        values[name] = value;
+        revisions[name] = revision;
+    }
+
+    public Guid? ForgetSaved(string name)
+    {
+        values.Remove(name);
+        return revisions.Remove(name, out var revision) ? revision : null;
+    }
+
     public IReadOnlyList<RunboxInput> Missing() => fields.Values.Where(f => !values.ContainsKey(f.Name)).ToList();
 
     public void Supply(Dictionary<string, string> inputs)
@@ -62,6 +82,24 @@ public sealed class RunboxTrial
                 throw AppException.BadRequest("runbox_input_invalid", "Chỉ cung cấp giá trị hợp lệ cho các biến được yêu cầu.");
         }
         foreach (var pair in inputs) values[pair.Key] = pair.Value;
+    }
+
+    public RuntimeConfig ConfigureProfile(RuntimeConfig rc, Dictionary<string, string> files, IEnumerable<string> required)
+    {
+        var mocks = rc.Env.Where(pair => pair.Value.Contains("{{mock}}")).Select(pair => pair.Key).ToList();
+        var credentials = rc.Env.Keys.Where(key => Sensitive.IsMatch(key)).ToList();
+        Discover(files, required.Concat(mocks).Concat(rc.SecretEnv.Keys).Concat(credentials));
+        return rc.With(c =>
+        {
+            c.Mocks = [];
+            c.SecretEnv = [];
+            c.ResolvedSecrets = [];
+            c.BrowserRoles = [];
+            c.CachePaths = [];
+            foreach (var key in mocks.Concat(credentials)) c.Env.Remove(key);
+            foreach (var key in c.Env.Keys.Where(key => key.EndsWith("USE_MOCK", StringComparison.Ordinal) || key.EndsWith("ENABLE_MOCK", StringComparison.Ordinal)).ToList())
+                c.Env[key] = "false";
+        });
     }
 
     public RuntimeConfig ForBoot(RuntimeConfig rc) => rc.With(c =>

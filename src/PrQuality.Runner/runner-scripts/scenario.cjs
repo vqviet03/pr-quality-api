@@ -26,7 +26,7 @@ async function main() {
   // Frames for replaying the run to people: where each step acted (box) and how the page looked after it (small JPEG).
   let frames = 0;
   const frame = async () => {
-    if (frames >= 12) return undefined;
+    if (cfg.capture === false || frames >= 12) return undefined;
     frames++;
     try { return (await page.screenshot({ type: 'jpeg', quality: 55 })).toString('base64'); } catch { return undefined; }
   };
@@ -38,7 +38,7 @@ async function main() {
   const navigate = async (route, exact = true) => {
     if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//') || route.includes('\\'))
       throw new Error('Invalid app route');
-    const response = await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    const response = await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: 35000 });
     const actual = new URL(page.url());
     const expected = new URL(route, base);
     const path = (url) => url.pathname.replace(/\/$/, '') + url.search + url.hash;
@@ -46,8 +46,39 @@ async function main() {
       throw new Error(`Không mở được đúng trang ${route} (${response?.status() ?? 'không phản hồi'})`);
   };
   try {
-    await context.route('**/*', (route) => {
-      const url = new URL(route.request().url());
+    let mocks = [];
+    if (cfg.mockFile && fs.existsSync(cfg.mockFile)) mocks = JSON.parse(fs.readFileSync(cfg.mockFile, 'utf8'));
+    const matchesPath = (pattern, pathname) => {
+      if (pattern.endsWith('*')) return pathname.startsWith(pattern.slice(0, -1));
+      const expected = pattern.split('/').filter(Boolean);
+      const actual = pathname.split('/').filter(Boolean);
+      return expected.length === actual.length && expected.every((segment, index) => segment.startsWith(':') || segment === actual[index]);
+    };
+    await context.route('**/*', async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (['fetch', 'xhr'].includes(request.resourceType())) {
+        const method = request.method();
+        const origin = request.headers().origin || base;
+        const cors = { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true',
+          'access-control-allow-headers': request.headers()['access-control-request-headers'] || '*',
+          'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' };
+        const matchesTarget = (mock) => url.origin === cfg.mockOrigin ||
+          (url.origin === base ? mock.target === 'app-api' : mock.target === url.hostname);
+        const mock = mocks.find((mock) => matchesTarget(mock) && matchesPath(mock.path || '/', url.pathname) &&
+          (method === 'OPTIONS' || mock.method === '*' || (mock.method || 'GET').toUpperCase() === method));
+        if (mock && method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+        if (mock) {
+          const scenario = (mock.scenarios || []).find((scenario) => scenario.name === mock.active);
+          const body = scenario?.body ?? mock.body ?? '';
+          const status = scenario?.status ?? mock.status ?? 200;
+          if (mock.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(mock.delayMs, 3000)));
+          return route.fulfill({ status, headers: { ...(mock.headers || {}), ...cors },
+            contentType: /^\s*[\[{]/.test(body) ? 'application/json' : 'text/plain', body });
+        }
+        if (url.origin === cfg.mockOrigin)
+          return route.fulfill({ status: 404, headers: cors, json: { error: 'no_mock', path: url.pathname } });
+      }
       return url.origin === base ? route.continue() : route.abort();
     });
     await context.routeWebSocket('**/*', (socket) => {
@@ -145,7 +176,7 @@ async function main() {
   }
   fs.mkdirSync(cfg.outDir, { recursive: true });
   const shot = path.join(cfg.outDir, 'screenshot.png');
-  if (!cfg.role || tracing || steps.some((step) => step.status === 'passed'))
+  if (cfg.capture !== false && steps.some((step) => step.action === 'open' && step.status === 'passed'))
     await page.screenshot({ path: shot, fullPage: false }).catch(() => {});
   let trace = null;
   if (tracing) { trace = path.join(cfg.outDir, 'trace.zip'); await context.tracing.stop({ path: trace }).catch(() => { trace = null; }); }

@@ -405,7 +405,8 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var prq = StateDirectory(id);
         Directory.CreateDirectory(prq);
         var outDir = Path.Combine(prq, "out", Guid.NewGuid().ToString("N"));
-        var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace, role = req.Role };
+        var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace, role = req.Role,
+            capture = req.Capture, mockFile = Path.Combine(dir, ".runbox", "mocks.json"), mockOrigin = $"http://127.0.0.1:{MockPort(id)}" };
         var confPath = Path.Combine(prq, $"scenario-{Guid.NewGuid():N}.json");
         await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf, RunnerService.Json), ct);
         try

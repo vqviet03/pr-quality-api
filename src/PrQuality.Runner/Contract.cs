@@ -103,7 +103,7 @@ public sealed class MockScenario
 public sealed record ExecResult(int ExitCode, bool TimedOut, string Stdout, string Stderr, long DurationMs);
 
 /// <summary>One browser check: open <see cref="Route"/> in the workspace's app at <see cref="Viewport"/> and run the steps.</summary>
-public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null);
+public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null, bool Capture = true);
 
 /// <summary>Login steps for a test-only account, followed by an assertion that identifies its role.</summary>
 public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string VerifySelector, string VerifyText);

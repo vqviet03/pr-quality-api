@@ -20,6 +20,7 @@ public sealed record BootResult(bool Ok, string Step, string Message, string Log
     /// <summary>The runner or npm itself failed (memory, disk, network), not the repository's code or its profile: the AI cannot fix it.</summary>
     public string? Infrastructure { get; init; }
     public string? ReadyPath { get; init; }
+    public bool ReadinessRejectedCredentials { get; init; }
 }
 
 /// <summary>Recognises failures of the machine a command ran on rather than of the repository: the model cannot repair those.</summary>
@@ -329,7 +330,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         {
             var visible = redact?.Invoke(line) ?? line;
             Keep($"[{source}] {visible}");
-            _ = onOutput(source, stream, visible);
+            if (redact is null) _ = onOutput(source, stream, visible);
         };
         string Tail() { lock (tail) return string.Join('\n', tail); }
         string Dir(string rel) => rc.WorkDir is { Length: > 0 } wd ? $"{wd.Trim('/')}/{rel}" : rel;
@@ -389,7 +390,8 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         if (await WithProgressAsync(ws, rc, "app", "Đang chờ ứng dụng sẵn sàng", onOutput, () => runner.WaitReadyAsync(ws, rc.ReadinessPath, timeout, ct), ct))
             return new(true, "ready", "Readiness đạt", Tail(), usedCache);
         // A deleted health route can fail while the application responds. Preserve 401/403/5xx as readiness failures.
-        if (await ReadinessRouteMissingAsync(ws, rc.ReadinessPath, ct))
+        var readinessStatus = await ReadinessStatusAsync(ws, rc.ReadinessPath, ct);
+        if (readinessStatus == System.Net.HttpStatusCode.NotFound)
         {
             foreach (var route in rc.Routes.Prepend(rc.DefaultRoute).Where(p =>
                 p.StartsWith('/') && !p.StartsWith("//") && !p.Contains('\\') && p != rc.ReadinessPath).Distinct().Take(3))
@@ -399,9 +401,9 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
             }
         }
         return new BootResult(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây", Tail(), usedCache)
-        { Infrastructure = InfraFailure.Detect(0, Tail()) };
+        { Infrastructure = InfraFailure.Detect(0, Tail()), ReadinessRejectedCredentials = readinessStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden };
     }
-    private async Task<bool> ReadinessRouteMissingAsync(string workspace, string path, CancellationToken ct)
+    private async Task<System.Net.HttpStatusCode?> ReadinessStatusAsync(string workspace, string path, CancellationToken ct)
     {
         using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
         probe.CancelAfter(TimeSpan.FromSeconds(2));
@@ -409,11 +411,11 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(path.TrimStart('/'), UriKind.Relative));
             using var response = await runner.SendToAppAsync(workspace, request, probe.Token);
-            return response.StatusCode == System.Net.HttpStatusCode.NotFound;
+            return response.StatusCode;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException or WorkspaceGoneException)
         {
-            return false;
+            return null;
         }
     }
 
@@ -457,12 +459,18 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         var guidance = vm
             ? " An optional VM runner can be requested with profile.runnerKind set to vm for workloads requiring its preinstalled tooling. Never request sudo or host credentials. Use default when the repository runs on the standard runner."
             : " Use profile.runnerKind default.";
-        var dataMode = ctx.UseMocks ? "" : " For this run use operator-provided test configuration. Override the mock instructions above: keep mocks and secretEnv empty. " +
+        var dataMode = ctx.UseMocks ? " Generate only synthetic data. If API requests are used in the browser, describe same-origin API mocks as app-api; still return requiredVariables for any settings you cannot safely mock." : " For this run use operator-provided test configuration. Override the mock instructions above: keep mocks and secretEnv empty. " +
             "Return requiredVariables as an array containing only the environment variable names required by this repository. Never invent or ask for credential values in the answer.";
         var proposal = (await agents.RunStructuredAsync<EnvProposal>(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance + dataMode, user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "prepare_environment"),
             validate: EnvRules.Setup)).Value;
         if (!vm && proposal.Profile is { } profile) profile["runnerKind"] = "default";
         return proposal;
+    }
+
+    internal async Task<EnvProposal?> ProposeTrialAsync(Repository repo, Dictionary<string, string> files, bool useMocks, CancellationToken ct)
+    {
+        try { return await ProposeAsync(repo.OrgId, repo.Id, RunboxEnvironments.SetupContext(repo, files) with { UseMocks = useMocks }, ct); }
+        catch (Exception ex) when (ex is AiOutputException or TransientAiException or AppException) { return null; }
     }
 
     public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct, bool configured = false)
@@ -632,7 +640,10 @@ public sealed class RunboxEnvironments(ExecutionDbContext db, ProjectsDbContext 
     /// <summary>The files the agent needs to understand how a project runs (manifests, configs, env examples, API clients).</summary>
     public static EnvSetupContext SetupContext(Repository repo, Dictionary<string, string> files)
     {
-        var tree = files.Keys.Where(k => !k.Contains("node_modules/")).OrderBy(k => k.Count(c => c == '/')).ThenBy(k => k).ToList();
+        var tree = files.Keys.Where(k => !k.Contains("node_modules/") &&
+            (!Regex.IsMatch(k.Split('/')[^1], @"^(?:\.env(?:\..*)?|\.npmrc|\.netrc|.*\.(?:pem|key|p12|pfx))$", RegexOptions.IgnoreCase) ||
+            Regex.IsMatch(k.Split('/')[^1], @"^\.env(?:\.[\w-]+)?\.(?:example|sample|template)$", RegexOptions.IgnoreCase)))
+            .OrderBy(k => k.Count(c => c == '/')).ThenBy(k => k).ToList();
         var picked = new Dictionary<string, string>();
         var budget = 60_000;
         void Take(string path, int max)
@@ -702,7 +713,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
     }
 
     public async Task<Outcome> RunAsync(Repository repo, string ws, RuntimeConfig rc, Dictionary<string, string> files, Guid? by,
-        Func<string, object, Task> onEvent, Func<string, string, string, Task> onOutput, int maxRepairs, CancellationToken ct, bool sessionDraft = false, RunboxTrial? trial = null)
+        Func<string, object, Task> onEvent, Func<string, string, string, Task> onOutput, int maxRepairs, CancellationToken ct, bool sessionDraft = false, RunboxTrial? trial = null, bool allowSharedSecrets = true)
     {
         var environment = await envs.GetAsync(repo, ct);
         var candidateProfile = environment.Status == "setting_up";
@@ -712,10 +723,12 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
         var tried = new HashSet<string> { Json.Serialize(RunboxProfiles.Public(rc)) };
         for (var attempt = 0; attempt <= maxRepairs; attempt++)
         {
-            var runtime = trial is null ? WithSecrets(repo.Id, rc) : trial.ForBoot(rc);
+            var runtime = trial is not null ? trial.ForBoot(rc) : allowSharedSecrets ? WithSecrets(repo.Id, rc) : rc;
             last = await booter.BootAsync(ws, runtime, onOutput, ct, repo.Id, trial is null ? null : trial.Redact);
-            if (!last.Ok && trial is not null && RunboxTrial.MissingIn(last.LogTail) is { Count: > 0 } fields)
+            if (!last.Ok && (trial is not null || !allowSharedSecrets) && RunboxTrial.MissingIn(last.LogTail) is { Count: > 0 } fields)
                 return new(false, rc, last, new EnvDiagnosis { Kind = "environment", Summary = "Cần bổ sung cấu hình thử nghiệm.", MissingVariables = fields });
+            if (!last.Ok && last.ReadinessRejectedCredentials && trial?.AuthInputs is { Count: > 0 } credentials)
+                return new(false, rc, last, new EnvDiagnosis { Kind = "environment", Summary = "Ứng dụng từ chối cấu hình xác thực.", MissingVariables = credentials.ToList() });
             if (last.Ok)
             {
                 if (last.ReadyPath is { } readyPath) rc = rc.With(c => c.ReadinessPath = readyPath);
