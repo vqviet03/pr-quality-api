@@ -359,7 +359,7 @@ public static class ReviewEndpoints
         g.MapGet("/pulls/{id:guid}/evidence", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user) =>
         {
             var (pr, a) = await LoadPr(id, projects, auth);
-            var runs = await execution.Runs.AsNoTracking().Where(r => r.PrId == id).OrderByDescending(r => r.CreatedAt).Take(20).ToListAsync();
+            var runs = await execution.Runs.AsNoTracking().Where(r => r.PrId == id && r.PrivateOwnerId == null).OrderByDescending(r => r.CreatedAt).Take(20).ToListAsync();
             var runIds = runs.Select(r => r.Id).ToList();
             var arts = await execution.Artifacts.AsNoTracking().Where(x => x.RunId != null && runIds.Contains(x.RunId.Value)).ToListAsync();
             var checks = await auth.HostFor(a.Server).GetCheckRunsAsync(a.Server, a.Ref, pr.HeadSha, default);
@@ -524,7 +524,7 @@ public static class ReviewEndpoints
             var activeStatuses = new[] { "Queued", "Reading", "Reviewing", "WaitingCi", "Verifying", "Publishing", "WaitingQuota" };
             var latestCompleted = runs.Where(r => r.Status == "Completed").GroupBy(r => r.PrId).Select(x => x.First().Id).ToList();
             var high = await db.Findings.AsNoTracking().Where(f => latestCompleted.Contains(f.ReviewRunId) && (f.Severity == "critical" || f.Severity == "high") && FindingStatus.Active.Contains(f.Status)).CountAsync();
-            var recentRuns = await execution.Runs.AsNoTracking().Where(r => ids.Contains(r.RepoId)).OrderByDescending(r => r.CreatedAt).Take(5).ToListAsync();
+            var recentRuns = await execution.Runs.AsNoTracking().Where(r => ids.Contains(r.RepoId) && r.PrivateOwnerId == null).OrderByDescending(r => r.CreatedAt).Take(5).ToListAsync();
             return Ok(new
             {
                 projects = readable.Count, openPulls = openPulls.Count, activeReviews = runs.Count(r => activeStatuses.Contains(r.Status)), openHighFindings = high,

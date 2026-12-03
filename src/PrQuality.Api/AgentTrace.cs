@@ -14,7 +14,7 @@ public static class AgentTraceEndpoints
     private static async Task<List<(Guid Id, DateTimeOffset At, object Data)>> RunnerTraceAsync(PrQuality.Execution.ExecutionDbContext db, RepoAuthorizer auth, ICurrentUser user, string kind, Guid id, List<Guid> related)
     {
         var query = db.Runs.AsNoTracking().Where(r => r.OrgId == user.OrgId);
-        query = kind switch { "review_run" => query.Where(r => r.ReviewRunId == id), "solution" => query.Where(r => r.SolutionId == id || related.Contains(r.Id)), "run" => query.Where(r => r.Id == id), _ => query.Where(_ => false) };
+        query = kind switch { "review_run" => query.Where(r => r.PrivateOwnerId == null && r.ReviewRunId == id), "solution" => query.Where(r => r.PrivateOwnerId == null && (r.SolutionId == id || related.Contains(r.Id))), "run" => query.Where(r => r.Id == id), _ => query.Where(_ => false) };
         var runs = await query.OrderByDescending(r => r.CreatedAt).Take(10).ToListAsync();
         var list = new List<(Guid, DateTimeOffset, object)>();
         foreach (var r in runs)
@@ -64,6 +64,12 @@ public static class AgentTraceEndpoints
                 return new { data = Enumerable.Empty<object>() };
             if (parts[0] == "runbox")
                 await PrQuality.Execution.RunboxAccess.SessionAsync(execution, user, auth, subjectId, allowEnded: true);
+            if (parts[0] == "run")
+            {
+                var run = await execution.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == subjectId) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
+                PrQuality.Execution.ExecutionEndpoints.RequireRunOwner(run, user);
+                await auth.RequireAsync(run.RepoId, RepoAction.Read);
+            }
             var related = new List<Guid>();
             if (parts[0] == "solution")
             {

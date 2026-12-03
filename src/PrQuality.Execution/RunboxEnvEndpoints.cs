@@ -168,6 +168,7 @@ public static class RunboxEnvEndpoints
         g.MapPost("/{id:guid}/guide/regenerate", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine, RepoAuthorizer auth) =>
         {
             var s = await Owned(db, user, auth, id);
+            if (s.DataMode == "configured") throw AppException.Conflict("runbox_private_trial", "Hướng dẫn tự động chỉ dùng với dữ liệu giả lập.");
             if (s.Status != "Ready") throw AppException.Conflict("runbox_not_ready", "Đợi ứng dụng khởi động xong.");
             s.GuideJson = Json.Serialize(new RunboxGuide { Status = "generating" });
             await db.SaveChangesAsync();
