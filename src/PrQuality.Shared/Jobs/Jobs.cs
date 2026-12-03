@@ -176,6 +176,8 @@ public interface IJobHandler
 {
     string Kind { get; }
     Task<JobOutcome> HandleAsync(JobContext ctx);
+    /// <summary>Called once when the job has failed for good (no retry left), so the record it drives does not stay "in progress".</summary>
+    Task OnFailedAsync(Job job, string error, CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>Background worker. Hosted by PrQuality.Worker in production, optionally inside the API for dev.</summary>
@@ -255,7 +257,7 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
         JobOutcome outcome;
         try { outcome = await handler.HandleAsync(new JobContext(job, queue, cts.Token)); }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { outcome = new JobOutcome.Cancelled(); }
-        catch (Exception ex) { log.LogError(ex, "Job {Kind} {Id} failed", job.Kind, job.Id); outcome = new JobOutcome.Retry(ex.Message); }
+        catch (Exception ex) { log.LogError(ex, "Job {Kind} {Id} failed", job.Kind, job.Id); outcome = new JobOutcome.Retry(Describe(ex)); }
         cts.Cancel();
         await renew;
         switch (outcome)
@@ -265,9 +267,32 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
                     log.LogWarning("Discarded late result of job {Id}: lease lost", job.Id);
                 break;
             case JobOutcome.WaitUntil w: await queue.WaitAsync(job.Id, token, w.Until, w.Reason, CancellationToken.None); break;
-            case JobOutcome.Retry r: await queue.FailAsync(job.Id, token, r.Error, true, CancellationToken.None); break;
-            case JobOutcome.Fail f: await queue.FailAsync(job.Id, token, f.Error, false, CancellationToken.None); break;
+            case JobOutcome.Retry r: await FailedAsync(r.Error, true); break;
+            case JobOutcome.Fail f: await FailedAsync(f.Error, false); break;
             case JobOutcome.Cancelled: await queue.MarkCancelledAsync(job.Id, token, CancellationToken.None); break;
         }
+
+        async Task FailedAsync(string error, bool retryable)
+        {
+            if (!await queue.FailAsync(job.Id, token, error, retryable, CancellationToken.None)) return;
+            if (retryable && job.Attempt < job.MaxAttempts) return;
+            try
+            {
+                using var failScope = scopes.CreateScope();
+                var h = failScope.ServiceProvider.GetServices<IJobHandler>().First(x => x.Kind == job.Kind);
+                await h.OnFailedAsync(job, error, CancellationToken.None);
+            }
+            catch (Exception ex) { log.LogError(ex, "Failure handler of job {Kind} {Id} failed", job.Kind, job.Id); }
+        }
+    }
+
+    /// <summary>The message with its inner exceptions ("saving the entity changes" alone says nothing about the cause).</summary>
+    internal static string Describe(Exception ex)
+    {
+        var parts = new List<string>();
+        for (var e = ex; e is not null && parts.Count < 4; e = e.InnerException)
+            if (!parts.Contains(e.Message)) parts.Add(e.Message);
+        var text = string.Join(" → ", parts);
+        return text.Length > 2000 ? text[..2000] : text;
     }
 }
