@@ -369,6 +369,16 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                             ? "Đang xác định cấu hình cá nhân mà dự án cần."
                             : "Đang phân tích và tạo dữ liệu giả lập cho các API cần kiểm thử.", ct);
                         var proposal = await envAgent.ProposeTrialAsync(repo, files, useMocks: !privateRun, ct);
+                        if (proposal is null)
+                            await Log(run.Id, "system", "warn", "env.setup", "Agent chưa phân tích được dự án (lỗi AI hoặc trả lời không hợp lệ); dùng hồ sơ đã lưu hoặc lệnh chạy phát hiện tự động.", ct);
+                        if (!privateRun && proposal is not null)
+                        {
+                            if (proposal.Dependencies is { Count: > 0 } deps)
+                                await Log(run.Id, "system", "info", "env.dependencies", "Kết nối ra ngoài: " + string.Join("; ", deps.Select(d =>
+                                    $"{d.Name} → {d.Handling switch { "mock" => "giả lập", "builtin" => "chế độ giả lập có sẵn", "not_needed" => "không cần", _ => "không giả lập được" }}")), ct);
+                            // Synthetic data only: stop before install when a needed connection cannot be mocked.
+                            if (MockCoverage.Blocker(proposal) is { } blocked) throw new InvalidOperationException(blocked);
+                        }
                         if (proposal?.Profile is { } proposed)
                         {
                             var suggested = RunboxProfiles.FromJson(proposed, rc);

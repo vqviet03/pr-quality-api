@@ -7,7 +7,7 @@ using PrQuality.Projects.Git;
 
 namespace PrQuality.Tests;
 
-public sealed class RunboxProjectTrialTests(ApiFactory f) : IClassFixture<ApiFactory>
+public sealed class RunboxProjectTrialTests(ConfiguredRunnerFactory f) : IClassFixture<ConfiguredRunnerFactory>
 {
     [Fact]
     public async Task Project_mock_trial_uses_default_branch_without_a_pull_request()
