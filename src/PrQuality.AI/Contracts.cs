@@ -31,7 +31,7 @@ public sealed record StructuredResult<T>(T Value, AgentResult Last, int Attempts
 /// </summary>
 public static class AiSchema
 {
-    private static readonly NullabilityInfoContext Nullability = new();
+    // NullabilityInfoContext is not thread-safe: each schema build uses its own (agents build schemas in parallel).
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, JsonObject> Cache = new();
 
     public static JsonObject For<T>() => (JsonObject)Cache.GetOrAdd(typeof(T), t => Build(t, false)).DeepClone();
@@ -64,7 +64,7 @@ public static class AiSchema
         {
             if (p.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>() is not null) continue;
             var name = JsonNamingPolicy.CamelCase.ConvertName(p.Name);
-            var info = Nullability.Create(p);
+            var info = new NullabilityInfoContext().Create(p);
             var isNull = info.ReadState == NullabilityState.Nullable || Nullable.GetUnderlyingType(p.PropertyType) is not null;
             var s = Build(Nullable.GetUnderlyingType(p.PropertyType) ?? p.PropertyType, false);
             if (p.GetCustomAttribute<AllowedValuesAttribute>() is { } allowed) s["enum"] = new JsonArray(allowed.Values.Select(v => (JsonNode)JsonValue.Create(v?.ToString())!).ToArray());
