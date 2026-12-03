@@ -10,16 +10,42 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      inspect_runner_boot:
+        description: Inspect recent runner VM bootstrap errors without deploying or changing the VM
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: production
+  group: ${{ inputs.inspect_runner_boot && 'production-runner-diagnostics' || 'production' }}
   cancel-in-progress: false
 
 jobs:
+  inspect-runner-boot:
+    if: inputs.inspect_runner_boot && vars.RUNNER_VM_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: ${{ vars.GCP_PROJECT }}
+      REGION: ${{ vars.GCP_REGION }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Inspect runner boot errors
+        run: bash deploy/runner-vm/inspect-boot.sh
+
   test:
+    if: ${{ !inputs.inspect_runner_boot }}
     uses: ./.github/workflows/ci.yml
 
   deploy:
