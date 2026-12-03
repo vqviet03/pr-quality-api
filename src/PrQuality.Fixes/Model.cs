@@ -142,7 +142,7 @@ public sealed class SolutionCheck
     /// <summary>env | plan | run | judge | fix | done</summary>
     public string Stage { get; set; } = "env";
     public bool HasRuntimeEvidence { get; set; }
-    /// <summary>Running Passed Failed Unverified Stopped</summary>
+    /// <summary>Running Passed Failed Unverified NotReproduced Stopped</summary>
     public string Status { get; set; } = "Running";
     public string? Summary { get; set; }
     /// <summary>Why the app could not be run (the check then judges from the code alone).</summary>
@@ -153,6 +153,9 @@ public sealed class SolutionCheck
     public string TestsJson { get; set; } = "[]";
     public Guid? BeforeRunId { get; set; }
     public Guid? AfterRunId { get; set; }
+    /// <summary>How many times the agent tried to reproduce the problem on the old code (up to <see cref="MaxReproAttempts"/>).</summary>
+    public int ReproAttempts { get; set; }
+    public const int MaxReproAttempts = 3;
     /// <summary>What the agent did, step by step, with a short caption for each (shown live): [{at, kind, text, caption}].</summary>
     public string LogJson { get; set; } = "[]";
     public Guid StartedBy { get; set; }
@@ -167,7 +170,13 @@ public sealed class SolutionCheck
     public string? LatentJson { get; set; }
 }
 
-public sealed record CheckImpact(string Id, string Kind, string Target, string Why, string Status = "pending", string? Note = null, CheckEvidence? Before = null, CheckEvidence? After = null);
+/// <summary>
+/// A part of the app the change can affect. Reproduce marks where the original problem shows: its tests must fail on the old
+/// code with <see cref="Data"/> (showing <see cref="Symptom"/>) and pass on the fix (showing <see cref="Expected"/>); the
+/// others guard against regressions and must pass on both. BeforeNote/AfterNote say what each version actually did.
+/// </summary>
+public sealed record CheckImpact(string Id, string Kind, string Target, string Why, string Status = "pending", string? Note = null, CheckEvidence? Before = null, CheckEvidence? After = null,
+    bool Reproduce = false, string? Data = null, string? Symptom = null, string? Expected = null, string? BeforeNote = null, string? AfterNote = null);
 public sealed record CheckEvidence(Guid RunId, string Status, List<Guid> ArtifactIds, string? Error);
 public sealed record CheckLogEntry(DateTimeOffset At, string Kind, string Text, string? Caption = null);
 
