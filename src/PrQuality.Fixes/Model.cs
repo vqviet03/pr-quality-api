@@ -117,6 +117,59 @@ public sealed class GitOperation
     public DateTimeOffset? CompletedAt { get; set; }
 }
 
+/// <summary>
+/// The agent's check of a solution, in place of a tester: what the change can affect (impacts), the tests it wrote for them,
+/// the runs on the old code and on the solution, its verdict per impact (screenshots included), and its own fixes, up to
+/// <see cref="SolutionCheck.MaxRounds"/> rounds. A person then approves the result.
+/// </summary>
+public sealed class SolutionCheck
+{
+    public const int MaxRounds = 3;
+    public Guid Id { get; set; }
+    public Guid OrgId { get; set; }
+    public Guid SolutionId { get; set; }
+    /// <summary>The draft version being checked (the agent's fixes add versions).</summary>
+    public int DraftVersion { get; set; }
+    public int Round { get; set; } = 1;
+    /// <summary>env | plan | run | judge | fix | done</summary>
+    public string Stage { get; set; } = "env";
+    /// <summary>Running Passed Failed Stopped</summary>
+    public string Status { get; set; } = "Running";
+    public string? Summary { get; set; }
+    /// <summary>Why the app could not be run (the check then judges from the code alone).</summary>
+    public string? EnvNote { get; set; }
+    /// <summary>[{id, kind: ui|api|command|logic, target, why, status: pending|pass|fail, note, before, after}] (<see cref="CheckImpact"/>).</summary>
+    public string ImpactsJson { get; set; } = "[]";
+    /// <summary>The tests written for the impacts (GeneratedTest records).</summary>
+    public string TestsJson { get; set; } = "[]";
+    public Guid? BeforeRunId { get; set; }
+    public Guid? AfterRunId { get; set; }
+    /// <summary>What the agent did, step by step, with a short caption for each (shown live): [{at, kind, text, caption}].</summary>
+    public string LogJson { get; set; } = "[]";
+    public Guid StartedBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+    /// <summary>The person who approved the result (or the starter, when they trust the AI with these steps).</summary>
+    public Guid? ApprovedBy { get; set; }
+    public DateTimeOffset? ApprovedAt { get; set; }
+    public bool ApprovedByTrust { get; set; }
+    /// <summary>Latent problems the agent found when asked to look the solution over again before writing to Git: [{title, detail, path, line, severity}].</summary>
+    public string? LatentJson { get; set; }
+}
+
+public sealed record CheckImpact(string Id, string Kind, string Target, string Why, string Status = "pending", string? Note = null, CheckEvidence? Before = null, CheckEvidence? After = null);
+public sealed record CheckEvidence(Guid RunId, string Status, List<Guid> ArtifactIds, string? Error);
+public sealed record CheckLogEntry(DateTimeOffset At, string Kind, string Text, string? Caption = null);
+
+/// <summary>A user's own settings for solutions: TrustAi lets the agent go on without stopping at each step until the final confirmation.</summary>
+public sealed class FixUserSettings
+{
+    public Guid UserId { get; set; }
+    public bool TrustAi { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 public sealed class FixesDbContext(DbContextOptions<FixesDbContext> o) : ModuleDbContext(o)
 {
     public override string Schema => "fixes";
@@ -126,6 +179,8 @@ public sealed class FixesDbContext(DbContextOptions<FixesDbContext> o) : ModuleD
     public DbSet<PublishApproval> PublishApprovals => Set<PublishApproval>();
     public DbSet<GitOperation> Operations => Set<GitOperation>();
     public DbSet<SolutionComment> Comments => Set<SolutionComment>();
+    public DbSet<SolutionCheck> Checks => Set<SolutionCheck>();
+    public DbSet<FixUserSettings> UserSettings => Set<FixUserSettings>();
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<Solution>(e => { e.ToTable("solutions"); e.HasIndex(x => new { x.FindingId, x.Label }).IsUnique(); e.Property(x => x.Instruction).HasMaxLength(4000); });
@@ -133,6 +188,8 @@ public sealed class FixesDbContext(DbContextOptions<FixesDbContext> o) : ModuleD
         b.Entity<ScopeApproval>(e => e.ToTable("scope_approvals"));
         b.Entity<SolutionComment>(e => { e.ToTable("solution_comments"); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });
         b.Entity<PublishApproval>(e => e.ToTable("publish_approvals"));
+        b.Entity<SolutionCheck>(e => { e.ToTable("solution_checks"); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });
+        b.Entity<FixUserSettings>(e => { e.ToTable("user_settings"); e.HasKey(x => x.UserId); });
         b.Entity<GitOperation>(e => { e.ToTable("git_operations"); e.HasIndex(x => x.ApprovalId).IsUnique(); e.Property(x => x.ResultUrl).HasMaxLength(2000); e.Property(x => x.Error).HasMaxLength(2000); });
         base.OnModelCreating(b);
     }

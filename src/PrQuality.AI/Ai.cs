@@ -34,7 +34,12 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     public static readonly AgentRole SecurityReviewer = new("security_reviewer", "security/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_diff"], 12000, 30, TimeSpan.FromMinutes(8));
     /// <summary>Tries to disprove each security finding by reading the code before it is reported.</summary>
     public static readonly AgentRole SecurityRefuter = new("security_refuter", "security-refuter/v1", [DataClass.Source], ["read_source"], 4000, 15, TimeSpan.FromMinutes(5));
-    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter];
+    /// <summary>
+    /// Checks a solution in place of a tester: works out what the change can affect, writes tests for exactly that, judges the
+    /// results (screenshots too, when the provider may receive them) and says what still fails.
+    /// </summary>
+    public static readonly AgentRole SolutionChecker = new("solution_checker", "checker/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_logs", "view_screenshots"], 6000, 8, TimeSpan.FromMinutes(3));
+    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter, SolutionChecker];
 }
 
 public sealed class AiProvider
@@ -155,14 +160,30 @@ public sealed record ModelRequest(AgentRole Role, string Model, string System, s
     /// <summary>Runs one tool call; returns the text given back to the model.</summary>
     public Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool { get; init; }
     public int MaxToolCalls { get; init; }
+    /// <summary>Images sent with the user message (e.g. screenshots to judge); only for roles that may receive screenshots.</summary>
+    public IReadOnlyList<ModelImage> Images { get; init; } = [];
 }
+
+/// <summary>How answers shown in a chat may be formatted.</summary>
+public static class AiFormats
+{
+    /// <summary>
+    /// Lets the model add one small visual when it helps (a diagram, a before/after comparison, a mini chart). The page shows it
+    /// in an isolated frame without network access, so it must be self-contained.
+    /// </summary>
+    public const string VisualHint = "When a picture explains better than words, you may add one fenced code block with the language html-visual holding a small, " +
+        "self-contained HTML fragment (inline CSS and SVG only; no external files, links, forms or network requests; at most about 60 lines).";
+}
+
+/// <summary>An image given to the model, with a caption saying what it shows (e.g. "before · /groups · 390px").</summary>
+public sealed record ModelImage(string MediaType, byte[] Data, string Caption);
 
 /// <summary>A tool the backend grants an agent call. <see cref="Properties"/> is the JSON schema of each input property.</summary>
 public sealed record AgentTool(string Name, string Description, IReadOnlyDictionary<string, object> Properties, string[] Required);
 
 /// <summary>Extra options for one agent call: a cacheable prompt prefix and tools with a call limit.</summary>
 public sealed record AgentCallOptions(string? CachedPrefix = null, IReadOnlyList<AgentTool>? Tools = null,
-    Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0);
+    Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0, IReadOnlyList<ModelImage>? Images = null);
 public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
 {
     public int ToolCalls { get; init; }
@@ -241,7 +262,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
         var client = Client(key);
         try
         {
-            var messages = new List<MessageParam> { new UserMessageParam { Content = r.User } };
+            var messages = new List<MessageParam> { FirstMessage(r) };
             long input = 0, output = 0, cacheWrite = 0, cacheRead = 0;
             var calls = 0;
             while (true)
@@ -282,6 +303,19 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
         catch (Anthropic.Exceptions.AnthropicRateLimitException ex) { throw new TransientAiException(ex.Message); }
         catch (Anthropic.Exceptions.Anthropic5xxException ex) { throw new TransientAiException(ex.Message); }
         catch (HttpRequestException ex) { throw new TransientAiException(ex.Message); }
+    }
+
+    /// <summary>The user turn: the text, then each image after its caption.</summary>
+    public static UserMessageParam FirstMessage(ModelRequest r)
+    {
+        if (r.Images.Count == 0) return new UserMessageParam { Content = r.User };
+        var blocks = new List<ContentBlockParam> { new TextBlockParam { Text = r.User } };
+        foreach (var img in r.Images)
+        {
+            blocks.Add(new TextBlockParam { Text = $"Image: {img.Caption}" });
+            blocks.Add(new ImageBlockParam { Source = new Base64ImageSource { Data = Convert.ToBase64String(img.Data), MediaType = img.MediaType } });
+        }
+        return new UserMessageParam { Content = blocks };
     }
 
     /// <summary>
@@ -404,6 +438,8 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                 var request = new ModelRequest(role, model, system, user, context, role.MaxTokens)
                 {
                     CachedPrefix = options?.CachedPrefix, Tools = options?.Tools ?? [],
+                    // Screenshots go only to a provider approved to receive them; the others judge from the text alone.
+                    Images = Json.Deserialize(cfg.DataClassesJson, Array.Empty<string>()).Contains(DataClass.Screenshots) ? options?.Images ?? [] : [],
                     // Each tool call is recorded as a step (what was read or searched, how long it took, the first line of the result).
                     OnTool = options?.OnTool is { } onTool ? async (name, input, toolCt) =>
                     {

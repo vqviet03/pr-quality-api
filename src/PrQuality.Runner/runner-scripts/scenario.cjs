@@ -26,10 +26,23 @@ async function main() {
   const steps = [];
   let status = 'passed';
   const base = `http://127.0.0.1:${port}`;
+  // Frames for replaying the run to people: where each step acted (box) and how the page looked after it (small JPEG).
+  let frames = 0;
+  const frame = async () => {
+    if (frames >= 12) return undefined;
+    frames++;
+    try { return (await page.screenshot({ type: 'jpeg', quality: 55 })).toString('base64'); } catch { return undefined; }
+  };
+  const boxOf = async (selector) => {
+    if (!selector) return undefined;
+    try { const b = await page.locator(selector).first().boundingBox({ timeout: 1500 }); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : undefined; } catch { return undefined; }
+  };
   try {
     await page.goto(base + (cfg.route || '/'), { waitUntil: 'networkidle', timeout: 15000 });
+    steps.push({ name: `open ${cfg.route || '/'}`, status: 'passed', action: 'open', frame: await frame() });
     for (const s of cfg.steps || []) {
       const name = s.name || `${s.action} ${s.selector || ''}`.trim();
+      const box = await boxOf(s.selector);
       try {
         if (s.action === 'click') await page.click(s.selector, { timeout: 5000 });
         else if (s.action === 'fill') await page.fill(s.selector, s.value ?? '', { timeout: 5000 });
@@ -63,9 +76,9 @@ async function main() {
           const hits = consoleLines.filter((l) => (!s.level || l.type === s.level) && re.test(l.text));
           if (hits.length) throw new Error(`Có ${hits.length} dòng console ${s.level || ''} khớp /${s.pattern}/: ${hits[0].text}`);
         } else if (s.action === 'wait') await page.waitForTimeout(s.ms || 300);
-        steps.push({ name, status: 'passed' });
+        steps.push({ name, status: 'passed', action: s.action, box, frame: await frame() });
       } catch (e) {
-        steps.push({ name, status: 'failed', error: String(e.message || e).split('\n')[0] });
+        steps.push({ name, status: 'failed', error: String(e.message || e).split('\n')[0], action: s.action, box, frame: await frame() });
         status = 'failed';
         if (!s.continueOnFailure) break;
       }

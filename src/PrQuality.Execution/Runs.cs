@@ -12,7 +12,10 @@ using PrQuality.Shared.Text;
 
 namespace PrQuality.Execution;
 
-public sealed record StepResult(string Name, string Status, string? Error);
+/// <param name="Action">Browser steps: open, click, fill, expect…; Box is where it acted (CSS pixels of the viewport) and
+/// Frame the page after it (an artifact), so the run can be replayed to people with a cursor.</param>
+public sealed record StepResult(string Name, string Status, string? Error, string? Action = null, StepBox? Box = null, Guid? Frame = null);
+public sealed record StepBox(double X, double Y, double W, double H);
 
 /// <summary>
 /// A test the review agent wrote for one criterion: kind playwright (route, viewport, steps, screenshot), http (method, path,
@@ -105,8 +108,21 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, true), ct);
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
+                    var n = 0;
                     foreach (var step in result.GetProperty("steps").EnumerateArray())
-                        steps.Add(new StepResult(step.GetProperty("name").GetString()!, step.GetProperty("status").GetString()!, step.TryGetProperty("error", out var e) ? e.GetString() : null));
+                    {
+                        n++;
+                        Guid? frame = null;
+                        if (step.TryGetProperty("frame", out var fr) && fr.ValueKind == System.Text.Json.JsonValueKind.String && fr.GetString() is { Length: > 0 and < 2_000_000 } b64)
+                        {
+                            try { frame = (await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "frame", $"{s.Name} · bước {n}.jpg", "image/jpeg", new MemoryStream(Convert.FromBase64String(b64)), sha, version, 14, ct)).Id; }
+                            catch (FormatException) { }
+                        }
+                        StepBox? box = step.TryGetProperty("box", out var bx) && bx.ValueKind == System.Text.Json.JsonValueKind.Object
+                            ? new StepBox(bx.GetProperty("x").GetDouble(), bx.GetProperty("y").GetDouble(), bx.GetProperty("w").GetDouble(), bx.GetProperty("h").GetDouble()) : null;
+                        steps.Add(new StepResult(step.GetProperty("name").GetString()!, step.GetProperty("status").GetString()!, step.TryGetProperty("error", out var e) ? e.GetString() : null,
+                            step.TryGetProperty("action", out var ac) ? ac.GetString() : null, box, frame));
+                    }
                     foreach (var c in result.GetProperty("console").EnumerateArray())
                     {
                         var type = c.GetProperty("type").GetString();

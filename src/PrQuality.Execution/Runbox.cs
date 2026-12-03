@@ -152,7 +152,9 @@ public sealed class FixProposerFixture : IFixtureResponder
         if (ctx.FindingTitle is { } ft && ft.Contains("Log debug", StringComparison.OrdinalIgnoreCase) && ctx.FindingPath is { } fp && ctx.Files.TryGetValue(fp, out var src))
         {
             read.Add(fp);
-            var kept = src.Split('\n').Where(l => !Regex.IsMatch(l, @"console\.(log|debug)\(|\bdebugger;")).ToArray();
+            // Asked to finish leftover work too, it drops TODO notes.
+            var todo = ctx.Instruction.Contains("TODO", StringComparison.OrdinalIgnoreCase);
+            var kept = src.Split('\n').Where(l => !Regex.IsMatch(l, @"console\.(log|debug)\(|\bdebugger;") && !(todo && l.Contains("TODO", StringComparison.Ordinal))).ToArray();
             p = new AgentProposal("code", "Bỏ log debug", [new FileChange(fp, src, string.Join('\n', kept))], null);
             reply = $"Xóa lời gọi log debug trong {fp}. Không đổi hành vi nghiệp vụ.";
         }

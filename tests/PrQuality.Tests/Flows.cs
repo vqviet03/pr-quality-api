@@ -8,6 +8,18 @@ namespace PrQuality.Tests;
 public static class Flows
 {
     public const string Repo = DemoSeed.RepoName;
+
+    /// <summary>The agent checks the solution's current draft; a person approves the passed result (needed before writing to Git).</summary>
+    public static async Task<System.Text.Json.JsonElement> CheckAndApprove(HttpClient c, string solutionId, int seconds = 180)
+    {
+        await (await c.Post($"/v1/solutions/{solutionId}/check")).Data();
+        var done = await Http.Eventually(() => c.GetData($"/v1/solutions/{solutionId}/check"), x => x.GetProperty("check").GetProperty("status").GetString() != "Running", seconds);
+        if (done.GetProperty("check").GetProperty("status").GetString() != "Passed")
+            throw new InvalidOperationException($"Check did not pass: {done.GetProperty("check")}");
+        if (done.GetProperty("check").GetProperty("approved").ValueKind == System.Text.Json.JsonValueKind.Null)
+            await (await c.Post($"/v1/solutions/{solutionId}/check/approve")).Data();
+        return done;
+    }
     public static readonly Guid Server = DemoSeed.FakeServerId;
 
     public static async Task<HttpResponseMessage> SendWebhook(HttpClient c, string evt, object payload, string? deliveryId = null, string secret = "dev-only-webhook-secret")

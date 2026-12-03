@@ -55,7 +55,16 @@ public sealed class GeminiModelProvider(ISecretStore secrets, IConfiguration con
         return body;
     }
 
-    private static JsonArray Start(ModelRequest r) => new(new JsonObject { ["role"] = "user", ["parts"] = new JsonArray(new JsonObject { ["text"] = r.User }) });
+    private static JsonArray Start(ModelRequest r)
+    {
+        var parts = new JsonArray(new JsonObject { ["text"] = r.User });
+        foreach (var img in r.Images)
+        {
+            parts.Add(new JsonObject { ["text"] = $"Image: {img.Caption}" });
+            parts.Add(new JsonObject { ["inlineData"] = new JsonObject { ["mimeType"] = img.MediaType, ["data"] = Convert.ToBase64String(img.Data) } });
+        }
+        return new(new JsonObject { ["role"] = "user", ["parts"] = parts });
+    }
 
     private async Task<JsonNode> PostAsync(AiProvider p, string model, string action, JsonObject body, CancellationToken ct)
     {
