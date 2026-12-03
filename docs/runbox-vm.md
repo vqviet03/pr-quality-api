@@ -78,7 +78,7 @@ A saved Playwright scenario can set `config.role` to a configured name. The revi
 
 The solution-check agent can reuse these roles for its before/after runs. On a single managed VM, the second job waits in the queue. Replay frames start after role verification, and an incomplete runner execution stops the check without turning the setup issue into a code-fix instruction.
 
-Deploy verifies Linux network isolation on the VM before promoting a new runner image or bootstrap. To inspect a failed boot, dispatch **deploy** with `inspect_runner_boot`. To restore only the runner VM with an already-built image, dispatch it with `recover_runner_release` set to the existing release tag. This still verifies the VM's network isolation before reporting success.
+Deploy verifies Linux network isolation and a real npm tarball download on the VM before promoting a new runner image or bootstrap. The runner uses public DNS for dependency downloads because GCE's default resolver shares the blocked metadata IP. Runtime workspaces continue to use a loopback-only network namespace. To inspect a failed boot, dispatch **deploy** with `inspect_runner_boot`. To restore only the runner VM with an already-built image, dispatch it with `recover_runner_release` set to the existing release tag.
 
 ## Staging acceptance
 
