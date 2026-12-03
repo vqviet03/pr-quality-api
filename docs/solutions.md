@@ -148,6 +148,19 @@ project) are not imported from webhooks.
 A fix proposal that fails on its last attempt, fails unexpectedly, or is still "proposing" after 15 minutes shows as
 failed and can be run again (`POST /v1/solutions/{id}/retry`).
 
+## The solution contract
+
+The fix agent answers with a fixed JSON contract: `decision` (`fix`, `no_change`, `needs_clarification`), `title`,
+`cause`, `steps`, `testing`, `reason`, `changes` (per file: exact `find`/`replace` edits, or the whole content of a new
+file) and `git` (branch, commit message, PR title and body). Before anything is stored the app checks every edit against
+the real file (`find` must occur exactly once, paths stay inside the repository), that a fix has a cause, steps and tests,
+and that `no_change` gives a reason and no changes. A wrong answer goes back to the AI with the reasons (see
+`AI:MaxRepairs` in operations.md); after that the proposal fails with the reasons and nothing of it is kept.
+
+The screen shows the sections Cause, How to fix, Changed files and Testing. `no_change` and `needs_clarification`
+cannot be accepted. "Tạo lại giải pháp" (`POST /v1/solutions/{id}/retry` with an optional `instruction`) makes the
+proposal again, with the user's guidance, unless it is being made, checked or already published.
+
 ## Finding statuses
 
 | Status | Meaning | Set by |

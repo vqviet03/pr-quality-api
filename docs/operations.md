@@ -48,6 +48,15 @@ Hỗ trợ Anthropic (Claude) và Google Gemini (Gemini Developer API). Thêm nh
 - Có thể đi qua gateway của công ty bằng `AI:GeminiBaseUrl`.
 - Giá Gemini 3.8 Flash là giá khuyến mãi đến 31/12/2026, sau đó là $1.50/$7.50. Sửa giá ở mục Nâng cao của nhà cung cấp.
 
+### Kết quả AI phải đúng mẫu
+
+Mọi agent (đọc PR, review, quét repo, bảo mật, lập kế hoạch kiểm thử, soạn và kiểm tra giải pháp, bản đồ dự án, môi trường Runbox, chat Runbox, trả lời câu hỏi) trả lời theo một hợp đồng JSON cố định:
+- Schema của hợp đồng được gửi cho nhà cung cấp (structured outputs của Claude, `responseJsonSchema` của Gemini) và đưa vào prompt. Hợp đồng có object tự do (hồ sơ Runbox, bản vá hồ sơ) thì chỉ đưa vào prompt.
+- App kiểm tra câu trả lời theo schema rồi theo luật riêng của từng vai trò: file và dòng có thật, mỗi tiêu chí có đúng một kết luận, đoạn `find` xuất hiện đúng một lần, mock và kịch bản có trong hồ sơ, kết luận phải có nguồn…
+- Câu trả lời sai bị gửi lại cho AI kèm lý do, tối đa `AI:MaxRepairs` lần (mặc định 2). Mỗi lần bị từ chối hiện trong trace của agent (bước `invalid_output`).
+- Sau số lần đó vẫn sai thì không dùng gì của câu trả lời: công việc chuyển sang thất bại và hiện lý do. App không tự điền giá trị mặc định thay cho AI.
+- Với câu trả lời dạng stream (chat, giải thích), phần chữ đã hiện được giữ; chỉ phần JSON chi tiết sau dấu phân cách bị hỏi lại. Nếu vẫn sai, câu trả lời được đánh dấu là giả thuyết, không có nguồn, và có ghi chú lý do.
+
 ## Theo dõi
 
 Chi phí của các tài khoản dịch vụ (Anthropic, Vercel, Neon, Google Cloud, GitHub) xem ở Quản trị → Chi phí; chi tiết ở `docs/costs.md`.

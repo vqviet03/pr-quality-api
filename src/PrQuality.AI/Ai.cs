@@ -222,6 +222,9 @@ public sealed class FixtureModelProvider(IEnumerable<IFixtureResponder> responde
         var responder = responders.FirstOrDefault(x => x.Role == r.Role.Name)
             ?? throw new InvalidOperationException($"No fixture responder for {r.Role.Name}");
         var text = responder.Respond(r);
+        // A stand-in written before the contracts answers in its own shape: reshape it to the schema (content stays as written).
+        if (r.OutputSchema is { } schema && AiSchema.Extract(text) is { } json && AiSchema.Check(json, schema).Count > 0)
+            text = AiSchema.Conform(System.Text.Json.Nodes.JsonNode.Parse(json.GetRawText()), schema)!.ToJsonString(Json.Options);
         return Task.FromResult(new ModelResponse(text, ((r.CachedPrefix?.Length ?? 0) + r.System.Length + r.User.Length) / 4, text.Length / 4));
     }
 
@@ -351,7 +354,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
             {
                 Effort = r.Role.LightReasoning ? Effort.Low : Effort.Medium,
                 // Structured outputs: the answer must follow the contract's JSON Schema.
-                Format = r.OutputSchema is { } schema && !NoSchema.ContainsKey(r.Model)
+                Format = r.OutputSchema is { } schema && !AiSchema.IsOpen(schema) && !NoSchema.ContainsKey(r.Model)
                     ? new JsonOutputFormat { Schema = schema.ToDictionary(kv => kv.Key, kv => System.Text.Json.JsonSerializer.SerializeToElement(kv.Value)) }
                     : null,
             },
@@ -426,6 +429,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
     public async Task RecordRejectedAsync(Guid runId, IReadOnlyList<string> errors, bool retrying, CancellationToken ct)
     {
         var seq = await db.AgentSteps.Where(x => x.RunId == runId).Select(x => (int?)x.Seq).MaxAsync(ct) ?? 0;
+        log.LogWarning("AI run {Run} answer rejected ({Retrying}): {Errors}", runId, retrying ? "retrying" : "final", string.Join(" | ", errors.Take(10)));
         var detail = (retrying ? "Kết quả không đúng mẫu, đã yêu cầu AI làm lại:\n" : "Kết quả không đúng mẫu, hết lượt làm lại:\n") + string.Join("\n", errors.Take(20).Select(e => "- " + e));
         db.AgentSteps.Add(new AgentStep { RunId = runId, Seq = seq + 1, Kind = "error", Name = "invalid_output", Detail = detail.Length > 2000 ? detail[..2000] : detail, At = clock.UtcNow });
         if (await db.AgentRuns.FirstOrDefaultAsync(x => x.Id == runId, ct) is { } run) run.Error = detail.Length > 2000 ? detail[..2000] : detail;

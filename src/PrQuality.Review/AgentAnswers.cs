@@ -47,12 +47,28 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
             await code.RecordReadsAsync(res.RunId, reads(), ctx.CancellationToken);
             await stream.FlushAsync();
             var (prose, json) = MarkerStream.Split(res.Text, Marker);
-            var details = json is null ? null : AgentRunner.ParseJson<Details?>(json, null);
             var legacy = json is null && prose.StartsWith('{') ? AgentRunner.ParseJson<ExplainOutput?>(prose, null) : null;
-            msg.Text = legacy?.Answer ?? prose;
-            msg.Kind = legacy?.Kind ?? details?.Kind ?? "hypothesis";
-            msg.SourcesJson = Json.Serialize(legacy?.Sources ?? details?.Sources ?? []);
-            msg.RequestChange = legacy?.RequestChange ?? details?.RequestChange ?? false;
+            if (legacy is not null)
+            {
+                msg.Text = legacy.Answer; msg.Kind = legacy.Kind; msg.SourcesJson = Json.Serialize(legacy.Sources); msg.RequestChange = legacy.RequestChange;
+            }
+            else
+            {
+                msg.Text = prose;
+                try
+                {
+                    var d = await agents.DetailsAsync<AnswerDetails>(msg.OrgId, msg.RepoId, AgentRole.Explainer, user, context, sources, prose, json, AnswerDetails.Check, ctx.CancellationToken);
+                    msg.Kind = d.Kind;
+                    msg.SourcesJson = Json.Serialize(d.Sources.Select(x => new SourceRef(x.Path, x.Line ?? 1, null, x.Sha)).ToList());
+                    msg.RequestChange = d.RequestChange;
+                }
+                catch (AiOutputException ex)
+                {
+                    // The answer text stays, but without trusted details it is only a hypothesis with no sources, and says so.
+                    msg.Kind = "hypothesis"; msg.SourcesJson = "[]"; msg.RequestChange = false;
+                    msg.Text = prose + $"\n\n> ⚠️ AI chưa ghi đúng nguồn và loại kết luận sau {ex.Attempts} lần ({string.Join("; ", ex.Errors.Take(3))}); hãy coi câu trả lời này là giả thuyết.";
+                }
+            }
             msg.Status = "done";
             await db.SaveChangesAsync(CancellationToken.None);
             return new JobOutcome.Done(null);
@@ -66,7 +82,24 @@ public sealed class AgentAnswerHandler(ReviewDbContext db, ProjectsDbContext pro
         }
     }
 
-    private sealed record Details(string? Kind, List<SourceRef>? Sources, bool RequestChange);
+    /// <summary>The details after an answer: how sure it is, the code it rests on, whether it asks for a change.</summary>
+    public sealed record AnswerDetails([property: System.ComponentModel.DataAnnotations.AllowedValues("conclusion", "hypothesis", "request_change")] string Kind,
+        List<AnswerSource> Sources, bool RequestChange)
+    {
+        public static IReadOnlyList<string> Check(AnswerDetails d)
+        {
+            var e = new List<string>();
+            if (d.Kind == "conclusion" && d.Sources.Count == 0) e.Add("kind=conclusion thì phải dẫn ít nhất một nguồn (path, line); không có nguồn thì là hypothesis.");
+            if (d.Kind == "request_change" != d.RequestChange) e.Add("requestChange phải là true khi và chỉ khi kind=request_change.");
+            foreach (var (x, i) in d.Sources.Select((x, i) => (x, i)))
+            {
+                if (string.IsNullOrWhiteSpace(x.Path) || x.Path.StartsWith('/') || x.Path.Contains("..")) e.Add($"sources[{i}].path \"{x.Path}\": phải là đường dẫn tương đối trong repository.");
+                if (x.Line is < 1) e.Add($"sources[{i}].line phải ≥ 1 hoặc null.");
+            }
+            return e;
+        }
+    }
+    public sealed record AnswerSource(string Path, int? Line, string? Sha);
 
     private const int ToolCalls = 6;
 

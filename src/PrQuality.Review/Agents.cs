@@ -136,7 +136,8 @@ public sealed class ReviewerFixture : IFixtureResponder
             if (logReq.Code == code)
                 verdicts.Add(debugHits.Count > 0
                     ? new Verdict(code, CriterionStatus.Failed, $"Diff thêm {debugHits.Count} lời gọi log debug.", debugHits)
-                    : new Verdict(code, CriterionStatus.Passed, "Không có lời gọi log debug mới trong diff (kiểm tra tĩnh).", sources));
+                    // A passed verdict cites the code it relies on: the changed lines it read.
+                    : new Verdict(code, CriterionStatus.Passed, "Không có lời gọi log debug mới trong diff (kiểm tra tĩnh).", sources.Count > 0 ? sources : Changed(c.Files)));
             else if (text.Length < 12 || (Vague.IsMatch(text) && !Regex.IsMatch(text, @"\d")))
                 verdicts.Add(new Verdict(code, CriterionStatus.NeedsClarification, "Tiêu chí chưa đo được — cần nêu ngưỡng hoặc hành vi cụ thể.", sources));
             else
@@ -155,6 +156,11 @@ public sealed class ReviewerFixture : IFixtureResponder
         return new ReviewerOutput(summary, verdicts, findings) { Previous = previous };
     }
 
+    /// <summary>The first changed line of each file (where a reader of the diff looked).</summary>
+    private static List<SourceRef> Changed(List<ReviewFile> files) =>
+        files.Select(f => (f.Path, Line: LineDiff.Diff(f.Before, f.After).FirstOrDefault(l => l.Kind == "add")?.NewLine)).Where(x => x.Line is not null)
+            .Select(x => new SourceRef(x.Path, x.Line!.Value)).Take(3).ToList() is { Count: > 0 } found ? found : files.Take(1).Select(f => new SourceRef(f.Path, 1)).ToList();
+
     /// <summary>Finds code in the changed files that matches quoted phrases or distinctive words of the requirement.</summary>
     public static List<SourceRef> Locate(string text, List<ReviewFile> files)
     {
@@ -171,7 +177,12 @@ public sealed class ReviewerFixture : IFixtureResponder
         return result.Take(5).ToList();
     }
 
-    public string Respond(ModelRequest r) => Json.Serialize(Review((ReviewerContext)r.Context!));
+    public string Respond(ModelRequest r)
+    {
+        var o = Review((ReviewerContext)r.Context!);
+        // Asked for verdicts only (a scan's requirements), it leaves findings out, as the prompt says.
+        return Json.Serialize(r.System.Contains("findings and previous are empty") ? o with { Findings = [] } : o);
+    }
 }
 
 public sealed class PlannerFixture : IFixtureResponder
@@ -236,7 +247,7 @@ public sealed class ExplainerFixture : IFixtureResponder
             o = o with { Answer = o.Answer + "\n\n```html-visual\n<div style=\"display:flex;gap:8px\"><div style=\"padding:8px;border:1px solid #c62828;border-radius:6px\">Trước: có log debug</div>" +
                 "<div style=\"padding:8px;border:1px solid #2e7d32;border-radius:6px\">Sau: không còn log</div></div>\n```" };
         return r.System.Contains(AgentAnswerHandler.Marker)
-            ? $"{o.Answer}\n{AgentAnswerHandler.Marker}\n{Json.Serialize(new { kind = o.Kind, sources = o.Sources, requestChange = o.RequestChange })}"
+            ? $"{o.Answer}\n{AgentAnswerHandler.Marker}\n{Json.Serialize(new { kind = o.Kind, sources = o.Sources.Select(x => new { path = x.Path, line = (int?)x.Line, sha = x.Sha }), requestChange = o.RequestChange })}"
             : Json.Serialize(o);
     }
 

@@ -457,7 +457,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
             if (await db.Sessions.FirstOrDefaultAsync(x => x.Id == sessionId) is { } s)
             {
-                s.GuideJson = Json.Serialize(new RunboxGuide { Status = "failed", Error = ex is TransientAiException or AppException ? ex.Message : "Không tạo được danh sách chỗ cần xem." });
+                s.GuideJson = Json.Serialize(new RunboxGuide { Status = "failed", Error = ex is TransientAiException or AppException ? ex.Message
+                    : ex is AiOutputException ao ? $"AI trả danh sách chỗ cần xem không đúng mẫu sau {ao.Attempts} lần: {string.Join("; ", ao.Errors.Take(3))}" : "Không tạo được danh sách chỗ cần xem." });
                 await db.SaveChangesAsync();
             }
             await events.AppendAsync(sessionId, Channels.Activity, "guide.failed", new { message = ex.Message });

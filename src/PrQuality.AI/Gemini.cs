@@ -53,7 +53,7 @@ public sealed class GeminiModelProvider(ISecretStore secrets, IConfiguration con
             body["toolConfig"] = new JsonObject { ["functionCallingConfig"] = new JsonObject { ["mode"] = allowTools ? "AUTO" : "NONE" } };
         }
         // JSON mode with the contract's schema, on the turn that answers (not while the model may still call tools).
-        if (r.OutputSchema is { } schema && !allowTools)
+        if (r.OutputSchema is { } schema && !allowTools && !AiSchema.IsOpen(schema))
         {
             var gc = (JsonObject)body["generationConfig"]!;
             gc["responseMimeType"] = "application/json";

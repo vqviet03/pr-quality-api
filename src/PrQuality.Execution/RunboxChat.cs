@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using PrQuality.AI;
 using PrQuality.Shared;
 using PrQuality.Shared.Jobs;
+using PrQuality.Shared.Text;
 
 namespace PrQuality.Execution;
 
@@ -79,7 +80,28 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
             return new JobOutcome.Fail(ex.Message);
         }
 
-        var (reply, proposal, read) = Parse(result.Text);
+        var (reply, tailJson) = MarkerStream.Split(result.Text, Marker);
+        AgentProposal? proposal = null;
+        List<string> read = [];
+        if (tailJson is null && reply.StartsWith('{') && AgentRunner.ParseJson<AgentReply?>(reply, null) is { } legacy)
+            (reply, proposal, read) = (legacy.Reply, legacy.Proposal, legacy.FilesRead ?? []);
+        else
+        {
+            try
+            {
+                var tail = await agents.DetailsAsync<ChatTail>(s.OrgId, s.RepoId, AgentRole.FixProposer, $"{snapshot}\nInstruction: {p.Text}", new FixAgentContext(files, p.Text, null, null), [],
+                    reply, tailJson, ChatRules.Check, ctx.CancellationToken);
+                proposal = tail.Proposal?.ToProposal();
+                read = tail.FilesRead;
+            }
+            catch (Exception ex) when (ex is AiOutputException or TransientAiException)
+            {
+                // The reply stays; no change is stored from a proposal that breaks the rules, and the developer sees why.
+                var why = ex is AiOutputException ao ? $"Đề xuất thay đổi của AI không đúng mẫu sau {ao.Attempts} lần: {string.Join("; ", ao.Errors.Take(3))}" : ex.Message;
+                await events.AppendAsync(p.SessionId, Channels.Activity, "agent.proposal_invalid", new { replyTo = p.MessageId, message = why });
+                reply += "\n\n> ⚠️ " + why;
+            }
+        }
         if (!stream.Any && reply.Length > 0) await events.AppendAsync(p.SessionId, Channels.Chat, "chat.agent_delta", new { replyTo = p.MessageId, text = reply });
         foreach (var f in read.Concat(tools.Reads.Select(r => r.Split(':')[0])).Distinct()) await events.AppendAsync(p.SessionId, Channels.Activity, "agent.read_file", new { path = f, status = "done" });
         RunboxChange? change = null;
@@ -99,18 +121,48 @@ public sealed class RunboxChatHandler(ExecutionDbContext db, RunboxLive live, Ru
         return new JobOutcome.Done(new { changeId = change?.Id });
     }
 
-    /// <summary>Reply text before the marker; after it, the proposal JSON. Plain JSON answers (older prompts) are accepted too.</summary>
-    public static (string Reply, AgentProposal? Proposal, List<string> FilesRead) Parse(string text)
-    {
-        var (prose, json) = MarkerStream.Split(text, Marker);
-        if (json is null && prose.StartsWith('{') && AgentRunner.ParseJson<AgentReply?>(prose, null) is { } legacy)
-            return (legacy.Reply, legacy.Proposal, legacy.FilesRead ?? []);
-        if (json is null) return (prose, null, []);
-        var tail = AgentRunner.ParseJson<ProposalTail?>(json, null);
-        return (prose, tail?.Proposal, tail?.FilesRead ?? []);
-    }
+}
 
-    private sealed record ProposalTail(AgentProposal? Proposal, List<string>? FilesRead);
+/// <summary>The details after a Runbox chat reply: an optional proposed change and the files read.</summary>
+public sealed record ChatTail(ChatProposalAnswer? Proposal, List<string> FilesRead);
+public sealed record ChatProposalAnswer([property: System.ComponentModel.DataAnnotations.AllowedValues("code", "test", "mock", "fixture", "request")] string Kind,
+    string Title, List<ChatChangeAnswer> Changes, ChatRequestAnswer? Request)
+{
+    public AgentProposal ToProposal() => new(Kind, Title, Changes.Select(c => new FileChange(c.Path, c.Before, c.After)).ToList(),
+        Request is null ? null : new HttpExchangeRequest(Request.Method, Request.Path, Request.Headers.Count == 0 ? null : Request.Headers.ToDictionary(h => h.Name, h => h.Value), Request.Body));
+}
+public sealed record ChatChangeAnswer(string Path, string? Before, string? After);
+public sealed record ChatRequestAnswer(string Method, string Path, List<ChatHeaderAnswer> Headers, string? Body);
+public sealed record ChatHeaderAnswer(string Name, string Value);
+
+public static class ChatRules
+{
+    public static IReadOnlyList<string> Check(ChatTail t)
+    {
+        var e = new List<string>();
+        if (t.Proposal is not { } p) return e;
+        if (string.IsNullOrWhiteSpace(p.Title)) e.Add("proposal.title: phải nói ngắn gọn thay đổi là gì.");
+        if (p.Kind == "request")
+        {
+            if (p.Request is null) e.Add("kind=request thì phải có request (method, path).");
+            else
+            {
+                if (!new[] { "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS" }.Contains(p.Request.Method.ToUpperInvariant())) e.Add($"request.method \"{p.Request.Method}\" không hợp lệ.");
+                if (!p.Request.Path.StartsWith('/') || p.Request.Path.StartsWith("//")) e.Add("request.path phải là đường dẫn trong app, bắt đầu bằng /.");
+            }
+            if (p.Changes.Count > 0) e.Add("kind=request thì changes phải rỗng.");
+            return e;
+        }
+        if (p.Request is not null) e.Add($"kind={p.Kind} thì request phải là null.");
+        if (p.Changes.Count == 0) e.Add($"kind={p.Kind} thì phải có ít nhất một thay đổi file.");
+        foreach (var (c, i) in p.Changes.Select((c, i) => (c, i)))
+        {
+            if (string.IsNullOrWhiteSpace(c.Path) || c.Path.StartsWith('/') || c.Path.Contains('\\') || c.Path.Split('/').Contains("..")) e.Add($"changes[{i}].path \"{c.Path}\": phải là đường dẫn tương đối trong repository.");
+            if (c.Before is null && c.After is null) e.Add($"changes[{i}]: before và after không được cùng null.");
+            if (c.Before == c.After) e.Add($"changes[{i}]: after giống hệt before, không có gì thay đổi.");
+        }
+        return e;
+    }
 }
 
 /// <summary>Files of one Runbox session's workspace. Listing uses the repository's code index.</summary>
