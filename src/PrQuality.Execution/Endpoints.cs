@@ -438,7 +438,8 @@ public static class ExecutionEndpoints
 
         g.MapGet("/{id:guid}/events/history", async (Guid id, long? after, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth) =>
         {
-            await Owned(db, user, auth, id, allowEnded: true);
+            var session = await Owned(db, user, auth, id, allowEnded: true);
+            await auth.RequireAsync(session.RepoId, RepoAction.Operate);
             return Ok(await db.Events.AsNoTracking().Where(e => e.SessionId == id && e.Seq > (after ?? 0)).OrderBy(e => e.Seq).Take(1000)
                 .Select(e => new { e.Seq, e.Channel, e.Type, e.Version, e.CreatedAt, payload = e.PayloadJson }).ToListAsync());
         });

@@ -290,8 +290,8 @@ public sealed class RunboxOptions
     public static Lifecycle Of(IConfiguration c) => new(
         TimeSpan.FromMinutes(Math.Clamp(c.GetValue("Runbox:IdleMinutes", 30), 1, 240)),
         TimeSpan.FromSeconds(c.GetValue("Runbox:ViewerGraceSeconds", 180)),
-        TimeSpan.FromSeconds(c.GetValue("Runbox:LeaveGraceSeconds", 20)),
-        TimeSpan.FromSeconds(c.GetValue("Runbox:FirstViewerGraceSeconds", 90)));
+        TimeSpan.FromSeconds(c.GetValue("Runbox:LeaveGraceSeconds", 600)),
+        TimeSpan.FromSeconds(c.GetValue("Runbox:FirstViewerGraceSeconds", 600)));
 }
 
 /// <summary>Runbox lifecycle on the server runner: start, apply/revert (hot reload or restart), terminal, HTTP, stop and cleanup.</summary>

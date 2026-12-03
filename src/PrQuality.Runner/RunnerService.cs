@@ -119,7 +119,7 @@ public static class RunnerService
             return Results.NoContent();
         });
         g.MapPost("/workspaces/{id}/ready", async (string id, ReadyBody body, LocalSandboxRunner r, CancellationToken ct) =>
-            Results.Json(new { ready = await r.WaitReadyAsync(id, body.Path, TimeSpan.FromMilliseconds(Math.Clamp(body.TimeoutMs, 0, 120_000)), ct) }, Json));
+            Results.Json(new { ready = await r.WaitReadyAsync(id, body.Path, TimeSpan.FromMilliseconds(Math.Clamp(body.TimeoutMs, 0, 900_000)), ct) }, Json));
         g.MapPost("/workspaces/{id}/browse", async (string id, BrowserRequest body, LocalSandboxRunner r, CancellationToken ct) =>
             Results.Json(await r.BrowseAsync(id, body, ct), Json));
 

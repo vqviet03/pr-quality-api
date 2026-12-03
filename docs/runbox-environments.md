@@ -54,7 +54,7 @@ Mỗi bước được thử lại tối đa theo cùng giới hạn (mặc đ�
 
 - **Vòng đời phiên:**
   - **Dừng phiên:** bấm nút Dừng.
-  - **Rời phiên:** rời màn hình Runbox hoặc đóng tab. Nếu còn tab khác hoặc người khác (có quyền chạy Runbox trên repo) đang mở đúng phiên đó, phiên vẫn chạy và chỉ dừng khi người cuối cùng rời, sau `Runbox:LeaveGraceSeconds` (20 giây, đủ để tải lại trang).
+  - **Rời phiên:** khi người xem cuối cùng rời Runbox, phiên vẫn chạy thêm `Runbox:LeaveGraceSeconds` (10 phút mặc định). Quay lại trong thời gian này sẽ tiếp tục dùng phiên đang chạy.
   - **Không thao tác:** phiên tự dừng sau `Runbox:IdleMinutes` (30 phút) không có thao tác nào trong phiên (bấm hoặc gõ trong preview, chat, Terminal, HTTP, áp dụng thay đổi…), kể cả khi tab vẫn mở.
   - Mỗi tab báo có mặt 15 giây một lần. Tab im lặng quá `Runbox:ViewerGraceSeconds` (3 phút; trình duyệt bị đóng đột ngột, máy ngủ) được coi là đã rời. Việc này chỉ nằm trong bộ nhớ, không ghi database.
   - Không còn giới hạn cứng 1 giờ.

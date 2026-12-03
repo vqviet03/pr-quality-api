@@ -135,6 +135,21 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public void Runbox_keeps_the_preview_after_five_minutes_away_by_default()
+    {
+        var options = RunboxOptions.Of(new Microsoft.Extensions.Configuration.ConfigurationManager());
+        var t0 = DateTimeOffset.UtcNow;
+        var live = new RunboxLive();
+        var id = Guid.NewGuid();
+        live.Seen(id, "safari", t0);
+        live.Left(id, "safari", t0);
+        var presence = live.PresenceOf(id, t0);
+        Assert.Null(RunboxLive.Decide(presence, t0.AddMinutes(5), options));
+        live.Seen(id, "safari", t0.AddMinutes(5));
+        Assert.Null(RunboxLive.Decide(presence, t0.AddMinutes(11), options));
+    }
+
+    [Fact]
     public void Runbox_stops_after_thirty_minutes_without_activity_even_with_a_tab_open()
     {
         var o = new RunboxOptions.Lifecycle(TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(3), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(90));
