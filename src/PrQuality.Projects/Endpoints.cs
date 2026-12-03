@@ -96,6 +96,7 @@ public static class ProjectsEndpoints
             return Ok(new
             {
                 repo = RepoDto(a),
+                runboxTrial = true,
                 openPulls = await db.Pulls.CountAsync(p => p.RepoId == id && p.State == "open"),
                 codeIndex = await db.CodeIndexes.AsNoTracking().Where(c => c.RepoId == id).Select(c => new { c.Status, c.Files, c.CommitSha, c.UpdatedAt }).FirstOrDefaultAsync(),
                 // Members see the shape of configuration; command lines and runtime details only for repo admins.

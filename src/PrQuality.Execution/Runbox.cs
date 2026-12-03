@@ -26,7 +26,7 @@ public static class RunboxAccess
     {
         if (!user.IsAuthenticated) throw AppException.Unauthorized();
         var s = await db.Sessions.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phiên Runbox");
-        if (s.OwnerUserId != user.UserId && (await auth.GetAsync(s.RepoId))?.Actions().Contains("runbox") != true)
+        if (s.OwnerUserId != user.UserId && (s.DataMode == "configured" || (await auth.GetAsync(s.RepoId))?.Actions().Contains("runbox") != true))
             throw AppException.NotFoundOrForbidden("phiên Runbox");
         if (!allowEnded && s.Status == "Ended") throw new AppException(410, "session_ended", "Phiên Runbox đã kết thúc. Mở phiên mới để tiếp tục.", new { s.EndReason });
         return s;
@@ -34,7 +34,10 @@ public static class RunboxAccess
 }
 
 /// <summary>The app did not start; the reason was already sent as an env.code_error or env.unresolved event.</summary>
-public sealed class RunboxBootFailed(string message) : InvalidOperationException(message);
+public sealed class RunboxBootFailed(string message, bool infrastructure = false) : InvalidOperationException(message)
+{
+    public bool Infrastructure { get; } = infrastructure;
+}
 
 public static class Channels { public const string Chat = "chat", Activity = "activity", Env = "env"; }
 
@@ -68,6 +71,9 @@ public sealed class RunboxLive
         public RuntimeConfig Config = new();
         /// <summary>Files the workspace was prepared from (for the doctor and the guide).</summary>
         public Dictionary<string, string> Files = [];
+        public bool Loaded;
+        public bool ConfigPrepared;
+        public RunboxTrial? Trial;
         public readonly SemaphoreSlim Gate = new(1, 1);
         public readonly CancellationTokenSource Lifetime = new();
         public readonly ConcurrentQueue<HttpExchangeRequest> RecentRequests = new();
@@ -282,12 +288,10 @@ public sealed class RunboxOptions
 /// <summary>Runbox lifecycle on the server runner: start, apply/revert (hot reload or restart), terminal, HTTP, stop and cleanup.</summary>
 public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, RunboxEvents events, IRunner runner, IClock clock, ILogger<RunboxEngine> log)
 {
-    public async Task StartAsync(Guid sessionId, Dictionary<string, string> files, RuntimeConfig rc)
+    public async Task StartAsync(Guid sessionId, List<FileChange>? changes, RuntimeConfig? initialConfig = null)
     {
         using var subject = AgentSubject.Use($"runbox:{sessionId}");
         var st = live.Sessions.GetOrAdd(sessionId, _ => new RunboxLive.State());
-        st.Config = rc;
-        st.Files = files;
         var ct = st.Lifetime.Token;
         (Guid RepoId, DateTimeOffset StartedAt)? setup = null;
         var draftSession = false;
@@ -304,15 +308,61 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     live.Sessions.TryRemove(new KeyValuePair<Guid, RunboxLive.State>(sessionId, st));
                     return;
                 }
+                var repo = await sp.GetRequiredService<ProjectsDbContext>().Repos.AsNoTracking().FirstAsync(r => r.Id == session.RepoId, ct);
+                var gitUser = sp.GetRequiredService<CurrentUserAccessor>();
+                gitUser.UserId = session.OwnerUserId;
+                gitUser.OrgId = session.OrgId;
+                gitUser.IsAuthenticated = true;
+                if (!st.Loaded)
+                {
+                    await events.AppendAsync(sessionId, Channels.Env, "env.preparing", new { message = "Đang tải mã nguồn cho workspace cô lập." });
+                    if (session.CommitSha == "")
+                    {
+                        session.CommitSha = await sp.GetRequiredService<AccessDbContextAccessor>().BranchHeadAsync(repo, sp.GetServices<PrQuality.Projects.Git.IGitHost>(), ct)
+                            ?? throw AppException.Conflict("runbox_branch_missing", "Không tìm thấy commit của nhánh mặc định.");
+                        var sessions = sp.GetRequiredService<ExecutionDbContext>();
+                        sessions.Sessions.Attach(session).Property(x => x.CommitSha).IsModified = true;
+                        await sessions.SaveChangesAsync(ct);
+                    }
+                    st.Files = await RetryStartAsync(sessionId, () => sp.GetRequiredService<WorkspaceBuilder>().FilesAsync(repo, session.CommitSha, changes, ct), ct);
+                    st.Config = initialConfig ?? new RuntimeConfig();
+                    st.Loaded = true;
+                }
                 draftSession = session.SolutionId is not null;
-                await events.AppendAsync(sessionId, Channels.Env, "env.preparing", new { message = "Chuẩn bị workspace cô lập", files = files.Count });
-                st.Workspace = $"rb-{sessionId:N}";
-                var repo = await sp.GetRequiredService<ProjectsDbContext>().Repos.AsNoTracking().FirstAsync(r => r.Id == session.RepoId);
                 var envs = sp.GetRequiredService<RunboxEnvironments>();
-                var env = await envs.GetAsync(repo, ct);
                 var (profile, _) = await envs.ProfileAsync(repo.Id, ct);
+                if (!st.ConfigPrepared && session.DataMode != "profile")
+                {
+                    await events.AppendAsync(sessionId, Channels.Env, "env.setup", new { message = "Tôi đang phân tích cách chạy dự án tại commit đã chọn." });
+                    var setupContext = RunboxEnvironments.SetupContext(repo, st.Files) with { UseMocks = session.DataMode == "mock" };
+                    var proposal = await RetryStartAsync(sessionId, async () =>
+                    {
+                        try { return await sp.GetRequiredService<RunboxEnvAgent>().ProposeAsync(repo.OrgId, repo.Id, setupContext, ct); }
+                        catch (Exception ex) when (ex is AiOutputException or TransientAiException && RunboxFallback.Detect(st.Files) is not null)
+                        { return new EnvProposal { Supported = false, Reason = "Không nhận được hồ sơ phù hợp." }; }
+                    }, ct);
+                    st.Config = (proposal.Supported && proposal.Profile is not null
+                        ? RunboxProfiles.FromJson(proposal.Profile, st.Config)
+                        : RunboxFallback.Detect(st.Files) ?? (RunboxProfiles.IsConfigured(profile.ConfigJson) ? st.Config : null))
+                        ?? throw AppException.Conflict("runbox_runtime_missing", proposal.Reason ?? "Chưa xác định được lệnh chạy phù hợp cho dự án.");
+                    st.Config.SecretEnv = [];
+                    st.Config.ResolvedSecrets = [];
+                    st.Config.BrowserRoles = [];
+                    if (session.DataMode == "configured")
+                    {
+                        st.Trial = new RunboxTrial();
+                        var mockVariables = st.Config.Env.Where(pair => pair.Value.Contains("{{mock}}")).Select(pair => pair.Key).ToList();
+                        st.Trial.Discover(st.Files, (proposal.RequiredVariables ?? []).Concat(mockVariables));
+                        foreach (var key in mockVariables) st.Config.Env.Remove(key);
+                        foreach (var key in st.Config.Env.Keys.Where(k => k.EndsWith("USE_MOCK", StringComparison.Ordinal) || k.EndsWith("ENABLE_MOCK", StringComparison.Ordinal)).ToList())
+                            st.Config.Env[key] = "false";
+                        st.Config.Mocks = [];
+                    }
+                    st.ConfigPrepared = true;
+                }
+                var env = await envs.GetAsync(repo, ct);
                 // First Runbox of the repository: the agent sets the environment up once; later sessions reuse it.
-                if (env.Status != "ready" && !RunboxProfiles.IsConfigured(profile.ConfigJson))
+                if (!st.ConfigPrepared && env.Status != "ready" && !RunboxProfiles.IsConfigured(profile.ConfigJson))
                 {
                     await events.AppendAsync(sessionId, Channels.Env, "env.setup", new { message = "Tôi đang đọc dự án để thiết lập môi trường chạy thử lần đầu." });
                     if (env.Status == "setting_up" && env.SetupStartedAt > clock.UtcNow.AddMinutes(-30))
@@ -322,7 +372,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     await sp.GetRequiredService<ExecutionDbContext>().SaveChangesAsync(ct);
                     setup = (repo.Id, env.SetupStartedAt.Value);
                     var proposed = await RetryStartAsync(sessionId, () => RunboxSetupHandler.Propose(
-                        envs, sp.GetRequiredService<RunboxEnvAgent>(), repo, files, session.OwnerUserId, ct), ct);
+                        envs, sp.GetRequiredService<RunboxEnvAgent>(), repo, st.Files, session.OwnerUserId, ct), ct);
                     if (proposed is null)
                     {
                         var latest = await sp.GetRequiredService<ExecutionDbContext>().Environments.AsNoTracking().FirstAsync(e => e.RepoId == repo.Id);
@@ -333,10 +383,24 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     await events.AppendAsync(sessionId, Channels.Env, "env.profile", new { message = $"Đã thiết lập: {proposed.Runtime ?? "ứng dụng"} · {proposed.Mocks.Count} mock", proposed.InstallCommand, proposed.BuildCommand, proposed.StartCommand, mocks = proposed.Mocks.Count });
                 }
             }
+            if (st.Trial?.Missing().Count > 0)
+            {
+                await RequestInputsAsync(sessionId, st.Trial);
+                return;
+            }
+            st.Workspace = $"rb-{sessionId:N}";
             await RetryStartAsync(sessionId, async () =>
             {
-                await runner.PrepareAsync(st.Workspace, files, st.Config, ct);
+                await runner.PrepareAsync(st.Workspace, st.Files, st.Config, ct);
                 try { await BootAsync(sessionId, st, "Khởi động ứng dụng"); }
+                catch (RunboxBootFailed ex) when (ex.Infrastructure && st.Config.RunnerKind != "vm" && runner is HybridRunner)
+                {
+                    await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message = "Runner hiện tại thiếu tài nguyên. Tôi thử lại trên runner VM." });
+                    await runner.DestroyAsync(st.Workspace, CancellationToken.None);
+                    st.Config = st.Config.With(c => c.RunnerKind = "vm");
+                    await runner.PrepareAsync(st.Workspace, st.Files, st.Config, ct);
+                    await BootAsync(sessionId, st, "Khởi động ứng dụng trên runner VM");
+                }
                 catch (Exception ex) when (IsTransientStartFailure(ex) && !ct.IsCancellationRequested)
                 {
                     await runner.DestroyAsync(st.Workspace, CancellationToken.None);
@@ -347,6 +411,13 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             if (draftSession && setup is { } pending)
                 await EndSetupAsync(pending, "Đã thử môi trường trên bản nháp.", "none");
         }
+        catch (RunboxNeedsInputs)
+        {
+            try { await runner.DestroyAsync(st.Workspace, CancellationToken.None); }
+            catch (Exception ex) { log.LogWarning(ex, "Could not release waiting Runbox {Id}", sessionId); }
+            st.Workspace = "";
+            await RequestInputsAsync(sessionId, st.Trial!);
+        }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             if (setup is { } pending) await EndSetupAsync(pending, "Đã dừng thiết lập runner khi đóng Runbox.");
@@ -354,7 +425,8 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         catch (Exception ex)
         {
             if (setup is { } pending) await EndSetupAsync(pending, ex.Message);
-            log.LogWarning(ex, "Runbox {Id} failed to start", sessionId);
+            if (st.Trial is null) log.LogWarning(ex, "Runbox {Id} failed to start", sessionId);
+            else log.LogWarning("Configured Runbox {Id} failed to start: {ErrorType}", sessionId, ex.GetType().Name);
             await SetStatus(sessionId, "Failed");
             if (!string.IsNullOrEmpty(st.Workspace))
             {
@@ -363,7 +435,39 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                 st.Workspace = "";
             }
             // A failed boot already reported its reason (code error or unresolved environment) one line above: do not repeat it.
-            await events.AppendAsync(sessionId, Channels.Env, "env.failed", new { message = ex is RunboxBootFailed ? "Không khởi động được ứng dụng (lý do ở dòng phía trên)." : ex.Message });
+            await events.AppendAsync(sessionId, Channels.Env, "env.failed", new { code = (ex as AppException)?.Code,
+                message = ex is RunboxBootFailed ? ex.Message : st.Trial is { } trial ? trial.Redact(ex.Message) : ex.Message });
+        }
+        finally { st.Gate.Release(); }
+    }
+
+    private sealed class RunboxNeedsInputs : Exception;
+
+    private async Task RequestInputsAsync(Guid sessionId, RunboxTrial trial)
+    {
+        await SetStatus(sessionId, "WaitingInput");
+        await events.AppendAsync(sessionId, Channels.Env, "env.inputs_required", new { fields = trial.Missing() });
+    }
+
+    public async Task SupplyAsync(Guid sessionId, Dictionary<string, string> values)
+    {
+        var st = live.Sessions.GetValueOrDefault(sessionId) ?? throw AppException.Conflict("runbox_inactive", "Phiên chạy thử không còn khả dụng.");
+        await st.Gate.WaitAsync(st.Lifetime.Token);
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var session = await scope.ServiceProvider.GetRequiredService<ExecutionDbContext>().Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId);
+            if (session.Status != "WaitingInput" || st.Trial is not { } trial)
+                throw AppException.Conflict("runbox_not_waiting", "Phiên này hiện không chờ cấu hình.");
+            trial.Supply(values);
+            if (trial.Missing().Count > 0)
+            {
+                await RequestInputsAsync(sessionId, trial);
+                return;
+            }
+            await SetStatus(sessionId, "Restarting");
+            await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message = "Đã nhận cấu hình. Tôi sẽ chạy thử lại." });
+            _ = Task.Run(() => StartAsync(sessionId, null));
         }
         finally { st.Gate.Release(); }
     }
@@ -405,6 +509,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
     {
         var ct = st.Lifetime.Token;
         ct.ThrowIfCancellationRequested();
+        st.AppStarted = false;
         await SetStatus(sessionId, "Restarting");
         await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new { message });
         using var scope = scopes.CreateScope();
@@ -412,19 +517,24 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         var session = await sp.GetRequiredService<ExecutionDbContext>().Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId);
         var repo = await sp.GetRequiredService<ProjectsDbContext>().Repos.AsNoTracking().FirstAsync(r => r.Id == session.RepoId);
         // A draft or an edited workspace is the session's own code: its failures never mark the repository's environment.
-        var draft = session.SolutionId is not null || session.WorkspaceVersion > 1;
+        var draft = session.SolutionId is not null || session.WorkspaceVersion > 1 || session.DataMode != "profile";
         using var subject = AgentSubject.Use($"runbox:{sessionId}");
         var outcome = await sp.GetRequiredService<RunboxEnvRunner>().RunAsync(repo, st.Workspace, st.Config, st.Files, session.OwnerUserId,
             (type, payload) => events.AppendAsync(sessionId, Channels.Env, type, payload),
             (source, stream, line) => events.AppendAsync(sessionId, Channels.Env, "env.output", new { stream, text = line, source }),
-            sp.GetRequiredService<IConfiguration>().GetValue("Runbox:MaxRepairs", 2), ct, draft);
+            sp.GetRequiredService<IConfiguration>().GetValue("Runbox:MaxRepairs", 4), ct, draft, st.Trial);
         ct.ThrowIfCancellationRequested();
         st.Config = outcome.Config;
-        st.AppStarted = true;
-        if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message);
+        st.AppStarted = outcome.Ok;
+        if (st.Trial is { } trial && outcome.Diagnosis?.MissingVariables is { Count: > 0 } missing)
+        {
+            trial.Add(missing, "startup");
+            if (trial.Missing().Count > 0) throw new RunboxNeedsInputs();
+        }
+        if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message, outcome.Diagnosis?.Kind == "infrastructure");
         await SetStatus(sessionId, "Ready");
         await events.AppendAsync(sessionId, Channels.Env, "env.ready", new { message = outcome.Last.UsedCache ? "Readiness đạt · dùng lại thư viện đã cài" : "Readiness đạt", readinessPath = st.Config.ReadinessPath });
-        if (Json.Deserialize(session.GuideJson, new RunboxGuide()).Status == "pending") _ = Task.Run(() => GuideAsync(sessionId));
+        if (session.DataMode != "configured" && Json.Deserialize(session.GuideJson, new RunboxGuide()).Status == "pending") _ = Task.Run(() => GuideAsync(sessionId));
     }
 
     /// <summary>Asks the agent which screens/APIs show this pull request's changes, and stores them on the session.</summary>
@@ -439,13 +549,13 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
             s.GuideJson = Json.Serialize(new RunboxGuide { Status = "generating" });
             await db.SaveChangesAsync();
             var projects = sp.GetRequiredService<ProjectsDbContext>();
-            var pr = await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == s.PrId);
+            var pr = s.PrId is { } prId ? await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == prId) : null;
             var repo = await projects.Repos.AsNoTracking().FirstAsync(r => r.Id == s.RepoId);
-            var changed = await sp.GetRequiredService<AccessDbContextAccessor>().PullFilesAsync(repo, pr.Number, sp.GetServices<PrQuality.Projects.Git.IGitHost>(), CancellationToken.None);
+            var changed = pr is { Number: > 0 } ? await sp.GetRequiredService<AccessDbContextAccessor>().PullFilesAsync(repo, pr.Number, sp.GetServices<PrQuality.Projects.Git.IGitHost>(), CancellationToken.None) : [];
             var st = live.Sessions.GetValueOrDefault(sessionId);
             var content = changed.Where(p => st?.Files.ContainsKey(p) == true).Take(8).ToDictionary(p => p, p => st!.Files[p].Length > 4000 ? st.Files[p][..4000] : st.Files[p]);
             using var guideSubject = AgentSubject.Use($"runbox:{s.Id}");
-            var targets = await sp.GetRequiredService<RunboxEnvAgent>().GuideAsync(s.OrgId, s.RepoId, new EnvGuideContext(RunboxProfiles.Public(st?.Config ?? new RuntimeConfig()), pr.Title, pr.Body, changed, content), CancellationToken.None);
+            var targets = await sp.GetRequiredService<RunboxEnvAgent>().GuideAsync(s.OrgId, s.RepoId, new EnvGuideContext(RunboxProfiles.Public(st?.Config ?? new RuntimeConfig()), pr?.Title ?? repo.FullName, pr?.Body ?? "", changed, content), CancellationToken.None);
             s.GuideJson = Json.Serialize(new RunboxGuide { Status = "ready", Targets = targets, CreatedAt = clock.UtcNow });
             await db.SaveChangesAsync();
             await events.AppendAsync(sessionId, Channels.Activity, "guide.ready", new { targets = targets.Count });

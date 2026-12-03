@@ -149,20 +149,25 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
     {
         var tree = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/trees/{sha}?recursive=1", await Token(s, r, ct)), ct);
         if (tree?["truncated"]?.GetValue<bool>() == true)
-            throw new InvalidOperationException("GitHub không trả về đầy đủ cây tập tin của commit.");
+            throw AppException.Conflict("workspace_tree_incomplete", "GitHub trả về cây tập tin bị cắt. Hãy chọn workspace nhỏ hơn.");
         var entries = tree!["tree"]!.AsArray();
         if (entries.Any(t => t?["mode"]?.GetValue<string>() is "120000" or "160000"))
-            throw new InvalidOperationException("Workspace runner chưa hỗ trợ symlink hoặc submodule của Git.");
+            throw AppException.Conflict("workspace_git_entries", "Commit chứa symlink hoặc submodule mà workspace runner chưa hỗ trợ.");
         return entries.Where(t => t!["type"]!.GetValue<string>() == "blob")
             .Select(t => new GitTreeEntry(t!["path"]!.GetValue<string>(), t["sha"]!.GetValue<string>(), t["size"]?.GetValue<long>() ?? 0) { Executable = t["mode"]?.GetValue<string>() == "100755" }).ToList();
     }
 
-    public async Task<byte[]> GetWorkspaceBlobAsync(GitServer s, GitRepoRef r, GitTreeEntry entry, CancellationToken ct)
+    public async Task<byte[][]> GetWorkspaceBlobsAsync(GitServer s, GitRepoRef r, IReadOnlyList<GitTreeEntry> entries, CancellationToken ct)
     {
-        var blob = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/blobs/{entry.Sha}", await Token(s, r, ct)), ct);
-        if (blob?["encoding"]?.GetValue<string>() != "base64" || blob["content"]?.GetValue<string>() is not { } content)
-            throw new InvalidOperationException($"Không tải được tệp {entry.Path} tại commit đã chọn.");
-        return Convert.FromBase64String(content);
+        // Resolving Git credentials uses scoped EF contexts. Share a resolved token across the parallel HTTP downloads.
+        var token = await Token(s, r, ct);
+        return await Task.WhenAll(entries.Select(async entry =>
+        {
+            var blob = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/git/blobs/{entry.Sha}", token), ct);
+            if (blob?["encoding"]?.GetValue<string>() != "base64" || blob["content"]?.GetValue<string>() is not { } content)
+                throw AppException.Conflict("workspace_blob_unavailable", $"Không tải được tệp {entry.Path} tại commit đã chọn.");
+            return Convert.FromBase64String(content);
+        }));
     }
 
     public async Task<List<string>> GetTreeAsync(GitServer s, GitRepoRef r, string sha, CancellationToken ct) =>

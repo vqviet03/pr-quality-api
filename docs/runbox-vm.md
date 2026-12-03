@@ -39,3 +39,11 @@ The solution-check agent can reuse these roles for its before/after runs. On a s
 - Run another job and confirm it uses the same VM and retained disk.
 - Simulate insufficient workspace disk during setup and verify the guest sees 15 GB, then 20 GB on subsequent growth. Verify another shortage surfaces a blocked setup rather than exceeding 20 GB.
 - Execute a role-based check against the staged application. Confirm a bad login reports an execution error, and check the screenshot and trace for a successful role.
+
+## Project trials
+
+**Chạy thử** opens a workspace from the current default-branch commit. Mock mode asks Runbox Environment for simulated data. Configured mode requires project configuration permission and confirmation. It asks for variable names identified in example files and the setup plan, and pauses again if a startup error identifies another missing variable.
+
+Use staging-only values. Supplied values belong to the current session and must be entered again for a new session. Values other than explicitly browser-public variables are passed only to the application process. They are omitted from dependency installation, build, model prompts, and shared environment history. Configured sessions limit the workspace UI to an owner-only browser preview. Calls to a real service still depend on the runner's network and the service's access controls.
+
+Startup tries a bounded number of repairs and can retry on a managed VM when configured and a resource failure is detected. A successful readiness probe shows that the app responds. Scenario results are recorded separately.

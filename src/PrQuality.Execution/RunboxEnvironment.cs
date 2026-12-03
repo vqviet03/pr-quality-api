@@ -19,6 +19,7 @@ public sealed record BootResult(bool Ok, string Step, string Message, string Log
 {
     /// <summary>The runner or npm itself failed (memory, disk, network), not the repository's code or its profile: the AI cannot fix it.</summary>
     public string? Infrastructure { get; init; }
+    public string? ReadyPath { get; init; }
 }
 
 /// <summary>Recognises failures of the machine a command ran on rather than of the repository: the model cannot repair those.</summary>
@@ -68,6 +69,7 @@ public sealed class EnvDiagnosis
     public string? File { get; set; }
     public int? Line { get; set; }
     public string? Suggestion { get; set; }
+    public List<string>? MissingVariables { get; set; }
 }
 
 public sealed class EnvProposal
@@ -75,6 +77,7 @@ public sealed class EnvProposal
     public JsonObject? Profile { get; set; }
     public bool Supported { get; set; } = true;
     public string? Reason { get; set; }
+    public List<string>? RequiredVariables { get; set; }
 }
 
 /// <summary>The guide agent's answer: places to check (mocks as a list of mock id → scenario pairs).</summary>
@@ -123,7 +126,12 @@ public static class EnvRules
         switch (d.Kind)
         {
             case "environment":
-                if (d.Patch is null || d.Patch.Count == 0) { e.Add("kind=environment thì patch phải ghi các trường hồ sơ cần đổi."); break; }
+                if (d.Patch is null || d.Patch.Count == 0)
+                {
+                    if (d.MissingVariables is not { Count: > 0 } || d.MissingVariables.Any(n => !RunboxTrial.ValidName(n)))
+                        e.Add("kind=environment cần có bản chỉnh hồ sơ hoặc tên biến còn thiếu.");
+                    break;
+                }
                 try { RunboxProfiles.Apply(profile, d.Patch); }
                 catch (Exception ex) when (ex is AppException or ArgumentException or JsonException or InvalidOperationException) { e.Add("patch làm hồ sơ không hợp lệ: " + ex.Message); }
                 break;
@@ -212,7 +220,7 @@ public sealed class RunboxGuide
     public DateTimeOffset? CreatedAt { get; set; }
 }
 
-public sealed record EnvSetupContext(Dictionary<string, string> Files, List<string> Tree, string Repo);
+public sealed record EnvSetupContext(Dictionary<string, string> Files, List<string> Tree, string Repo, bool UseMocks = true);
 public sealed record EnvDoctorContext(RuntimeConfig Profile, BootResult Failure, Dictionary<string, string> Files);
 public sealed record EnvGuideContext(RuntimeConfig Profile, string PrTitle, string PrBody, List<string> ChangedFiles, Dictionary<string, string> ChangedContent);
 
@@ -306,7 +314,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogDebug(ex, "Could not clean the npm cache of {Ws}", ws); }
     }
 
-    public async Task<BootResult> BootAsync(string ws, RuntimeConfig rc, Func<string, string, string, Task> onOutput, CancellationToken ct, Guid? repositoryId = null)
+    public async Task<BootResult> BootAsync(string ws, RuntimeConfig rc, Func<string, string, string, Task> onOutput, CancellationToken ct, Guid? repositoryId = null, Func<string, string>? redact = null)
     {
         var tail = new Queue<string>();
         void Keep(string line)
@@ -317,7 +325,12 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
                 while (tail.Count > 120) tail.Dequeue();
             }
         }
-        Action<string, string> Out(string source) => (stream, line) => { Keep($"[{source}] {line}"); _ = onOutput(source, stream, line); };
+        Action<string, string> Out(string source) => (stream, line) =>
+        {
+            var visible = redact?.Invoke(line) ?? line;
+            Keep($"[{source}] {visible}");
+            _ = onOutput(source, stream, visible);
+        };
         string Tail() { lock (tail) return string.Join('\n', tail); }
         string Dir(string rel) => rc.WorkDir is { Length: > 0 } wd ? $"{wd.Trim('/')}/{rel}" : rel;
 
@@ -342,7 +355,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
             }
             if (!usedCache)
             {
-                var installRc = rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600); c.InstallNetwork = true; });
+                var installRc = rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600); c.InstallNetwork = true; c.ResolvedSecrets = []; if (redact is not null) c.Env = []; });
                 var r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
                 string? infra = null;
                 // A failure of the machine (memory, network) is retried once as it is; asking the model about it never helps.
@@ -354,9 +367,9 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
                     r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện (lần 2)", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
                 }
                 if (r.ExitCode != 0 && !r.TimedOut) infra = InfraFailure.Detect(r.ExitCode, r.Stdout + r.Stderr);
-                if (r.ExitCode != 0) await KeepNpmLogAsync(ws, rc, Keep, onOutput, ct);
+                if (r.ExitCode != 0 && redact is null) await KeepNpmLogAsync(ws, rc, Keep, onOutput, ct);
                 // npm's download cache is only useful to this one install; in a RAM-backed workspace it is memory we need for the app.
-                await CleanNpmCacheAsync(ws, rc, ct);
+                await CleanNpmCacheAsync(ws, rc.With(c => c.ResolvedSecrets = []), ct);
                 if (r.ExitCode != 0) return new BootResult(false, "install", r.TimedOut ? "Cài đặt thư viện quá thời gian" : $"Cài đặt thư viện thất bại (mã {r.ExitCode})", Tail(), false) { Infrastructure = infra };
                 if (key is not null)
                 {
@@ -367,15 +380,43 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         }
         if (rc.BuildCommand is { Length: > 0 } build)
         {
-            var b = await WithProgressAsync(ws, rc, "build", "Đang build", onOutput, () => runner.ExecAsync(ws, build, rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.BuildTimeoutSeconds, 30, 3600); c.InstallNetwork = true; }), Out("build"), ct), ct);
-            if (b.ExitCode != 0) return new(false, "build", b.TimedOut ? "Build quá thời gian" : $"Build thất bại (mã {b.ExitCode})", Tail(), usedCache);
+            var b = await WithProgressAsync(ws, rc, "build", "Đang build", onOutput, () => runner.ExecAsync(ws, build, rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.BuildTimeoutSeconds, 30, 3600); c.InstallNetwork = true; c.ResolvedSecrets = []; }), Out("build"), ct), ct);
+            if (b.ExitCode != 0) return new BootResult(false, "build", b.TimedOut ? "Build quá thời gian" : $"Build thất bại (mã {b.ExitCode})", Tail(), usedCache)
+            { Infrastructure = InfraFailure.Detect(b.ExitCode, b.Stdout + b.Stderr) };
         }
         await runner.StartAppAsync(ws, rc, (s, l) => Out("app")(s, l), ct);
         var timeout = TimeSpan.FromSeconds(Math.Clamp(rc.ReadinessTimeoutSeconds, 10, 900));
-        if (!await WithProgressAsync(ws, rc, "app", "Đang chờ ứng dụng sẵn sàng", onOutput, () => runner.WaitReadyAsync(ws, rc.ReadinessPath, timeout, ct), ct))
-            return new(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây", Tail(), usedCache);
-        return new(true, "ready", "Readiness đạt", Tail(), usedCache);
+        if (await WithProgressAsync(ws, rc, "app", "Đang chờ ứng dụng sẵn sàng", onOutput, () => runner.WaitReadyAsync(ws, rc.ReadinessPath, timeout, ct), ct))
+            return new(true, "ready", "Readiness đạt", Tail(), usedCache);
+        // A deleted health route can fail while the application responds. Preserve 401/403/5xx as readiness failures.
+        if (await ReadinessRouteMissingAsync(ws, rc.ReadinessPath, ct))
+        {
+            foreach (var route in rc.Routes.Prepend(rc.DefaultRoute).Where(p =>
+                p.StartsWith('/') && !p.StartsWith("//") && !p.Contains('\\') && p != rc.ReadinessPath).Distinct().Take(3))
+            {
+                if (await runner.WaitReadyAsync(ws, route, TimeSpan.FromSeconds(2), ct))
+                    return new BootResult(true, "ready", "Readiness đạt qua tuyến giao diện", Tail(), usedCache) { ReadyPath = route };
+            }
+        }
+        return new BootResult(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây", Tail(), usedCache)
+        { Infrastructure = InfraFailure.Detect(0, Tail()) };
     }
+    private async Task<bool> ReadinessRouteMissingAsync(string workspace, string path, CancellationToken ct)
+    {
+        using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        probe.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(path.TrimStart('/'), UriKind.Relative));
+            using var response = await runner.SendToAppAsync(workspace, request, probe.Token);
+            return response.StatusCode == System.Net.HttpStatusCode.NotFound;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or IOException or OperationCanceledException or WorkspaceGoneException)
+        {
+            return false;
+        }
+    }
+
 }
 
 /// <summary>
@@ -416,17 +457,21 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         var guidance = vm
             ? " An optional VM runner can be requested with profile.runnerKind set to vm for workloads requiring its preinstalled tooling. Never request sudo or host credentials. Use default when the repository runs on the standard runner."
             : " Use profile.runnerKind default.";
-        var proposal = (await agents.RunStructuredAsync<EnvProposal>(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance, user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "prepare_environment"),
+        var dataMode = ctx.UseMocks ? "" : " For this run use operator-provided test configuration. Override the mock instructions above: keep mocks and secretEnv empty. " +
+            "Return requiredVariables as an array containing only the environment variable names required by this repository. Never invent or ask for credential values in the answer.";
+        var proposal = (await agents.RunStructuredAsync<EnvProposal>(orgId, repoId, AgentRole.RunboxEnv, SetupPrompt + guidance + dataMode, user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "prepare_environment"),
             validate: EnvRules.Setup)).Value;
         if (!vm && proposal.Profile is { } profile) profile["runnerKind"] = "default";
         return proposal;
     }
 
-    public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct)
+    public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct, bool configured = false)
     {
         var user = new StringBuilder($"Profile:\n{Json.Serialize(RunboxProfiles.Public(ctx.Profile))}\nFailed step: {ctx.Failure.Step} — {ctx.Failure.Message}\nLast output:\n{ctx.Failure.LogTail}\n");
         foreach (var (path, content) in ctx.Files) user.Append($"\n--- {path} ---\n{content}\n");
-        return (await agents.RunStructuredAsync<EnvDiagnosis>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt, user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "diagnose_environment"),
+        return (await agents.RunStructuredAsync<EnvDiagnosis>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt + (configured
+            ? "This trial uses operator-provided test settings. Leave mocks empty. If a required setting is missing, return its name only in missingVariables, never a value."
+            : ""), user.ToString(), ctx, ctx.Files.Keys, ct, new AgentCallOptions(Activity: "diagnose_environment"),
             validate: d => EnvRules.Doctor(d, ctx.Profile))).Value;
     }
 
@@ -600,7 +645,7 @@ public sealed class RunboxEnvironments(ExecutionDbContext db, ProjectsDbContext 
         var name = (string p) => p.Split('/').Last().ToLowerInvariant();
         foreach (var p in tree.Where(p => Shallow(p, 2) && name(p) is "package.json" or "pnpm-workspace.yaml" or "turbo.json" or "nx.json" or ".nvmrc" or "requirements.txt" or "pyproject.toml" or "go.mod" or "composer.json" or "gemfile")) Take(p, 6000);
         foreach (var p in tree.Where(p => Shallow(p, 2) && (name(p).StartsWith("dockerfile") || name(p).StartsWith("docker-compose") || name(p).StartsWith("compose.") || name(p).EndsWith(".csproj")))) Take(p, 3000);
-        foreach (var p in tree.Where(p => Shallow(p, 2) && Regex.IsMatch(name(p), @"^\.env(\..+)?\.(example|sample|template)$|^\.env\.(development|local\.example)$"))) Take(p, 3000);
+        foreach (var p in tree.Where(p => Shallow(p, 2) && Regex.IsMatch(name(p), @"^\.env(\..+)?\.(example|sample|template)$|^\.env\.local\.example$"))) Take(p, 3000);
         foreach (var p in tree.Where(p => Shallow(p, 2) && Regex.IsMatch(name(p), @"^(vite|next|nuxt|astro|svelte|angular|webpack|vue)\.config\.|^angular\.json$|^server\.(js|ts|mjs)$|^app\.(js|ts)$"))) Take(p, 4000);
         foreach (var p in tree.Where(p => Shallow(p, 1) && name(p).StartsWith("readme"))) Take(p, 4000);
         foreach (var p in tree.Where(p => Regex.IsMatch(p, @"(openapi|swagger)\.(json|ya?ml)$", RegexOptions.IgnoreCase))) Take(p, 8000);
@@ -657,24 +702,29 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
     }
 
     public async Task<Outcome> RunAsync(Repository repo, string ws, RuntimeConfig rc, Dictionary<string, string> files, Guid? by,
-        Func<string, object, Task> onEvent, Func<string, string, string, Task> onOutput, int maxRepairs, CancellationToken ct, bool sessionDraft = false)
+        Func<string, object, Task> onEvent, Func<string, string, string, Task> onOutput, int maxRepairs, CancellationToken ct, bool sessionDraft = false, RunboxTrial? trial = null)
     {
         var environment = await envs.GetAsync(repo, ct);
         var candidateProfile = environment.Status == "setting_up";
         BootResult last = new(false, "none", "", "", false);
         EnvDiagnosis? diagnosis = null;
         var diskGrowths = 0;
+        var tried = new HashSet<string> { Json.Serialize(RunboxProfiles.Public(rc)) };
         for (var attempt = 0; attempt <= maxRepairs; attempt++)
         {
-            last = await booter.BootAsync(ws, WithSecrets(repo.Id, rc), onOutput, ct, repo.Id);
+            var runtime = trial is null ? WithSecrets(repo.Id, rc) : trial.ForBoot(rc);
+            last = await booter.BootAsync(ws, runtime, onOutput, ct, repo.Id, trial is null ? null : trial.Redact);
+            if (!last.Ok && trial is not null && RunboxTrial.MissingIn(last.LogTail) is { Count: > 0 } fields)
+                return new(false, rc, last, new EnvDiagnosis { Kind = "environment", Summary = "Cần bổ sung cấu hình thử nghiệm.", MissingVariables = fields });
             if (last.Ok)
             {
-                if ((attempt > 0 || candidateProfile) && !sessionDraft)
+                if (last.ReadyPath is { } readyPath) rc = rc.With(c => c.ReadinessPath = readyPath);
+                if ((attempt > 0 || candidateProfile || last.ReadyPath is not null) && !sessionDraft)
                 {
                     await envs.SaveProfileAsync(repo.Id, rc, ct);
                     await envs.BumpVersionAsync(repo.Id, ct);
                 }
-                await envs.RecordAsync(repo.Id, attempt == 0 ? "start" : "repaired", true, "ready", attempt == 0 ? "Khởi động thành công" : "Khởi động thành công sau khi sửa môi trường",
+                if (trial is null) await envs.RecordAsync(repo.Id, attempt == 0 ? "start" : "repaired", true, "ready", attempt == 0 ? "Khởi động thành công" : "Khởi động thành công sau khi sửa môi trường",
                     null, by, sessionDraft ? null : "ready", last.LogTail, null, ct);
                 return new(true, rc, last, diagnosis);
             }
@@ -689,9 +739,9 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             if (last.Infrastructure is { } infra)
             {
                 // The machine failed, not the repository or its profile: no model call, no profile change, one clear message.
-                var message = $"Runner gặp lỗi khi cài thư viện: {infra}. Không phải lỗi của repository nên không cần AI sửa. Hãy thử lại; nếu vẫn lỗi, tăng bộ nhớ của runner.";
+                var message = $"Runner gặp lỗi trong bước {last.Step}: {infra}. Không phải lỗi của repository nên không cần AI sửa. Hãy thử lại; nếu vẫn lỗi, tăng bộ nhớ của runner.";
                 diagnosis = new EnvDiagnosis { Kind = "infrastructure", Summary = message, Explanation = last.Message };
-                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, message, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
+                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, message, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
                 await onEvent("env.unresolved", new { message, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
@@ -699,12 +749,18 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             {
                 rc = rc.With(c => c.StartCommand = command);
                 const string message = "Đã bỏ tùy chọn --strictPort vì Next.js không hỗ trợ; đang khởi động lại.";
-                await envs.RecordAsync(repo.Id, "doctor", true, last.Step, message, new { startCommand = command }, by, null, last.LogTail, null, ct);
+                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", true, last.Step, message, new { startCommand = command }, by, null, last.LogTail, null, ct);
                 await onEvent("env.diagnosing", new { message, step = last.Step });
                 continue;
             }
             await onEvent("env.diagnosing", new { message = "Tôi đang chẩn đoán lỗi khởi động", step = last.Step, error = last.Message });
-            try { diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id, new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), last, RunboxEnvironments.DoctorFiles(files, rc, last.LogTail)), ct); }
+            try
+            {
+                var visibleFailure = trial is null ? last : last with { LogTail = "" };
+                diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id,
+                    new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), visibleFailure, RunboxEnvironments.DoctorFiles(files, rc, visibleFailure.LogTail)),
+                    ct, configured: trial is not null);
+            }
             catch (Exception ex) when (ex is TransientAiException or AppException)
             {
                 log.LogWarning("Runbox doctor unavailable: {Error}", ex.Message);
@@ -715,16 +771,37 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 // Nothing of an answer that breaks the rules is used: the start stays failed, with the reasons visible.
                 diagnosis = new EnvDiagnosis { Kind = "unknown", Summary = $"AI chẩn đoán không đúng mẫu sau {ex.Attempts} lần: {string.Join("; ", ex.Errors.Take(3))}" };
             }
+            if (trial is not null && diagnosis.Kind == "environment" &&
+                diagnosis.MissingVariables?.Where(RunboxTrial.ValidName).Distinct().ToList() is { Count: > 0 } requested)
+            {
+                diagnosis.MissingVariables = requested;
+                return new(false, rc, last, diagnosis);
+            }
             if (diagnosis.Kind == "code")
             {
                 var codeError = new { diagnosis.Summary, diagnosis.Explanation, diagnosis.File, diagnosis.Line, diagnosis.Suggestion, step = last.Step };
-                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, diagnosis.Summary, null, by, sessionDraft ? null : "code_error", last.LogTail, sessionDraft ? null : codeError, ct);
+                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, diagnosis.Summary, null, by, sessionDraft ? null : "code_error", last.LogTail, sessionDraft ? null : codeError, ct);
                 await onEvent("env.code_error", new { message = diagnosis.Summary, diagnosis.Explanation, diagnosis.File, diagnosis.Line, diagnosis.Suggestion, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
+            if (attempt < maxRepairs && (diagnosis.Patch is null || diagnosis.Patch.Count == 0) && last.Step is "install" or "start" &&
+                RunboxFallback.Detect(files) is { } fallback && (fallback.StartCommand != rc.StartCommand || fallback.InstallCommand != rc.InstallCommand))
+            {
+                var alternative = rc.With(c =>
+                {
+                    c.WorkDir = fallback.WorkDir; c.StartCommand = fallback.StartCommand; c.InstallCommand = fallback.InstallCommand;
+                    c.Listen = fallback.Listen; c.CacheKeyFiles = fallback.CacheKeyFiles; c.CachePaths = fallback.CachePaths;
+                });
+                if (tried.Add(Json.Serialize(RunboxProfiles.Public(alternative))))
+                {
+                    rc = alternative;
+                    await onEvent("env.repaired", new { message = "Tôi thử lại với lệnh chạy được xác định từ package.json.", step = last.Step });
+                    continue;
+                }
+            }
             if (diagnosis.Kind != "environment" || diagnosis.Patch is null || diagnosis.Patch.Count == 0 || attempt == maxRepairs)
             {
-                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, string.IsNullOrWhiteSpace(diagnosis.Summary) ? last.Message : diagnosis.Summary, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
+                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, string.IsNullOrWhiteSpace(diagnosis.Summary) ? last.Message : diagnosis.Summary, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
                 await onEvent("env.unresolved", new { message = string.IsNullOrWhiteSpace(diagnosis.Summary) ? last.Message : diagnosis.Summary, diagnosis.Explanation, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
@@ -732,18 +809,18 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             try { next = RunboxProfiles.Apply(rc, diagnosis.Patch); }
             catch (Exception ex) when (ex is AppException or ArgumentException or JsonException)
             {
-                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, "Bản sửa môi trường AI đề xuất không hợp lệ: " + ex.Message, diagnosis.Patch, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
+                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, "Bản sửa môi trường AI đề xuất không hợp lệ: " + ex.Message, diagnosis.Patch, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
                 await onEvent("env.unresolved", new { message = "Bản sửa môi trường AI đề xuất không hợp lệ.", step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
-            if (Json.Serialize(RunboxProfiles.Public(next)) == Json.Serialize(RunboxProfiles.Public(rc)))
+            if (!tried.Add(Json.Serialize(RunboxProfiles.Public(next))))
             {
-                await envs.RecordAsync(repo.Id, "doctor", false, last.Step, diagnosis.Summary, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
+                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, diagnosis.Summary, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
                 await onEvent("env.unresolved", new { message = diagnosis.Summary, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
             rc = next;
-            await envs.RecordAsync(repo.Id, "doctor", true, last.Step, diagnosis.Summary, diagnosis.Patch, by, null, last.LogTail, null, ct);
+            if (trial is null) await envs.RecordAsync(repo.Id, "doctor", true, last.Step, diagnosis.Summary, diagnosis.Patch, by, null, last.LogTail, null, ct);
             await onEvent("env.repaired", new { message = diagnosis.Summary, diagnosis.Explanation, patch = diagnosis.Patch });
         }
         return new(false, rc, last, diagnosis);

@@ -82,7 +82,7 @@ public sealed class RunboxSession
     public Guid OrgId { get; set; }
     public Guid OwnerUserId { get; set; }
     public Guid RepoId { get; set; }
-    public Guid PrId { get; set; }
+    public Guid? PrId { get; set; }
     public int PrNumber { get; set; }
     public string CommitSha { get; set; } = "";
     public Guid? SolutionId { get; set; }
@@ -90,6 +90,7 @@ public sealed class RunboxSession
     public int? DraftVersion { get; set; }
     public int WorkspaceVersion { get; set; } = 1;
     public string Status { get; set; } = "Starting"; // Starting Ready Restarting Failed Ended
+    public string DataMode { get; set; } = "profile";
     public string? EndReason { get; set; }
     public string SettingsJson { get; set; } = "{}";
     public string ToolsJson { get; set; } = "[]";
