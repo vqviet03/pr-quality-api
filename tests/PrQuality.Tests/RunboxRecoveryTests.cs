@@ -20,6 +20,19 @@ public sealed class RunboxRecoveryTests
     }
 
     [Fact]
+    public void A_repository_can_only_reference_its_own_test_secrets_and_the_doctor_cannot_change_them()
+    {
+        var repo = Guid.NewGuid();
+        var valid = $"runbox-{repo:N}-test-key";
+        Assert.True(RunboxEnvRunner.IsRepositorySecret(repo, valid));
+        Assert.False(RunboxEnvRunner.IsRepositorySecret(Guid.NewGuid(), valid));
+        Assert.False(RunboxEnvRunner.IsRepositorySecret(repo, "ai-provider-key"));
+        var saved = new RuntimeConfig { SecretEnv = new() { ["FIXTURE_KEY"] = valid } };
+        var patch = new System.Text.Json.Nodes.JsonObject { ["SECRETENV"] = new System.Text.Json.Nodes.JsonObject { ["OTHER"] = "new-key" } };
+        Assert.Equal(saved.SecretEnv, RunboxProfiles.Apply(saved, patch).SecretEnv);
+    }
+
+    [Fact]
     public async Task A_rate_limited_exec_is_reported_as_transient_without_replaying_the_command()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>

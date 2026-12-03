@@ -289,12 +289,12 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
         return new GitWriteResult(sha, $"{s.WebUrl.TrimEnd('/')}/{repo.FullName}/pull/{p.Number}", p.Number);
     }
 
-    public async Task<GitWriteResult> CreateDraftPullAsync(GitServer s, GitRepoRef r, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct)
+    public async Task<GitWriteResult> CreateDraftPullAsync(GitServer s, GitRepoRef r, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct, string? commitMessage = null)
     {
         var repo = await Repo(s, r, ct);
         var author = await Actor(s, r, repo, "write", ct);
         var files = Apply(await Snapshot(baseSha, ct), changes);
-        var sha = await NewCommit(repo, baseSha, files, title, author, ct);
+        var sha = await NewCommit(repo, baseSha, files, commitMessage ?? title, author, ct);
         db.Refs.Add(new FakeRef { RepoId = repo.Id, Branch = newBranch, Sha = sha });
         var number = (await db.Pulls.Where(p => p.RepoId == repo.Id).MaxAsync(p => (int?)p.Number, ct) ?? 0) + 1;
         db.Pulls.Add(new FakePull { RepoId = repo.Id, Number = number, Title = title, Body = body, AuthorLogin = author, HeadBranch = newBranch, BaseBranch = baseBranch, Draft = true, CreatedAt = clock.UtcNow, UpdatedAt = clock.UtcNow });

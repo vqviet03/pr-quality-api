@@ -77,7 +77,11 @@ public static class ExecutionEndpoints
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             var a = await auth.RequireAsync(r.RepoId, RepoAction.Operate);
             var pr = r.PrId is null ? null : await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == r.PrId);
-            var again = await svc.CreateAsync(a.Repo, pr, r.HeadSha, r.VersionLabel, Json.Deserialize(r.ScenarioIdsJson, new List<Guid>()), $"{user.DisplayName} (thử lại)", r.ReviewRunId, r.SolutionId, r.DraftVersion, default);
+            var generated = Json.Deserialize(r.GeneratedJson, new List<GeneratedScenario>());
+            var generatedIds = generated.Select(g => g.Id).ToHashSet();
+            var configured = Json.Deserialize(r.ScenarioIdsJson, new List<Guid>()).Where(id => !generatedIds.Contains(id));
+            var again = await svc.CreateAsync(a.Repo, pr, r.HeadSha, r.VersionLabel, configured, $"{user.DisplayName} (thử lại)", r.ReviewRunId, r.SolutionId, r.DraftVersion, default,
+                idempotencyKey: $"run:retry:{Guid.NewGuid()}", generated: generated, snapshot: Json.Deserialize<RunSnapshot?>(r.SnapshotJson, null));
             return Ok(RunDto(again));
         });
 
@@ -168,7 +172,12 @@ public static class ExecutionEndpoints
             if (await db.Sessions.CountAsync(s => s.OwnerUserId == user.UserId && s.Status != "Ended") >= limit)
                 throw new AppException(429, "runbox_limit", $"Mỗi người dùng được mở tối đa {limit} phiên Runbox cùng lúc. Dừng phiên cũ trước.");
             DraftSeed? seed = null;
-            if (req.SolutionId is { } sid) seed = await drafts.First().GetAsync(sid, req.DraftVersion, default) ?? throw AppException.NotFoundOrForbidden("giải pháp");
+            if (req.SolutionId is { } sid)
+            {
+                seed = await drafts.First().GetAsync(sid, req.DraftVersion, default);
+                if (seed is null || seed.RepoId != pr.RepoId || seed.PrId != pr.Id)
+                    throw AppException.NotFoundOrForbidden("giải pháp");
+            }
             var rc = Json.Deserialize(profile.ConfigJson, new RuntimeConfig());
             var now = clock.UtcNow;
             var s = new RunboxSession
@@ -178,11 +187,11 @@ public static class ExecutionEndpoints
                 ToolsJson = profile.ToolsJson, CreatedAt = now, ExpiresAt = now + RunboxOptions.Of(config).Idle, LastHeartbeat = now, RunnerId = runner.Id,
                 SettingsJson = Json.Serialize(new RunboxSettings { Route = rc.DefaultRoute, Viewport = rc.Viewports.FirstOrDefault() ?? [1280, 800] }),
             };
+            var files = await builder.FilesAsync(a.Repo, s.CommitSha, seed?.Changes, default);
             db.Sessions.Add(s);
             await db.SaveChangesAsync();
             live.PresenceOf(s.Id, now);
             await audit.WriteAsync("runbox.opened", "runbox", s.Id.ToString(), new { s.Code, pr.Number, s.SolutionLabel, s.DraftVersion }, pr.RepoId);
-            var files = await builder.FilesAsync(a.Repo, s.CommitSha, seed?.Changes, default);
             _ = Task.Run(() => engine.StartAsync(s.Id, files, rc));
             return Ok(SessionDto(s, clock));
         });

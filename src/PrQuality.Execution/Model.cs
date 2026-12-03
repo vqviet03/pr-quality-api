@@ -14,6 +14,8 @@ public sealed class Run
     public Guid? SolutionId { get; set; }
     public int? DraftVersion { get; set; }
     public string Kind { get; set; } = "verify";
+    public string? SnapshotJson { get; set; }
+    public string? EffectiveProfileHash { get; set; }
     public string ScenarioIdsJson { get; set; } = "[]";
     /// <summary>Tests the review agent wrote for this run from the pull request's criteria (<see cref="GeneratedScenario"/>), run like configured scenarios.</summary>
     public string GeneratedJson { get; set; } = "[]";
@@ -166,10 +168,10 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> o) :
         b.Entity<RunLog>(e => { e.ToTable("run_logs"); e.Property(x => x.Id).UseIdentityAlwaysColumn(); e.HasIndex(x => new { x.RunId, x.Id }); });
         b.Entity<Artifact>(e => { e.ToTable("artifacts"); e.HasIndex(x => x.RunId); e.HasIndex(x => x.ExpiresAt); });
         b.Entity<RunnerPool>(e => e.ToTable("runner_pools"));
-        b.Entity<RunboxSession>(e => { e.ToTable("runbox_sessions"); e.HasIndex(x => new { x.Status, x.ExpiresAt }); e.HasIndex(x => x.Code).IsUnique(); });
+        b.Entity<RunboxSession>(e => { e.ToTable("runbox_sessions"); e.Property(x => x.Status).IsConcurrencyToken(); e.HasIndex(x => new { x.Status, x.ExpiresAt }); e.HasIndex(x => x.Code).IsUnique(); });
         b.Entity<RunboxEvent>(e => { e.ToTable("runbox_events"); e.HasKey(x => new { x.SessionId, x.Seq }); });
         b.Entity<RunboxChange>(e => { e.ToTable("runbox_changes"); e.HasIndex(x => x.SessionId); });
-        b.Entity<RunboxEnvironment>(e => { e.ToTable("runbox_environments"); e.HasKey(x => x.RepoId); e.Property(x => x.LogText).HasColumnType("text"); });
+        b.Entity<RunboxEnvironment>(e => { e.ToTable("runbox_environments"); e.Property(x => x.SetupStartedAt).IsConcurrencyToken(); e.Property(x => x.Status).IsConcurrencyToken(); e.HasKey(x => x.RepoId); e.Property(x => x.LogText).HasColumnType("text"); });
         base.OnModelCreating(b);
     }
 }

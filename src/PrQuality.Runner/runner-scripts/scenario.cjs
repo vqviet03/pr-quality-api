@@ -35,12 +35,15 @@ async function main() {
     try { const b = await page.locator(selector).first().boundingBox({ timeout: 1500 }); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : undefined; } catch { return undefined; }
   };
   let tracing = false;
-  const navigate = async (route) => {
+  const navigate = async (route, exact = true) => {
     if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//') || route.includes('\\'))
       throw new Error('Invalid app route');
     const response = await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: 15000 });
-    if (!response || response.status() >= 400 || new URL(page.url()).origin !== base)
-      throw new Error(`Không mở được trang ${route} (${response?.status() ?? 'không phản hồi'})`);
+    const actual = new URL(page.url());
+    const expected = new URL(route, base);
+    const path = (url) => url.pathname.replace(/\/$/, '') + url.search + url.hash;
+    if (!response?.ok() || actual.origin !== base || (exact && path(actual) !== path(expected)))
+      throw new Error(`Không mở được đúng trang ${route} (${response?.status() ?? 'không phản hồi'})`);
   };
   try {
     await context.route('**/*', (route) => {
@@ -55,7 +58,7 @@ async function main() {
     if (cfg.role) {
       let phase = 'mở trang đăng nhập';
       try {
-        await navigate(cfg.role.loginRoute);
+        await navigate(cfg.role.loginRoute, false);
         phase = 'thực hiện các bước đăng nhập';
         for (const step of cfg.role.steps) {
           if (step.action === 'fill') await page.fill(step.selector, step.value ?? '', { timeout: 5000 });
@@ -71,13 +74,16 @@ async function main() {
         throw new Error(`Không xác nhận được phiên đăng nhập của tài khoản thử nghiệm (${phase})`);
       }
     }
+    page.on('console', (m) => consoleLines.push({ type: m.type(), text: m.text() }));
+    page.on('pageerror', (e) => consoleLines.push({ type: 'error', text: String(e) }));
+    await navigate(cfg.route || '/');
+    if (cfg.role)
+      await page.locator(cfg.role.verifySelector).filter({ hasText: cfg.role.verifyText }).first()
+        .waitFor({ state: 'visible', timeout: 5000 });
     if (cfg.trace) {
       await context.tracing.start({ screenshots: true, snapshots: true });
       tracing = true;
     }
-    page.on('console', (m) => consoleLines.push({ type: m.type(), text: m.text() }));
-    page.on('pageerror', (e) => consoleLines.push({ type: 'error', text: String(e) }));
-    await navigate(cfg.route || '/');
     steps.push({ name: `open ${cfg.route || '/'}`, status: 'passed', action: 'open', frame: await frame() });
     for (const s of cfg.steps || []) {
       const name = s.name || `${s.action} ${s.selector || ''}`.trim();

@@ -55,7 +55,8 @@ public sealed class HybridRunner : BackgroundService, IRunner
             {
                 vmWorkspace = ws;
                 stopPending = true;
-                await PrepareVmAsync(ws, files, ct);
+                await StartVmAsync(ct);
+                await vmRunner.PrepareAsync(ws, files, ct);
             }
             finally { lifecycle.Release(); }
         }
@@ -66,14 +67,19 @@ public sealed class HybridRunner : BackgroundService, IRunner
         }
     }
 
-    private async Task PrepareVmAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct)
+    private async Task StartVmAsync(CancellationToken ct)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
         startup.CancelAfter(TimeSpan.FromMinutes(5));
-        await vm.StartAsync(startup.Token);
-        // Only GET is retried while the guest starts. Send repository files after the runner is responsive.
-        await vmRunner.WaitHealthyAsync(startup.Token);
-        await vmRunner.PrepareAsync(ws, files, ct);
+        try
+        {
+            await vm.StartAsync(startup.Token);
+            await vmRunner.WaitHealthyAsync(startup.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && startup.IsCancellationRequested)
+        {
+            throw new RunnerUnavailableException(System.Net.HttpStatusCode.GatewayTimeout, "VM runner chưa sẵn sàng sau 5 phút.");
+        }
     }
 
     public async Task<bool> GrowAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct)
@@ -82,8 +88,14 @@ public sealed class HybridRunner : BackgroundService, IRunner
         await lifecycle.WaitAsync(ct);
         try
         {
-            if (vmWorkspace != ws || !await vm.GrowAsync(ct)) return false;
-            await PrepareVmAsync(ws, files, ct);
+            if (vmWorkspace != ws) return false;
+            var before = await vmRunner.DiskCapacityAsync(ct);
+            if (before.AvailableBytes > 256L * 1024 * 1024 || !await vm.GrowAsync(ct)) return false;
+            await StartVmAsync(ct);
+            var after = await vmRunner.DiskCapacityAsync(ct);
+            if (after.TotalBytes <= before.TotalBytes)
+                throw new RunnerUnavailableException(System.Net.HttpStatusCode.ServiceUnavailable, "Ổ đĩa VM đã tăng dung lượng nhưng filesystem của runner chưa mở rộng.");
+            await vmRunner.PrepareAsync(ws, files, ct);
             return true;
         }
         finally { lifecycle.Release(); }

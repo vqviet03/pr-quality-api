@@ -39,7 +39,7 @@ public static class RunnerService
         return s;
     }
 
-    private sealed record PrepareBody(Dictionary<string, string> Files);
+    private sealed record PrepareBody(Dictionary<string, string> Files, Dictionary<string, byte[]>? BinaryFiles, HashSet<string>? ExecutableFiles);
     private sealed record WriteBody(List<FileWrite> Files);
     public sealed record FileWrite(string Path, string? Content);
     private sealed record ReadBody(List<string> Paths);
@@ -63,11 +63,15 @@ public static class RunnerService
             catch (ArgumentException ex) when (!http.Response.HasStarted) { return Own(Results.Json(new { error = "bad_request", message = ex.Message }, statusCode: 400)); }
         });
 
-        g.MapGet("/capabilities", (LocalSandboxRunner runner) => Results.Json(new { isolation = runner.Isolation }));
+        g.MapGet("/capabilities", (LocalSandboxRunner runner) => Results.Json(new { isolation = runner.Isolation, workspaceFileMetadata = true }));
+
+        g.MapGet("/disk", (LocalSandboxRunner runner) => Results.Json(runner.DiskCapacity(), Json));
 
         g.MapPost("/workspaces/{id}", async (string id, PrepareBody body, LocalSandboxRunner r, CancellationToken ct) =>
         {
-            await r.PrepareAsync(id, body.Files, ct);
+            var files = new WorkspaceSnapshot { BinaryFiles = body.BinaryFiles ?? [], ExecutableFiles = body.ExecutableFiles ?? [] };
+            foreach (var (path, content) in body.Files) files.Add(path, content);
+            await r.PrepareAsync(id, files, ct);
             return Results.NoContent();
         });
         g.MapPut("/workspaces/{id}/files", async (string id, WriteBody body, LocalSandboxRunner r, CancellationToken ct) =>

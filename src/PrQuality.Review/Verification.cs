@@ -27,9 +27,9 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repo.Id && r.Enabled, ct);
         var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
         var env = await envs.GetAsync(repo, ct);
-        if (env.Status == "setting_up") return (State.Pending, rc, "Đang thiết lập môi trường chạy thử của repository.");
+        if (env.Status == "setting_up" && env.SetupStartedAt > DateTimeOffset.UtcNow.AddMinutes(-30)) return (State.Pending, rc, "Đang thiết lập môi trường chạy thử của repository.");
         if (RunboxProfiles.IsConfigured(profile?.ConfigJson)) return (State.Ready, rc, null);
-        if (env.Status is "failed" or "code_error")
+        if (env.Status is "failed" or "code_error" or "setting_up")
             return (State.Unavailable, rc, "Môi trường chạy thử của repository chưa thiết lập được; xem trang Môi trường Runbox của dự án.");
         await jobs.EnqueueAsync(repo.OrgId, RunboxSetupHandler.JobKind, new RunboxSetupPayload { RepoId = repo.Id, RequestedBy = by, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repo.Id}:auto:{sha}", null, null, 3, ct);
         return (State.Pending, rc, "Repository chưa có môi trường chạy thử: AI đang thiết lập (cài đặt, lệnh chạy, mock).");

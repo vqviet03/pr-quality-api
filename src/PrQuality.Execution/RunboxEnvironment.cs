@@ -291,7 +291,7 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         "\"env\":{},\"secretEnv\":{},\"mocks\":[{\"id\":\"\",\"name\":\"\",\"target\":\"app-api\",\"method\":\"GET\",\"path\":\"/api/...\",\"description\":\"\",\"usedBy\":[],\"status\":200,\"headers\":{},\"body\":\"\",\"delayMs\":0," +
         "\"scenarios\":[{\"name\":\"\",\"description\":\"\",\"status\":200,\"body\":\"\"}]}],\"notes\":\"\"}}. Rules: the app must listen on 127.0.0.1:$PORT (Next.js: next dev --hostname 127.0.0.1 --port $PORT; Vite: vite --host 127.0.0.1 --port $PORT --strictPort; use only flags supported by that framework); " +
         "prefer the dev server for front ends; set every backend or third-party base URL variable to {{mock}} (optionally with a path prefix) and add a mock with realistic sample data " +
-        "(in the app's language) for every endpoint the code calls, plus empty and error scenarios for lists; secrets only by name in secretEnv; explain each mock in description and usedBy; " +
+        "(in the app's language) for every endpoint the code calls, plus empty and error scenarios for lists; leave secretEnv empty; explain each mock in description and usedBy; " +
         "set supported=false with a reason when the project cannot run with Node.js alone.";
 
     public const string DoctorPrompt =
@@ -358,7 +358,7 @@ public static partial class RunboxProfiles
         foreach (var (k, v) in patch)
         {
             var key = current.Select(x => x.Key).FirstOrDefault(x => x.Equals(k, StringComparison.OrdinalIgnoreCase)) ?? k;
-            if (key is "resolvedSecrets" or "browserRoles" or "runnerKind") continue;
+            if (new[] { "resolvedSecrets", "secretEnv", "browserRoles", "runnerKind" }.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
             if (key == "mocks" && v is JsonArray add && current["mocks"] is JsonArray existing)
             {
                 foreach (var m in add.OfType<JsonObject>())
@@ -466,7 +466,12 @@ public sealed class RunboxEnvironments(ExecutionDbContext db, ProjectsDbContext 
         history.Insert(0, JsonNode.Parse(Json.Serialize(new { at = clock.UtcNow, kind, ok, step, summary, patch, by, version = env.Version })));
         while (history.Count > 30) history.RemoveAt(history.Count - 1);
         env.HistoryJson = history.ToJsonString();
-        if (status is not null) env.Status = status;
+        if (status is not null)
+        {
+            if (status == "setting_up" && (env.Status != status || env.SetupStartedAt is null))
+                env.SetupStartedAt = clock.UtcNow;
+            env.Status = status;
+        }
         if (log is not null) env.LogText = log.Length > 20_000 ? log[^20_000..] : log;
         env.CodeErrorJson = codeError is null ? (status == "ready" ? null : env.CodeErrorJson) : Json.Serialize(codeError);
         env.UpdatedAt = clock.UtcNow; env.UpdatedBy = by ?? env.UpdatedBy;
@@ -532,10 +537,24 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
 {
     public sealed record Outcome(bool Ok, RuntimeConfig Config, BootResult Last, EnvDiagnosis? Diagnosis);
 
-    public RuntimeConfig WithSecrets(RuntimeConfig rc)
+    public static bool IsRepositorySecret(Guid repoId, string reference)
+    {
+        var prefix = $"runbox-{repoId:N}-";
+        return reference.Length > prefix.Length && reference.StartsWith(prefix, StringComparison.Ordinal) &&
+            DbSecretStore.ValidName().IsMatch(reference);
+    }
+
+    private RuntimeConfig WithSecrets(Guid repoId, RuntimeConfig rc)
     {
         var copy = rc.With(_ => { });
-        copy.ResolvedSecrets = rc.SecretEnv.Where(kv => secrets.Get(kv.Value) is not null).ToDictionary(kv => kv.Key, kv => secrets.Get(kv.Value)!);
+        copy.ResolvedSecrets = [];
+        foreach (var (variable, reference) in rc.SecretEnv)
+        {
+            if (!IsRepositorySecret(repoId, reference))
+                throw new InvalidOperationException("Hồ sơ runner chỉ được dùng secret thử nghiệm riêng của repository.");
+            copy.ResolvedSecrets[variable] = secrets.Get(reference)
+                ?? throw new InvalidOperationException($"Thiếu secret thử nghiệm cho biến {variable}.");
+        }
         return copy;
     }
 
@@ -549,7 +568,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
         var diskGrowths = 0;
         for (var attempt = 0; attempt <= maxRepairs; attempt++)
         {
-            last = await booter.BootAsync(ws, WithSecrets(rc), onOutput, ct, repo.Id);
+            last = await booter.BootAsync(ws, WithSecrets(repo.Id, rc), onOutput, ct, repo.Id);
             if (last.Ok)
             {
                 if ((attempt > 0 || candidateProfile) && !sessionDraft)
@@ -677,7 +696,14 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
             await envs.RecordAsync(repo.Id, "setup", false, "setup", message, null, p.RequestedBy, retry ? "setting_up" : "failed", null, null, CancellationToken.None);
             return new JobOutcome.Retry(ex.Message);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException) when (ctx.CancellationToken.IsCancellationRequested)
+        {
+            var env = await envs.GetAsync(repo, CancellationToken.None);
+            if (env.Status == "setting_up")
+                await envs.RecordAsync(repo.Id, "setup", false, "setup", "Đã dừng thiết lập runner.", null, p.RequestedBy, "failed", null, null, CancellationToken.None);
+            throw;
+        }
+        catch (Exception ex)
         {
             log.LogWarning(ex, "Runbox setup of {Repo} failed", repo.Id);
             await envs.RecordAsync(repo.Id, "setup", false, "setup", ex.Message, null, p.RequestedBy, "failed", null, null, CancellationToken.None);
@@ -722,6 +748,8 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
         var (_, existing) = await envs.ProfileAsync(repo.Id, ct);
         if (existing.RunnerKind == "vm") rc.RunnerKind = "vm";
         rc.BrowserRoles = existing.BrowserRoles;
+        rc.SecretEnv = existing.SecretEnv;
+        rc.ResolvedSecrets = [];
         await envs.RecordAsync(repo.Id, "setup", true, "profile", $"Đang thử hồ sơ {rc.Runtime ?? "?"} · {rc.Mocks.Count} mock", new { rc.InstallCommand, rc.BuildCommand, rc.StartCommand, rc.WorkDir, mocks = rc.Mocks.Count }, by, null, null, null, ct);
         return rc;
     }

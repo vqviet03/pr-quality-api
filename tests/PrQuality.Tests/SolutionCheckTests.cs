@@ -1,4 +1,10 @@
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using PrQuality.Execution;
+using PrQuality.Projects;
+using PrQuality.Fixes;
+using PrQuality.Shared.Jobs;
 
 namespace PrQuality.Tests;
 
@@ -79,6 +85,32 @@ public sealed class SolutionCheckApprovalTests(ApiFactory f) : SolutionCheckCase
     }
 }
 
+public sealed class SolutionCheckStalePublishTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
+    [Fact]
+    public async Task A_git_approval_cannot_write_after_a_new_draft()
+    {
+        var (owner, _, id) = await AcceptedDebugFix();
+        await Flows.CheckAndApprove(owner, id);
+        var draft = (await owner.GetData($"/v1/solutions/{id}")).GetProperty("drafts")[0];
+        var approval = await (await owner.Post($"/v1/solutions/{id}/publish-approval", new
+        {
+            action = "commit", patchHash = draft.GetProperty("patchHash").GetString(),
+        })).Data();
+        var file = draft.GetProperty("files")[0];
+        await (await owner.Post($"/v1/solutions/{id}/drafts", new
+        {
+            changes = new[] { new { path = file.GetProperty("path").GetString(), after = file.GetProperty("after").GetString() + "\n// updated draft" } },
+        })).Data();
+        var response = await owner.Post($"/v1/solutions/{id}/publish", new
+        {
+            approvalId = approval.GetProperty("approvalId").GetString(),
+        });
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Empty((await owner.GetData($"/v1/solutions/{id}")).GetProperty("operations").EnumerateArray());
+    }
+}
+
 public sealed class SolutionCheckSelfFixTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
 {
     [Fact]
@@ -137,6 +169,65 @@ public sealed class SolutionCheckLatentTests(ApiFactory f) : SolutionCheckCase(f
         Assert.Equal(JsonValueKind.Null, again.GetProperty("solution").GetProperty("accepted").ValueKind);
         Assert.True(again.GetProperty("drafts")[0].GetProperty("version").GetInt32() > versionBefore);
         Assert.All(again.GetProperty("publishOptions").EnumerateArray(), o => Assert.False(o.GetProperty("available").GetBoolean()));
+    }
+}
+
+public sealed class SolutionCheckStopTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
+    [Fact]
+    public async Task Stopping_a_check_cancels_its_runs_and_leaves_other_pr_work_queued()
+    {
+        var (owner, prId, id) = await AcceptedDebugFix();
+        using var scope = F.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<FixesDbContext>();
+        var execution = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+        var jobs = scope.ServiceProvider.GetRequiredService<JobQueue>();
+        var solution = await db.Solutions.SingleAsync(s => s.Id == Guid.Parse(id));
+        var check = new SolutionCheck { Id = Guid.NewGuid(), OrgId = solution.OrgId, SolutionId = solution.Id, DraftVersion = solution.CurrentVersion };
+        var future = DateTimeOffset.UtcNow.AddMinutes(20);
+        var (worker, _) = await jobs.EnqueueAsync(solution.OrgId, SolutionCheckHandler.JobKind,
+            new SolutionCheckPayload { CheckId = check.Id }, $"{SolutionCheckHandler.JobKind}:{check.Id}", $"fix-check:{check.Id}", future);
+        var run = new Run { Id = Guid.NewGuid(), OrgId = solution.OrgId, RepoId = solution.RepoId, PrId = solution.PrId };
+        var prGroup = $"pr:{prId}";
+        var (runJob, _) = await jobs.EnqueueAsync(solution.OrgId, "run.verify", new RunPayload { RunId = run.Id }, $"{run.Id}", prGroup, future);
+        var (other, _) = await jobs.EnqueueAsync(solution.OrgId, "run.verify", new RunPayload(), $"{Guid.NewGuid()}", prGroup, future);
+        run.JobId = runJob.Id;
+        check.BeforeRunId = run.Id;
+        execution.Runs.Add(run);
+        db.Checks.Add(check);
+        await execution.SaveChangesAsync();
+        await db.SaveChangesAsync();
+
+        var response = await (await owner.Post($"/v1/solutions/{id}/check/stop")).Data();
+        Assert.Equal("Stopped", response.GetProperty("status").GetString());
+        Assert.Equal(JobStatus.Cancelled, (await jobs.GetAsync(worker.Id, default))?.Status);
+        Assert.Equal(JobStatus.Cancelled, (await jobs.GetAsync(runJob.Id, default))?.Status);
+        Assert.Equal(JobStatus.Queued, (await jobs.GetAsync(other.Id, default))?.Status);
+        Assert.Equal("Cancelled", (await execution.Runs.AsNoTracking().SingleAsync(r => r.Id == run.Id)).Status);
+    }
+}
+
+public sealed class SolutionCheckWithoutRunnerTests(ApiFactory f) : SolutionCheckCase(f), IClassFixture<ApiFactory>
+{
+    [Fact]
+    public async Task A_static_verdict_cannot_be_approved_as_a_runtime_pass()
+    {
+        var (owner, prId, id) = await AcceptedDebugFix();
+        using (var scope = F.Services.CreateScope())
+        {
+            var projects = scope.ServiceProvider.GetRequiredService<ProjectsDbContext>();
+            var repo = await projects.Pulls.Where(p => p.Id == Guid.Parse(prId)).Select(p => p.RepoId).SingleAsync();
+            await projects.Runtimes.Where(r => r.RepoId == repo).ExecuteUpdateAsync(u => u.SetProperty(r => r.ConfigJson, "{}"));
+            var execution = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+            await execution.Environments.Where(e => e.RepoId == repo).ExecuteDeleteAsync();
+            var org = await projects.Repos.Where(r => r.Id == repo).Select(r => r.OrgId).SingleAsync();
+            execution.Environments.Add(new RunboxEnvironment { RepoId = repo, OrgId = org, Status = "failed" });
+            await execution.SaveChangesAsync();
+        }
+        await (await owner.Post($"/v1/solutions/{id}/check")).Data();
+        var done = (await Done(owner, id)).GetProperty("check");
+        Assert.Equal("Unverified", done.GetProperty("status").GetString());
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, (await owner.Post($"/v1/solutions/{id}/check/approve")).StatusCode);
     }
 }
 

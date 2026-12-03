@@ -139,6 +139,8 @@ public static class RunboxEnvEndpoints
             RuntimeConfig rc;
             try { rc = RunboxProfiles.FromJson(req.Profile, new RuntimeConfig()); }
             catch (Exception ex) when (ex is JsonException or ArgumentException) { throw AppException.BadRequest("invalid_profile", "Hồ sơ không hợp lệ: " + ex.Message); }
+            if (rc.SecretEnv.Values.Any(reference => !RunboxEnvRunner.IsRepositorySecret(repoId, reference)))
+                throw AppException.BadRequest("invalid_runner_secret", "Chỉ dùng secret thử nghiệm có tên runbox-{mã repository không có dấu gạch}-{tên}.");
             await envs.SaveProfileAsync(repoId, rc, ct);
             var version = await envs.BumpVersionAsync(repoId, ct);
             await envs.RecordAsync(repoId, "manual", true, "profile", $"Sửa hồ sơ bằng tay (v{version})", null, user.UserId, "ready", null, null, ct);

@@ -3,6 +3,14 @@ using System.Text.RegularExpressions;
 
 namespace PrQuality.Runner;
 
+public sealed record RunnerDiskCapacity(long TotalBytes, long AvailableBytes);
+
+public sealed class WorkspaceSnapshot : Dictionary<string, string>
+{
+    public Dictionary<string, byte[]> BinaryFiles { get; init; } = [];
+    public HashSet<string> ExecutableFiles { get; init; } = [];
+}
+
 /// <summary>Non-secret runtime settings from the repo's runner profile.</summary>
 public sealed class RuntimeConfig
 {

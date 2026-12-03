@@ -91,6 +91,7 @@ public sealed class PublishApproval
     public string TargetBranch { get; set; } = "";
     public string PatchHash { get; set; } = "";
     public int DraftVersion { get; set; }
+    public Guid? CheckId { get; set; }
     public Guid ApprovedBy { get; set; }
     public DateTimeOffset ApprovedAt { get; set; }
     public DateTimeOffset ExpiresAt { get; set; }
@@ -133,7 +134,8 @@ public sealed class SolutionCheck
     public int Round { get; set; } = 1;
     /// <summary>env | plan | run | judge | fix | done</summary>
     public string Stage { get; set; } = "env";
-    /// <summary>Running Passed Failed Stopped</summary>
+    public bool HasRuntimeEvidence { get; set; }
+    /// <summary>Running Passed Failed Unverified Stopped</summary>
     public string Status { get; set; } = "Running";
     public string? Summary { get; set; }
     /// <summary>Why the app could not be run (the check then judges from the code alone).</summary>
@@ -183,12 +185,12 @@ public sealed class FixesDbContext(DbContextOptions<FixesDbContext> o) : ModuleD
     public DbSet<FixUserSettings> UserSettings => Set<FixUserSettings>();
     protected override void OnModelCreating(ModelBuilder b)
     {
-        b.Entity<Solution>(e => { e.ToTable("solutions"); e.HasIndex(x => new { x.FindingId, x.Label }).IsUnique(); e.Property(x => x.Instruction).HasMaxLength(4000); });
+        b.Entity<Solution>(e => { e.ToTable("solutions"); e.HasIndex(x => new { x.FindingId, x.Label }).IsUnique(); e.Property(x => x.Instruction).HasMaxLength(4000); e.Property(x => x.CurrentVersion).IsConcurrencyToken(); });
         b.Entity<Draft>(e => { e.ToTable("drafts"); e.HasIndex(x => new { x.SolutionId, x.Version }).IsUnique(); });
         b.Entity<ScopeApproval>(e => e.ToTable("scope_approvals"));
         b.Entity<SolutionComment>(e => { e.ToTable("solution_comments"); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });
         b.Entity<PublishApproval>(e => e.ToTable("publish_approvals"));
-        b.Entity<SolutionCheck>(e => { e.ToTable("solution_checks"); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });
+        b.Entity<SolutionCheck>(e => { e.ToTable("solution_checks"); e.Property(x => x.Status).IsConcurrencyToken(); e.HasIndex(x => new { x.SolutionId, x.CreatedAt }); });
         b.Entity<FixUserSettings>(e => { e.ToTable("user_settings"); e.HasKey(x => x.UserId); });
         b.Entity<GitOperation>(e => { e.ToTable("git_operations"); e.HasIndex(x => x.ApprovalId).IsUnique(); e.Property(x => x.ResultUrl).HasMaxLength(2000); e.Property(x => x.Error).HasMaxLength(2000); });
         base.OnModelCreating(b);

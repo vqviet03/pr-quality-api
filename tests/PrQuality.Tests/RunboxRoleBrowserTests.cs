@@ -27,6 +27,12 @@ public sealed class RunboxRoleBrowserTests
               } else if (req.url === '/signin') {
                 res.writeHead(302, { Location: '/home', 'Set-Cookie': 'role=manager; Path=/; HttpOnly' });
                 res.end();
+              } else if (req.url === '/restricted') {
+                res.writeHead(302, { Location: '/login' });
+                res.end();
+              } else if (req.url === '/missing') {
+                res.writeHead(404);
+                res.end();
               } else if (req.headers.cookie === 'role=manager') {
                 res.setHeader('Content-Type', 'text/html; charset=utf-8');
                 res.end('<span id="role">Manager</span><button id="export">Export</button>');
@@ -42,6 +48,7 @@ public sealed class RunboxRoleBrowserTests
             var profile = new RuntimeConfig { StartCommand = "node server.js", ReadinessPath = "/login" };
             await runner.StartAppAsync(workspace, profile, (_, _) => { }, default);
             Assert.True(await runner.WaitReadyAsync(workspace, "/login", TimeSpan.FromSeconds(10), default));
+            Assert.False(await runner.WaitReadyAsync(workspace, "/missing", TimeSpan.FromMilliseconds(350), default));
             var role = new BrowserRole("/login", JsonSerializer.SerializeToElement(new object[]
             {
                 new { action = "fill", selector = "input", value = "fake-manager" },
@@ -57,6 +64,9 @@ public sealed class RunboxRoleBrowserTests
             Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "open" && step.TryGetProperty("frame", out _));
             Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "expectText" &&
                 step.TryGetProperty("box", out _) && step.TryGetProperty("frame", out _));
+            var hidden = JsonSerializer.SerializeToElement(new[] { new { action = "expectHidden", selector = "#export" } });
+            var redirected = await runner.BrowseAsync(workspace, new BrowserRequest("/restricted", [800, 600], hidden, false, role), default);
+            Assert.Equal("error", redirected.Result.GetProperty("status").GetString());
             var bad = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role with { VerifyText = "Viewer" }), default);
             Assert.Equal("error", bad.Result.GetProperty("status").GetString());
             Assert.Null(bad.Screenshot);

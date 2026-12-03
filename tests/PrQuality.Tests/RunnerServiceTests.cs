@@ -42,6 +42,27 @@ public sealed class RunnerServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Preserves_binary_and_executable_files_and_protects_capacity_endpoint()
+    {
+        using var http = new HttpClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync($"{_host.Url}/runner/v1/disk")).StatusCode);
+        using var runner = Client(_host.Token);
+        var files = new WorkspaceSnapshot
+        {
+            ["tool.sh"] = "#!/bin/sh\necho pass\n",
+            BinaryFiles = new() { ["asset.bin"] = [0, 255, 128, 13, 10] },
+            ExecutableFiles = ["tool.sh"],
+        };
+        await runner.PrepareAsync("with-assets", files, default);
+        Assert.Equal(files.BinaryFiles["asset.bin"], await File.ReadAllBytesAsync(Path.Combine(_root, "with-assets", "asset.bin")));
+        if (OperatingSystem.IsLinux())
+            Assert.True(File.GetUnixFileMode(Path.Combine(_root, "with-assets", "tool.sh")).HasFlag(UnixFileMode.UserExecute));
+        var capacity = await runner.DiskCapacityAsync(default);
+        Assert.True(capacity.TotalBytes > 0);
+        Assert.InRange(capacity.AvailableBytes, 0, capacity.TotalBytes);
+    }
+
+    [Fact]
     public async Task Refuses_everything_when_no_caller_is_configured()
     {
         await using var bare = RunnerHost.Start(_root + "-bare", new() { ["Runner:Service:Token"] = "" });

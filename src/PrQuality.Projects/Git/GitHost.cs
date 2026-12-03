@@ -23,7 +23,10 @@ public sealed record GitPullInfo(int Number, string Title, string Body, string A
 
 public sealed record GitChangedFile(string Path, string Status, int Additions, int Deletions, string? Patch, string? PreviousPath = null);
 /// <summary>A file in a commit's tree. <see cref="Sha"/> identifies the content: same sha, same bytes.</summary>
-public sealed record GitTreeEntry(string Path, string Sha, long Size);
+public sealed record GitTreeEntry(string Path, string Sha, long Size)
+{
+    public bool Executable { get; init; }
+}
 public sealed record GitCheckRun(string Name, string Status, string? Conclusion, string? DetailsUrl, string? ConfigHash, DateTimeOffset? CompletedAt, string? Summary, string? HeadSha = null);
 public sealed record GitInlineComment(string Path, int Line, string Body);
 public sealed record GitPostedComment(string Id, string Url, string? Path, int? Line, string? Body = null);
@@ -59,7 +62,7 @@ public interface IGitHost
     Task<GitBranchPolicy> GetBranchPolicyAsync(GitServer server, GitRepoRef repo, string branch, CancellationToken ct);
     Task<GitWriteResult> CommitAsync(GitServer server, GitRepoRef repo, string branch, string expectedHeadSha, IReadOnlyList<FileChange> changes, string message, bool amend, CancellationToken ct);
     Task<GitWriteResult?> FindPullByHeadAsync(GitServer server, GitRepoRef repo, string headBranch, CancellationToken ct);
-    Task<GitWriteResult> CreateDraftPullAsync(GitServer server, GitRepoRef repo, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct);
+    Task<GitWriteResult> CreateDraftPullAsync(GitServer server, GitRepoRef repo, string baseBranch, string baseSha, string newBranch, IReadOnlyList<FileChange> changes, string title, string body, CancellationToken ct, string? commitMessage = null);
     Task<bool> EnsureWebhookAsync(GitServer server, GitRepoRef repo, string callbackUrl, string secret, CancellationToken ct);
     /// <summary>Points the repository's webhook at <paramref name="callbackUrl"/> with <paramref name="secret"/>: updates the existing one
     /// (same URL) or creates it. Returns "updated" or "created". Needs admin rights on the repository.</summary>

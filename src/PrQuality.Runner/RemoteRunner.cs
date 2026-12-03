@@ -123,8 +123,20 @@ public sealed class RemoteRunner : IRunner, IDisposable
     private sealed record FilesReply<T>(Dictionary<string, T> Files);
     private sealed record ReadyReply(bool Ready);
 
-    public Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct) =>
-        CallAsync<bool>(HttpMethod.Post, W(ws), new { files }, ws, ct);
+    public async Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct)
+    {
+        var snapshot = files as WorkspaceSnapshot;
+        if (snapshot is not null && (snapshot.BinaryFiles.Count > 0 || snapshot.ExecutableFiles.Count > 0))
+        {
+            var capabilities = await CallAsync<System.Text.Json.Nodes.JsonObject>(HttpMethod.Get, "capabilities", null, "", ct);
+            if (capabilities["workspaceFileMetadata"]?.GetValue<bool>() != true)
+                throw new RunnerUnavailableException(HttpStatusCode.ServiceUnavailable, "Runner chưa hỗ trợ tập tin nhị phân hoặc quyền thực thi của workspace.");
+        }
+        await CallAsync<bool>(HttpMethod.Post, W(ws), new { files, binaryFiles = snapshot?.BinaryFiles, executableFiles = snapshot?.ExecutableFiles }, ws, ct);
+    }
+
+    public Task<RunnerDiskCapacity> DiskCapacityAsync(CancellationToken ct) =>
+        CallAsync<RunnerDiskCapacity>(HttpMethod.Get, "disk", null, "", ct);
 
     public Task WriteFilesAsync(string ws, IEnumerable<(string Path, string? Content)> files, CancellationToken ct) =>
         CallAsync<bool>(HttpMethod.Put, W(ws) + "/files", new { files = files.Select(f => new RunnerService.FileWrite(f.Path, f.Content)).ToList() }, ws, ct);
