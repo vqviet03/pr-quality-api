@@ -132,7 +132,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
             "use steps click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait with real selectors." + PrQuality.Projects.Code.RepoTools.Hint(toolCalls),
             $"Finding {f.Code}: {f.Title}\n{f.Summary}\n\nThe change (unified diff):\n{draft.PatchText}",
             new CheckerContext("plan", f.Title, changes, rc.DefaultRoute, rc.Routes, [], canRun), changes.Select(c => c.Path), ct,
-            options: new AgentCallOptions(await code.SummaryAsync(repo, ct), PrQuality.Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls));
+            options: new AgentCallOptions(await code.SummaryAsync(repo, ct), PrQuality.Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls, Activity: "plan_solution"));
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         var plan = AgentRunner.ParseJson<CheckPlan?>(res.Text, null) ?? new CheckPlan("", [], []);
         var impacts = plan.Impacts.Where(i => !string.IsNullOrWhiteSpace(i.Id)).DistinctBy(i => i.Id).Take(8)
@@ -277,7 +277,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
             string.Join("\n", impacts.Select(i => $"{i.Id} ({i.Kind}, {i.Target}): before={i.Before?.Status ?? "not run"}{(i.Before?.Error is { } be ? $" ({be})" : "")}, after={i.After?.Status ?? "not run"}{(i.After?.Error is { } ae ? $" ({ae})" : "")}")) +
             (check.EnvNote is { } note ? $"\nThe app could not be run: {note}" : ""),
             new CheckerContext("judge", f.Title, Json.Deserialize(draft.ChangesJson, new List<FileChange>()), rc.DefaultRoute, rc.Routes, impacts, check.EnvNote is null),
-            impacts.Select(i => i.Id), ct, options: new AgentCallOptions(Images: images));
+            impacts.Select(i => i.Id), ct, options: new AgentCallOptions(Images: images, Activity: "judge_solution"));
         var judged = AgentRunner.ParseJson<CheckJudgement?>(res.Text, null) ?? new CheckJudgement("", [], false);
         impacts = impacts.Select(i =>
         {

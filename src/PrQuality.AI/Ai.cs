@@ -186,7 +186,7 @@ public sealed record AgentTool(string Name, string Description, IReadOnlyDiction
 /// <summary>Extra options for one agent call: a cacheable prompt prefix and tools with a call limit.</summary>
 public sealed record AgentCallOptions(string? CachedPrefix = null, IReadOnlyList<AgentTool>? Tools = null,
     Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0, IReadOnlyList<ModelImage>? Images = null,
-    System.Text.Json.Nodes.JsonObject? OutputSchema = null);
+    System.Text.Json.Nodes.JsonObject? OutputSchema = null, string? Activity = null);
 public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
 {
     public int ToolCalls { get; init; }
@@ -456,33 +456,58 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
             };
             db.AgentRuns.Add(run);
             var seq = 0;
-            void Step(string kind, string name, string detail, long ms = 0) => db.AgentSteps.Add(new AgentStep
+            AgentStep Step(string kind, string name, string detail, long ms = 0)
             {
-                RunId = run.Id, Seq = ++seq, Kind = kind, Name = name, Detail = detail.Length > 2000 ? detail[..2000] : detail, DurationMs = ms, At = clock.UtcNow,
-            });
+                var step = new AgentStep
+                {
+                    RunId = run.Id, Seq = ++seq, Kind = kind, Name = name, Detail = detail.Length > 2000 ? detail[..2000] : detail,
+                    DurationMs = ms, At = clock.UtcNow,
+                };
+                db.AgentSteps.Add(step);
+                return step;
+            }
             Step("start", role.Name, $"{cfg.Name} · {model}" + (previous is null ? "" : $" (thay cho {previous})"));
+            Step("activity", options?.Activity ?? role.Name, "");
             await db.SaveChangesAsync(ct);
-            var impl = providers.First(p => p.Kind == cfg.Kind);
             var sw = Stopwatch.StartNew();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(role.Timeout);
             var streamed = false;
             try
             {
+                var impl = providers.First(p => p.Kind == cfg.Kind);
                 var request = new ModelRequest(role, model, system, user, context, role.MaxTokens)
                 {
                     CachedPrefix = options?.CachedPrefix, Tools = options?.Tools ?? [],
                     // Screenshots go only to a provider approved to receive them; the others judge from the text alone.
                     Images = Json.Deserialize(cfg.DataClassesJson, Array.Empty<string>()).Contains(DataClass.Screenshots) ? options?.Images ?? [] : [],
-                    // Each tool call is recorded as a step (what was read or searched, how long it took, the first line of the result).
+                    // Persist the tool name before it runs. Arguments and results can contain source, credentials or private data.
                     OnTool = options?.OnTool is { } onTool ? async (name, input, toolCt) =>
                     {
+                        var tool = Step("tool_running", name, "");
+                        await db.SaveChangesAsync(toolCt);
                         var started = Stopwatch.StartNew();
-                        var result = await onTool(name, input, toolCt);
-                        var arg = input.ValueKind == System.Text.Json.JsonValueKind.Object ? input.GetRawText() : "";
-                        Step("tool", name, (arg.Length > 300 ? arg[..300] + "…" : arg) + "\n→ " + result.Split('\n')[0], started.ElapsedMilliseconds);
-                        await db.SaveChangesAsync(CancellationToken.None);
-                        return result;
+                        try
+                        {
+                            var result = await onTool(name, input, toolCt);
+                            tool.Kind = result.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) ? "tool_error" : "tool";
+                            return result;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            tool.Kind = "tool_cancelled";
+                            throw;
+                        }
+                        catch
+                        {
+                            tool.Kind = "tool_error";
+                            throw;
+                        }
+                        finally
+                        {
+                            tool.DurationMs = started.ElapsedMilliseconds;
+                            await db.SaveChangesAsync(CancellationToken.None);
+                        }
                     } : null,
                     MaxToolCalls = Math.Min(options?.MaxToolCalls ?? 0, role.MaxToolCalls),
                     OutputSchema = options?.OutputSchema,
@@ -517,6 +542,14 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                 log.LogWarning("Provider {Provider} failed for {Role}: {Error}", cfg.Name, role.Name, ex.Message);
                 if (streamed) throw new TransientAiException($"Câu trả lời bị gián đoạn: {ex.Message}");
                 previous = cfg.Name;
+            }
+            catch (Exception ex)
+            {
+                run.Status = ex is OperationCanceledException ? "Cancelled" : "Failed";
+                run.DurationMs = sw.ElapsedMilliseconds;
+                Step(ex is OperationCanceledException ? "cancelled" : "error", role.Name, "", sw.ElapsedMilliseconds);
+                await db.SaveChangesAsync(CancellationToken.None);
+                throw;
             }
         }
         throw new TransientAiException($"Tất cả nhà cung cấp đủ điều kiện đều lỗi cho vai trò {role.Name}.");

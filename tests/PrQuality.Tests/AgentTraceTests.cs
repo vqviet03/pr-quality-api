@@ -27,6 +27,9 @@ public sealed class AgentTraceTests(ApiFactory f) : IClassFixture<ApiFactory>
         var trace = await owner.GetData($"/v1/agent-runs?subject=solution:{sol}");
         Assert.Contains(trace[0].GetProperty("steps").EnumerateArray(), s => s.GetProperty("kind").GetString() == "tool" && s.GetProperty("name").GetString() == "search_code");
 
+        Assert.All(trace[0].GetProperty("steps").EnumerateArray().Where(s => s.GetProperty("kind").GetString() == "tool"),
+            step => Assert.Equal("", step.GetProperty("detail").GetString()));
+
         // Someone without access to the repository sees nothing; bad subjects are refused.
         var outsider = await f.LoginAsync("khoa-le");
         Assert.Equal(0, (await outsider.GetData($"/v1/agent-runs?subject=review_run:{runId}")).GetArrayLength());
