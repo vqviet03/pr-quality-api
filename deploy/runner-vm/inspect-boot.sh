@@ -9,5 +9,5 @@ ZONE=${ZONE:-$REGION-b}
 
 gcloud compute instances get-serial-port-output "$NAME" --project "$PROJECT" --zone "$ZONE" --port 1 \
   | sed -n 's/^.*Metadata key("startup-script"), command("\/bin\/bash"): //p' \
-  | grep -Ei '^prq-runner: |^(docker: |Error response from daemon: |Error saving credentials: |failed to register layer: |failed to copy: |curl: \(|denied: |unauthorized: )' \
+  | grep -Ei '^prq-runner: |^(docker: |Docker runner pull failed: |Error response from daemon: |Error saving credentials: |failed to register layer: |failed to copy: |curl: \(|denied: |unauthorized: )' \
   | sed -E 's#(https?://[^[:space:]?]+)\?[^[:space:]]+#\1#g; s/[[:cntrl:]]//g' | tail -30

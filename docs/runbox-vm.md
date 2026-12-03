@@ -27,7 +27,7 @@ Every setting is a script in `deploy/runner-vm/`, so a new project or environmen
    - installs Docker once and adds the 2 GB swap;
    - blocks the metadata server for containers;
    - prunes old images, and clears the dependency caches when the disk is over 85% full;
-   - pulls the runner image named in metadata when it changed, and starts it on the private address.
+   - pulls the runner image named in metadata when it changed and starts it on the private address. If extraction runs out of space, it discards unused runner images and dependency caches, then retries the pull. If it still fails, provisioning expands the retained disk to 15 GB, then to at most 20 GB if needed.
    - starts the runner container with `SYS_ADMIN` and `NET_ADMIN` and `Runner__Sandbox=linux`, so each workspace gets its own network namespace. Repository code still runs as an unprivileged per-workspace uid without those capabilities. When the container options change (`RUN_CONFIG` in the script), the container is recreated; `provision.sh` stops a running VM when the script changed, so the next boot uses the new options. When the bootstrap changes, deployment boots the VM and verifies the release-specific serial readiness marker before installing the API. The probe verifies that a fresh network namespace can bring up loopback. The API waits briefly if the old container answers during boot and requires Linux isolation before preparing a workspace.
 
 Overrides for `provision.sh` (environment variables): `ZONE`, `PRQ_RUNNER_MACHINE` (default `e2-custom-2-4096`), `PRQ_RUNNER_DISK_GB` (default `10`), `PRQ_RUNNER_SPOT` (`false` for a standard VM). To turn the VM off, set `RUNNER_VM_ENABLED=false` together with `RUNNER_CLOUD_RUN=true` and deploy; with neither the deploy refuses to run, so the API is never left without a runner.
@@ -77,6 +77,8 @@ A repository administrator can put `runnerKind: "vm"` into the existing Runbox p
 A saved Playwright scenario can set `config.role` to a configured name. The review planner receives the configured names and can reference one in a generated test. Each scenario opens a fresh browser context, signs in and verifies the role before enabling trace capture. The browser only navigates the app under test. Tests can interact with forms, assert visibility and check that a downloadable file arrives. Seed and reset application data through repository mocks or a test-only database owned by the workspace.
 
 The solution-check agent can reuse these roles for its before/after runs. On a single managed VM, the second job waits in the queue. Replay frames start after role verification, and an incomplete runner execution stops the check without turning the setup issue into a code-fix instruction.
+
+Deploy verifies Linux network isolation on the VM before promoting a new runner image or bootstrap. To inspect a failed boot, dispatch **deploy** with `inspect_runner_boot`. To restore only the runner VM with an already-built image, dispatch it with `recover_runner_release` set to the existing release tag. This still verifies the VM's network isolation before reporting success.
 
 ## Staging acceptance
 

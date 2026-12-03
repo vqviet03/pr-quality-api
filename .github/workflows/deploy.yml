@@ -15,6 +15,9 @@ on:
         description: Inspect recent runner VM bootstrap errors without deploying or changing the VM
         type: boolean
         default: false
+      recover_runner_release:
+        description: Restore only the runner VM using an already-built release tag
+        type: string
 
 permissions:
   contents: read
@@ -25,9 +28,9 @@ concurrency:
 
 jobs:
   inspect-runner-boot:
-    if: inputs.inspect_runner_boot && vars.RUNNER_VM_ENABLED == 'true'
+    if: (inputs.inspect_runner_boot || inputs.recover_runner_release) && vars.RUNNER_VM_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 35
     permissions:
       contents: read
       id-token: write
@@ -42,10 +45,19 @@ jobs:
           service_account: ${{ vars.GCP_DEPLOY_SA }}
       - uses: google-github-actions/setup-gcloud@v2
       - name: Inspect runner boot errors
+        if: inputs.inspect_runner_boot
         run: bash deploy/runner-vm/inspect-boot.sh
+      - name: Recover runner VM
+        if: ${{ !inputs.inspect_runner_boot && inputs.recover_runner_release }}
+        env:
+          RELEASE: ${{ inputs.recover_runner_release }}
+        run: |
+          [[ "$RELEASE" =~ ^[0-9]{14}-[a-f0-9]{7}$ ]] || { echo 'Invalid runner release tag'; exit 1; }
+          PRQ_RUNNER_VERIFY_BOOT=1 IMAGE="$REGION-docker.pkg.dev/$PROJECT/prq/runner:$RELEASE" \
+            bash deploy/runner-vm/provision.sh "$RUNNER_TEMP/runner-vm.env"
 
   test:
-    if: ${{ !inputs.inspect_runner_boot }}
+    if: ${{ !inputs.inspect_runner_boot && !inputs.recover_runner_release }}
     uses: ./.github/workflows/ci.yml
 
   deploy:
