@@ -74,6 +74,8 @@ public static class SolutionCheckEndpoints
             {
                 e.RunId, e.Status, e.Error,
                 images = e.ArtifactIds.Where(arts.ContainsKey).Select(x => arts[x]).Where(x => x.Kind == "screenshot").Select(x => new { x.Id, x.Name, url = artifacts.SignedUrl(x, user.UserId) }),
+                // Non-UI proof: the command's input and output, or the API exchange, with the same data on both sides.
+                output = e.ArtifactIds.Where(arts.ContainsKey).Select(x => arts[x]).Where(x => x.Kind is "http" or "log").Select(x => new { x.Kind, url = artifacts.SignedUrl(x, user.UserId) }).FirstOrDefault(),
             };
             // Replay: for each impact, the scenarios run on the fix (and the old code) step by step, with frames, where the cursor
             // acted, and the API exchange or terminal output, so people can follow what the agent did.
@@ -103,9 +105,9 @@ public static class SolutionCheckEndpoints
             {
                 check = new
                 {
-                    check.Id, Status = check.Status == "Passed" && !check.HasRuntimeEvidence ? "Unverified" : check.Status, check.Stage, check.Round, maxRounds = SolutionCheck.MaxRounds, check.DraftVersion, check.Summary, check.EnvNote, check.BeforeRunId, check.AfterRunId,
+                    check.Id, Status = check.Status == "Passed" && !check.HasRuntimeEvidence ? "Unverified" : check.Status, check.Stage, check.Round, maxRounds = SolutionCheck.MaxRounds, check.ReproAttempts, maxReproAttempts = SolutionCheck.MaxReproAttempts, check.DraftVersion, check.Summary, check.EnvNote, check.BeforeRunId, check.AfterRunId,
                     check.CreatedAt, check.UpdatedAt, check.CompletedAt, approved = approver is null || !check.HasRuntimeEvidence ? null : new { name = approver, at = check.ApprovedAt, byTrust = check.ApprovedByTrust },
-                    impacts = impacts.Select(i => new { i.Id, i.Kind, i.Target, i.Why, i.Status, i.Note, before = Ev(i.Before), after = Ev(i.After), replay = Replay(i.Id) }),
+                    impacts = impacts.Select(i => new { i.Id, i.Kind, i.Target, i.Why, i.Status, i.Note, i.Reproduce, i.Data, i.Symptom, i.Expected, i.BeforeNote, i.AfterNote, before = Ev(i.Before), after = Ev(i.After), replay = Replay(i.Id) }),
                     log = Json.Deserialize(check.LogJson, new List<CheckLogEntry>()),
                     latent = check.LatentJson is null ? null : Json.Deserialize(check.LatentJson, new LatentReview("", [])),
                 },
