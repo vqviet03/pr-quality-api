@@ -88,7 +88,7 @@ public sealed class HybridRunner : BackgroundService, IRunner
                 ReleaseVm();
                 await RunnerNotice.SayAsync(ex.Message.Contains("RESOURCE_POOL_EXHAUSTED") || ex.Message.Contains("STOCKOUT")
                     ? "Google tạm hết máy Spot; phiên này chạy trên runner dự phòng."
-                    : "Máy chạy thử chưa sẵn sàng; phiên này chạy trên runner dự phòng.");
+                    : $"Máy chạy thử chưa sẵn sàng ({Reason(ex)}); phiên này chạy trên runner dự phòng.");
                 await cloud.PrepareAsync(ws, files, ct);
                 return;
             }
@@ -113,6 +113,13 @@ public sealed class HybridRunner : BackgroundService, IRunner
             ReleaseVm();
             throw;
         }
+    }
+
+    /// <summary>A short cause for the run log: the first line of the error, without secrets (Compute errors carry none).</summary>
+    internal static string Reason(Exception ex)
+    {
+        var text = (ex.InnerException is { } inner && ex.Message.Length < 40 ? $"{ex.Message} {inner.Message}" : ex.Message).Split('\n')[0].Trim();
+        return text.Length > 300 ? text[..300] + "…" : text;
     }
 
     private async Task StartVmAsync(CancellationToken ct)
