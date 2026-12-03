@@ -59,6 +59,7 @@ public sealed class Artifact
     public string Name { get; set; } = "";
     public string StorageKey { get; set; } = "";
     public string ContentType { get; set; } = "";
+    public string? VisualJson { get; set; }
     public long Size { get; set; }
     public string CommitSha { get; set; } = "";
     public string VersionLabel { get; set; } = "";

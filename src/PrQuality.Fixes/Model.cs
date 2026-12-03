@@ -177,7 +177,7 @@ public sealed class SolutionCheck
 /// </summary>
 public sealed record CheckImpact(string Id, string Kind, string Target, string Why, string Status = "pending", string? Note = null, CheckEvidence? Before = null, CheckEvidence? After = null,
     bool Reproduce = false, string? Data = null, string? Symptom = null, string? Expected = null, string? BeforeNote = null, string? AfterNote = null);
-public sealed record CheckEvidence(Guid RunId, string Status, List<Guid> ArtifactIds, string? Error);
+public sealed record CheckEvidence(Guid RunId, string Status, List<Guid> ArtifactIds, string? Error, List<PrQuality.Execution.VisualEvidence>? Visual = null);
 public sealed record CheckLogEntry(DateTimeOffset At, string Kind, string Text, string? Caption = null);
 
 /// <summary>A user's own settings for solutions: TrustAi lets the agent go on without stopping at each step until the final confirmation.</summary>

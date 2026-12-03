@@ -148,12 +148,12 @@ public sealed record PlannerAnswer(List<PlanAnswer> Plan, List<GeneratedAnswer> 
 }
 public sealed record PlanAnswer(string Code, List<string> ScenarioIds, string? Note);
 public sealed record GeneratedAnswer(string Code, string Name, [property: AllowedValues("playwright", "http", "command")] string Kind, string? Route, List<int>? Viewport, string? Role,
-    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks)
+    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks, string? ReadySelector = null, string? VisualPurpose = null)
 {
     public GeneratedTest ToTest() => new(Code, Name.Trim(), Kind, Route, Viewport?.ToArray(),
         Steps.Count == 0 ? null : System.Text.Json.JsonSerializer.SerializeToElement(Steps.Select(s => s.ToObject()).ToList(), PrQuality.Shared.Json.Options),
         Method, Path, string.IsNullOrWhiteSpace(Body) ? null : System.Text.Json.JsonDocument.Parse(Body).RootElement.Clone(), ExpectStatus, Command, Stdin, ExpectOutput,
-        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role);
+        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role, ReadySelector, VisualPurpose);
 }
 public sealed record StepAnswer([property: AllowedValues("click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait")] string Action,
     string? Selector, string? Value, string? Text, string? Pattern, string? Level, int? Ms, string Name)
@@ -186,7 +186,7 @@ public sealed class PlannerRules
     public const string Format =
         " Rules for the answer: plan: exactly one entry per criterion code listed; scenarioIds only from the listed scenarios (else []); note: what is missing when no scenario and no test covers it, else null. " +
         "generated: tests you write (or []); each test: code (a listed criterion or finding code, or PAGE for a screenshot only), name, kind playwright|http|command, and only the fields of its kind (others null): " +
-        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), steps (action, selector for click|fill|select|expectHidden|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
+        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), readySelector (a CSS selector for visible loaded content at the end, or null), visualPurpose (what issue, criterion or change the screenshot should demonstrate), steps (action, selector for click|fill|select|expectHidden|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
         "http: method GET|POST|PUT|PATCH|DELETE, path (app path), body (a JSON text or null), expectStatus 100-599; command: command (one line), stdin or null, expectOutput or null. " +
         "mocks: [{mockId, scenario}] only from the listed mocks, else [].";
 

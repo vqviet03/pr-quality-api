@@ -47,7 +47,7 @@ public sealed record PlannerContext(List<(string Code, string Text, string Statu
 public sealed record PlanItem(string Code, List<Guid> ScenarioIds, string? Note);
 /// <summary>A test the planner wrote for a criterion no configured scenario covers.</summary>
 public sealed record GeneratedTest(string Code, string Name, string Kind, string? Route, int[]? Viewport, System.Text.Json.JsonElement? Steps, string? Method, string? Path,
-    System.Text.Json.JsonElement? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, Dictionary<string, string>? Mocks, string? Role = null);
+    System.Text.Json.JsonElement? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, Dictionary<string, string>? Mocks, string? Role = null, string? ReadySelector = null, string? VisualPurpose = null);
 public sealed record PlannerOutput(List<PlanItem> Plan)
 {
     public List<GeneratedTest> Generated { get; init; } = [];

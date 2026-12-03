@@ -135,7 +135,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
                 {
                     "env" => await EnvAsync(check, repo, draft, ctx, ct),
                     "plan" => await PlanAsync(check, s, f, repo, draft, ct),
-                    "run" => await RunAsync(check, s, repo, pr, draft, ctx, ct),
+                    "run" => await RunAsync(check, s, f, repo, pr, draft, ctx, ct),
                     "judge" => await JudgeAsync(check, s, f, repo, ct),
                     "fix" => await FixAsync(check, s, f, repo, pr, ct),
                     _ => (JobOutcome?)new JobOutcome.Done(new { check.Status }),
@@ -199,7 +199,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
             "(screens, API endpoints, terminal commands, other logic that calls the changed code): impacts, 1 to 8, ids I1, I2…, kind ui|api|command|logic, target (the screen route, endpoint, command or function), why. " +
             "Then write one test for each part that can be run" +
             (canRun ? $" on the runner: start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, test roles [{string.Join(", ", rc.BrowserRoles.Keys)}]" : " (the app cannot be run now: tests is [], judge from the code)") + ". " +
-            "Only test what the change can affect; each test's code is the id of the impact it checks. Use role only when the scenario requires a configured test account. A playwright test always takes a screenshot. " +
+            "Only test what the change can affect; each test's code is the id of the impact it checks. Use role only when the scenario requires a configured test account. For visual evidence, name the expected loaded state and how it relates to this finding. " +
             "Reproduce the original problem: mark with reproduce=true the impact where it shows, and give data (the input, mock scenario or state that triggers it), symptom (what the old code does wrong with it) " +
             "and expected (what the fixed code does). Its tests run on the old code and on the fix with the same data: they must FAIL on the old code (the problem shows) and PASS on the fix. " +
             "Make the failure visible: for a screen, use the mock scenario with the triggering data and assert the correct text, state or element (expectText, expectHidden, expectVisibleInViewport); " +
@@ -235,14 +235,18 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
     }
 
     /// <summary>Runs the tests on the old code (once) and on the solution; waits for both runs.</summary>
-    private async Task<JobOutcome?> RunAsync(SolutionCheck check, Solution s, Repository repo, PullRequest pr, Draft draft, JobContext ctx, CancellationToken ct)
+    private async Task<JobOutcome?> RunAsync(SolutionCheck check, Solution s, Finding finding, Repository repo, PullRequest pr, Draft draft, JobContext ctx, CancellationToken ct)
     {
         if (check.AfterRunId is null)
         {
             var rc = await verification.RuntimeAsync(repo, ct);
             var tests = Json.Deserialize(check.TestsJson, new List<GeneratedTest>());
-            var codes = Json.Deserialize(check.ImpactsJson, new List<CheckImpact>()).Select(i => i.Id).ToHashSet();
-            var generated = GeneratedTests.Clean(tests, codes, rc);
+            var targets = Json.Deserialize(check.ImpactsJson, new List<CheckImpact>()).ToDictionary(i => i.Id, StringComparer.Ordinal);
+            var generated = GeneratedTests.Clean(tests, targets.Keys.ToHashSet(), rc).Select(g =>
+            {
+                var impact = targets[g.Code];
+                return g with { VisualPurpose = $"{finding.Code} · {finding.Title} · {impact.Id}: {impact.Target}. {impact.Why}. {g.VisualPurpose}" };
+            }).ToList();
             // The repository's required scenarios run too, so this check also counts as the required verification of the draft.
             var required = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == repo.Id && x.Enabled && x.Required).Select(x => x.Id).ToListAsync(ct);
             if (required.Count + generated.Count == 0) { check.Stage = "judge"; return null; }
@@ -315,7 +319,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
                 return new CheckEvidence(run.Id, "error", [], "Thiếu kết quả của kịch bản.");
             var failed = results.FirstOrDefault(r => r.Status != "passed");
             return new CheckEvidence(run.Id, failed is null ? "passed" : failed.Status, results.SelectMany(r => r.EvidenceIds).ToList(),
-                failed?.Steps.FirstOrDefault(x => x.Status != "passed")?.Error);
+                failed?.Steps.FirstOrDefault(x => x.Status != "passed")?.Error, results.Select(r => r.Visual).OfType<VisualEvidence>().ToList());
         }
         impacts = impacts.Select(i => i with { Before = Evidence(before, baselineResults, i.Id), After = Evidence(after, draftResults, i.Id) }).ToList();
         // The repository's required scenarios: one that passed on the old code and fails on the fix is a regression.
@@ -338,18 +342,21 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
 
         // Screenshots of changed screens (before and after), when the provider may receive them.
         var images = new List<ModelImage>();
+        var visualNotes = new List<string>();
         foreach (var i in impacts.Where(i => i.Kind == "ui"))
             foreach (var (side, ev) in new[] { ("trước", i.Before), ("sau", i.After) })
                 foreach (var id in (ev?.ArtifactIds ?? []).Take(2))
                 {
                     if (images.Count >= 6) break;
                     var art = await execution.Artifacts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.Kind == "screenshot", ct);
-                    if (art is null || art.Size > 1_500_000 || await store.OpenAsync(art.StorageKey, ct) is not { } file) continue;
+                    if (art is null || Json.Deserialize<VisualEvidence?>(art.VisualJson, null) is not { Candidate: not null } visual) continue;
+                    visualNotes.Add($"{i.Id} · {side}: {visual.Caption} {string.Join(" / ", visual.Issues)}");
+                    if (art.Size > 1_500_000 || await store.OpenAsync(art.StorageKey, ct) is not { } file) continue;
                     using var ms = new MemoryStream();
                     await file.Content.CopyToAsync(ms, ct);
                     images.Add(new ModelImage(art.ContentType.StartsWith("image/") ? art.ContentType : "image/png", ms.ToArray(), $"{i.Id} · {side} khi sửa · {art.Name}"));
                 }
-        if (images.Count > 0) Step(check, "look", $"Xem {images.Count} ảnh chụp màn hình trước và sau khi sửa.", "Tôi xem ảnh chụp màn hình trước và sau khi sửa.");
+        if (visualNotes.Count > 0) Step(check, "look", string.Join("\n", visualNotes), "Tôi đối chiếu kết quả kiểm tra ảnh của code cũ và bản sửa.");
         var draft = await db.Drafts.AsNoTracking().FirstAsync(x => x.SolutionId == s.Id && x.Version == check.DraftVersion, ct);
         var rc = await verification.RuntimeAsync(repo, ct);
         var judgedAnswer = await agents.RunStructuredAsync<CheckJudgement>(repo.OrgId, repo.Id, AgentRole.SolutionChecker,
@@ -360,6 +367,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
             "concrete values, messages or what is on screen), a 1-3 sentence summary, and findingFixed (true when the original problem is gone).",
             $"Finding {f.Code}: {f.Title}\n{f.Summary}\n\nThe change:\n{draft.PatchText}\n\nImpacts and test results:\n" +
             string.Join("\n", impacts.Select(i => $"{i.Id} ({i.Kind}, {i.Target}{(i.Reproduce ? $"; reproduces the problem with {i.Data}: old code should show {i.Symptom}, fix should show {i.Expected}" : "; guard")}): before={i.Before?.Status ?? "not run"}{(i.Before?.Error is { } be ? $" ({be})" : "")}, after={i.After?.Status ?? "not run"}{(i.After?.Error is { } ae ? $" ({ae})" : "")}")) +
+            (visualNotes.Count > 0 ? "\nKết quả kiểm tra ảnh:\n" + string.Join("\n", visualNotes) : "\nChưa có ảnh đã kiểm tra. Chỉ kết luận từ bằng chứng thực tế hiện có.") +
             (check.EnvNote is { } note ? $"\nThe app could not be run: {note}" : ""),
             new CheckerContext("judge", f.Title, Json.Deserialize(draft.ChangesJson, new List<FileChange>()), rc.DefaultRoute, rc.Routes, impacts, check.EnvNote is null),
             impacts.Select(i => i.Id), ct, new AgentCallOptions(Images: images, Activity: "judge_solution"), a => CheckRules.Judge(a, impacts.Select(i => i.Id).ToList()));
