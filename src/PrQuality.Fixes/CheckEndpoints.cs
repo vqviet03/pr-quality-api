@@ -72,8 +72,8 @@ public static class SolutionCheckEndpoints
             var arts = await execution.Artifacts.AsNoTracking().Where(x => ids.Contains(x.Id) && x.DeletedAt == null).ToDictionaryAsync(x => x.Id);
             object Ev(CheckEvidence? e) => e is null ? null! : new
             {
-                e.RunId, e.Status, e.Error,
-                images = e.ArtifactIds.Where(arts.ContainsKey).Select(x => arts[x]).Where(x => x.Kind == "screenshot").Select(x => new { x.Id, x.Name, url = artifacts.SignedUrl(x, user.UserId) }),
+                e.RunId, e.Status, e.Error, e.Visual,
+                images = e.ArtifactIds.Where(arts.ContainsKey).Select(x => arts[x]).Where(x => x.Kind == "screenshot").Select(x => new { x.Id, x.Name, visual = Json.Deserialize<VisualEvidence?>(x.VisualJson, null), url = artifacts.SignedUrl(x, user.UserId) }),
                 // Non-UI proof: the command's input and output, or the API exchange, with the same data on both sides.
                 output = e.ArtifactIds.Where(arts.ContainsKey).Select(x => arts[x]).Where(x => x.Kind is "http" or "log").Select(x => new { x.Kind, url = artifacts.SignedUrl(x, user.UserId) }).FirstOrDefault(),
             };

@@ -413,7 +413,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
                 mocks = await JsonSerializer.DeserializeAsync<List<MockDef>>(mockData, RunnerService.Json, ct) ?? [];
         }
         var conf = new { socket = SocketPath(dir), route = req.Route, viewport = req.Viewport, steps = (object?)req.Steps ?? Array.Empty<object>(), outDir, trace = req.Trace, role = req.Role,
-            capture = req.Capture, mocks, mockOrigin = $"http://127.0.0.1:{MockPort(id)}" };
+            capture = req.Capture, evidence = req.Evidence, mocks, mockOrigin = $"http://127.0.0.1:{MockPort(id)}" };
         var confPath = Path.Combine(prq, $"scenario-{Guid.NewGuid():N}.json");
         await File.WriteAllTextAsync(confPath, JsonSerializer.Serialize(conf, RunnerService.Json), ct);
         try
@@ -421,9 +421,15 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             var output = await RunNodeAsync(confPath, ct);
             var line = output.Split('\n').LastOrDefault(l => l.StartsWith("PRQ_RESULT ")) ?? "PRQ_RESULT {\"status\":\"error\",\"steps\":[{\"name\":\"runner\",\"status\":\"error\",\"error\":\"no result\"}],\"console\":[]}";
             var result = JsonDocument.Parse(line["PRQ_RESULT ".Length..]).RootElement.Clone();
-            var shot = result.TryGetProperty("screenshot", out var s) && s.GetString() is { } sp && File.Exists(sp) ? await File.ReadAllBytesAsync(sp, ct) : null;
+            async Task<byte[]?> ReadScreenshot(string file)
+            {
+                var source = new FileInfo(Path.Combine(outDir, file));
+                return source.Exists && source.Length is > 0 and <= 1_500_000 ? await File.ReadAllBytesAsync(source.FullName, ct) : null;
+            }
+            var shot = await ReadScreenshot("screenshot.png");
+            var later = await ReadScreenshot("screenshot-later.png");
             var trace = result.TryGetProperty("trace", out var t) && t.ValueKind == JsonValueKind.String && t.GetString() is { } tp && File.Exists(tp) ? await File.ReadAllBytesAsync(tp, ct) : null;
-            return new BrowserResult(result, shot, trace);
+            return new BrowserResult(result, shot, trace, later);
         }
         finally
         {
@@ -439,8 +445,14 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var outTask = p.StandardOutput.ReadToEndAsync(ct);
         _ = p.StandardError.ReadToEndAsync(ct);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(90));
-        try { await p.WaitForExitAsync(timeout.Token); } catch (OperationCanceledException) { p.Kill(true); throw; }
+        timeout.CancelAfter(TimeSpan.FromMinutes(4));
+        try { await p.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException)
+        {
+            if (!p.HasExited) p.Kill(true);
+            if (!ct.IsCancellationRequested) throw new TimeoutException("Trình duyệt đã dùng hết thời gian kiểm thử.");
+            throw;
+        }
         return await outTask;
     }
 

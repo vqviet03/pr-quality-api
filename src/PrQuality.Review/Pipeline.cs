@@ -144,7 +144,7 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
             {
                 var result = results.FirstOrDefault(r => r.ScenarioId == g.Id);
                 if (result is null) continue;
-                if (g.Code == GeneratedTests.Page) { screens.Add(new ReviewScreen(g.Name.Replace("[AI] ", ""), result.Status, result.EvidenceIds)); continue; }
+                if (g.Code == GeneratedTests.Page) { screens.Add(new ReviewScreen(g.Name.Replace("[AI] ", ""), result.Status, result.EvidenceIds, result.Visual)); continue; }
                 if (findings.FirstOrDefault(f => f.Code == g.Code) is not { } f) continue;
                 var label = result.Status switch { "failed" => "Tái hiện khi chạy app", "passed" => "Chạy app không thấy lỗi", _ => "Không chạy được kịch bản" };
                 var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
@@ -157,7 +157,7 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
             {
                 var mine = generatedTests.Where(g => g.Code != GeneratedTests.Page).Select(g => results.FirstOrDefault(r => r.ScenarioId == g.Id)).Where(r => r is not null).ToList();
                 review.VerificationDetail = run.Status is "Succeeded" or "Failed" || results.Count > 0
-                    ? $"Đã chạy thử trên dữ liệu mock: {mine.Count(r => r!.Status == "failed")} phát hiện tái hiện được, {mine.Count(r => r!.Status == "passed")} không thấy lỗi, {screens.Count} màn hình đã chụp."
+                    ? $"Đã chạy thử trên dữ liệu mock: {mine.Count(r => r!.Status == "failed")} phát hiện tái hiện được, {mine.Count(r => r!.Status == "passed")} không thấy lỗi, {screens.Count(sc => sc.Visual?.Candidate is not null)} màn hình có ảnh đã kiểm tra."
                     : $"Chạy thử không xong ({run.Status}).";
                 review.Verifying = false;
             }
@@ -716,7 +716,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             ? $"\nThe project runs on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, viewports {Json.Serialize(rc.Viewports)}, " +
               $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}.\n" +
               "For each unverified criterion no scenario covers, write at most one test in generated:[{code,name,kind,...}] (6 tests at most):\n" +
-              $"- kind playwright (screens): route, viewport [w,h], optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}], steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — a screenshot is always taken;\n" +
+              $"- kind playwright (screens): route, viewport [w,h], optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}], steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — include a loaded-content selector for evidence;\n" +
               "- kind http (API): method, path, body (JSON), expectStatus;\n" +
               "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
               "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." +
@@ -746,6 +746,12 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
                 .Where(id => scenarios.Any(s => s.Id == id)).Distinct().ToList(), group.First().Note)).ToList();
         // The agent's own tests, checked before anything runs.
         var generated = generate ? GeneratedTests.Clean(output.Generated ?? [], codes.Concat(toReproduce.Select(f => f.Code)).Append(GeneratedTests.Page).ToHashSet(), rc) : [];
+        var visualTargets = reqs.Select(r => (r.Code, Purpose: r.Text))
+            .Concat(toReproduce.Select(f => (f.Code, Purpose: $"{f.Title}: {f.Summary}")))
+            .ToDictionary(x => x.Code, x => x.Purpose);
+        generated = generated.Select(g => visualTargets.TryGetValue(g.Code, out var purpose)
+            ? g with { VisualPurpose = $"{g.Code} · {purpose} · {g.VisualPurpose}".TrimEnd(' ', '·') }
+            : g).ToList();
         // Tests for criteria join the plan; tests for findings and screenshots are read back from the run itself.
         foreach (var g in generated.Where(g => reqs.Any(r => r.Code == g.Code)))
         {
@@ -898,6 +904,7 @@ public static class GeneratedTests
                 {
                     route, viewport = t.Viewport is [var w, var h] && w is >= 240 and <= 2560 && h is >= 240 and <= 2560 ? t.Viewport : [1280, 800],
                     steps = Steps(t.Steps), role = t.Role,
+                    readySelector = t.ReadySelector is { Length: > 0 and <= 240 } selector ? selector : null,
                 }),
                 "http" when Methods.Contains((t.Method ?? "").ToUpperInvariant()) && Route(t.Path) is { } path => Json.Serialize(new
                 {
@@ -912,7 +919,7 @@ public static class GeneratedTests
             };
             if (config is null) continue;
             var label = t.Kind == "playwright" && t.Role is { } role ? $"{name} · {role}" : name;
-            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks));
+            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks, t.VisualPurpose is { Length: > 0 } purpose ? purpose[..Math.Min(400, purpose.Length)] : null));
         }
         return list;
     }

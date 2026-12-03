@@ -12,7 +12,7 @@ using PrQuality.Shared.Jobs;
 namespace PrQuality.Review;
 
 /// <summary>A screenshot set of one screen a review touched (desktop or phone), with the run's evidence ids.</summary>
-public sealed record ReviewScreen(string Name, string Status, List<Guid> EvidenceIds);
+public sealed record ReviewScreen(string Name, string Status, List<Guid> EvidenceIds, VisualEvidence? Visual = null);
 
 /// <summary>
 /// Running the project to check findings: the repository's Runbox environment (install, start, mocks) must exist. When it
@@ -48,8 +48,8 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
             "\nFindings to check by running the app on its mock data (write at most one test each, with code = the finding code, only for ones visible at runtime: " +
             "a screen, an API response or a program's output). The test checks the correct behaviour, so it fails while the problem is there:\n" +
             string.Join("\n", findings.Select(f => $"{f.Code} {f.FilePath}:{f.Line} {f.Title} — {f.Summary}"))) +
-        (pages ? "\nAlso write up to 3 tests with code PAGE, kind playwright and no steps, opening the screens this code affects (route; viewport [1280,800] or [390,844]), " +
-                 "so reviewers get screenshots. Write none if the project has no screens." : "");
+        (pages ? "\nAlso write up to 3 tests with code PAGE, kind playwright, opening the screens this code affects (route; viewport [1280,800] or [390,844]), " +
+                 "to verify visible changes. State what each screenshot should demonstrate and give a loaded-content selector; use steps only when necessary to reach that state. Write none if the project has no screens." : "");
 
     /// <summary>Open functional findings eligible for generated runtime checks. Security findings stay in the static review.</summary>
     public static List<Finding> Reproducible(IEnumerable<Finding> findings) =>
@@ -97,7 +97,7 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         var planned = await agents.RunStructuredAsync<PlannerAnswer>(repo.OrgId, repo.Id, AgentRole.VerificationPlanner,
             $"Write tests that run the project on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, " +
             $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}, roles [{string.Join(", ", rc.BrowserRoles.Keys)}]. " +
-            "There are no criteria: plan is []. A playwright test always takes a screenshot. Read the code first to use real selectors, routes and commands." +
+            "There are no criteria: plan is []. A playwright test can produce a verified screenshot when the target data is visible. Read the code first to use real selectors, routes and commands." +
             PlannerRules.Format + FindingVerification.Prompt(findings, true) + RepoTools.Hint(toolCalls),
             $"Repository {repo.FullName} at {run.HeadSha[..7]} ({entry.HeadBranch}).",
             new PlannerContext([], []) { Generate = true, DefaultRoute = rc.DefaultRoute, Findings = findings.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = true },
@@ -106,6 +106,9 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         var output = planned.Value.ToOutput();
         var generated = GeneratedTests.Clean(output.Generated, findings.Select(f => f.Code).Append(GeneratedTests.Page).ToHashSet(), rc);
+        generated = generated.Select(g => findings.FirstOrDefault(f => f.Code == g.Code) is { } finding
+            ? g with { VisualPurpose = $"{finding.Code} · {finding.Title}: {finding.Summary} · {g.VisualPurpose}".TrimEnd(' ', '·') }
+            : g).ToList();
         run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Concat(planned.RunIds));
         if (generated.Count == 0)
         {

@@ -370,7 +370,7 @@ public static class ReviewEndpoints
             return Ok(new
             {
                 headSha = pr.HeadSha, ci = checks,
-                screens = screens.Select(sc => new { sc.Name, sc.Status, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && x.Kind == "screenshot").Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
+                screens = screens.Select(sc => new { sc.Name, sc.Status, sc.Visual, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && x.Kind == "screenshot").Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
                 criteria = reqs.Select(r => new { r.Code, r.Text, r.Status, evidence = Json.Deserialize(r.EvidenceJson, new List<EvidenceRef>()), missing = r.Status is "unverified" or "needs_clarification" ? r.Rationale : null }),
                 runs = runs.Select(r => new { run = ExecutionEndpoints.RunDto(r), stale = r.HeadSha != pr.HeadSha, artifacts = arts.Where(x => x.RunId == r.Id).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
             });

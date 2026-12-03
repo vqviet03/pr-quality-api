@@ -49,3 +49,9 @@ Use staging-only values. Inputs are encrypted with the application's data-protec
 Shared verification uses mock data. If the saved profile has no mocks, Runbox Environment derives mocks from the commit under test. A project reader can inspect the mock definitions on the run. If the project needs real services, a user with runner and configuration permission can start a private retry of the same commit and scenarios. Private verification results stay with the requesting account and omit application output, screenshots and traces. Supplied values are reused only after that account explicitly selects configured mode. Use configured mode for commits you trust. Calls to a real service depend on runner networking and the service's controls.
 
 Startup tries a bounded number of repairs and can retry on a managed VM when configured and a resource failure is detected. A successful readiness probe shows that the app responds. Scenario results are recorded separately.
+
+## Visual evidence
+
+For a Playwright scenario, `readySelector` may point to visible loaded content once the scenario reaches its intended screen. The browser waits for stable content, relevant requests and loading indicators. `navigationTimeoutMs` and `dataTimeoutMs` default to 60 and 45 seconds, respectively. Either may be set between 5 and 120 seconds within the browser run budget.
+
+Each public screenshot is inspected by a provider authorized to receive screenshots. The inspector can choose a later capture from the same page without replaying the test actions. Only a usable image is stored as screenshot evidence, alongside the observed state, viewport, verification purpose and any visible issues. An incomplete or unverified capture is recorded as a result without an image. Private configured verification continues to return step results separately.

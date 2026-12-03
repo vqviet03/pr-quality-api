@@ -24,21 +24,30 @@ public sealed class RunDataIsolationTests(ApiFactory factory) : IClassFixture<Ap
                 if (req.url === '/health') { res.end('ready'); return; }
                 if (req.url === '/api/dependency') { res.writeHead(503).end(); return; }
                 res.setHeader('content-type', 'text/html');
-                res.end('<div id="shell"></div><script>fetch("/api/dependency").then(r=>r.json()).then(rows=>{const el=document.createElement("div");el.id="output";el.textContent=rows[0].title;document.querySelector("#shell").append(el)})</script>');
+                res.end('<div id="shell"></div><script>fetch("/api/dependency").then(r=>r.json()).then(rows=>{setTimeout(()=>{const el=document.createElement("div");el.id="output";el.textContent=rows[0].title;document.querySelector("#shell").append(el)},1250)})</script>');
             }).listen(process.env.PORT);
             """;
         commit.FilesJson = JsonSerializer.Serialize(files);
         await git.SaveChangesAsync();
         try
         {
-            var scenario = await ScenarioAsync(scope, "playwright", new { route = "/", steps = new[] { new { action = "expectText", selector = "#output", text = "Nhóm mẫu" } } });
+            var scenario = await ScenarioAsync(scope, "playwright", new { route = "/", readySelector = "#output", dataTimeoutMs = 5000, steps = Array.Empty<object>() });
             var opened = await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { scenario } })).Data();
             var id = opened.GetProperty("id").GetString();
             var reader = await factory.LoginAsync("an-pham");
             var done = await UntilAsync(owner, id, "Passed", "Error", "Failed");
             Assert.Equal("Passed", done.GetProperty("run").GetProperty("status").GetString());
             Assert.Contains((await reader.GetData($"/v1/runs/{id}")).GetProperty("mocks").EnumerateArray(), m => m.GetProperty("path").GetString() == "/api/dependency");
-            Assert.Contains(done.GetProperty("artifacts").EnumerateArray(), a => a.GetProperty("kind").GetString() == "screenshot");
+            var image = Assert.Single(done.GetProperty("artifacts").EnumerateArray(), a => a.GetProperty("kind").GetString() == "screenshot");
+            Assert.Equal("ready", image.GetProperty("visual").GetProperty("status").GetString());
+            Assert.Contains("Trial playwright", image.GetProperty("visual").GetProperty("purpose").GetString());
+            Assert.Contains("Trial playwright", image.GetProperty("visual").GetProperty("caption").GetString());
+
+            var incomplete = await ScenarioAsync(scope, "playwright", new { route = "/", readySelector = "#never-ready", dataTimeoutMs = 5000 });
+            var blocked = await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { incomplete } })).Data();
+            var checkedRun = await UntilAsync(owner, blocked.GetProperty("id").GetString(), "Passed", "Error", "Failed");
+            Assert.DoesNotContain(checkedRun.GetProperty("artifacts").EnumerateArray(), a => a.GetProperty("kind").GetString() == "screenshot");
+            Assert.Equal("unusable", checkedRun.GetProperty("run").GetProperty("results")[0].GetProperty("visual").GetProperty("status").GetString());
         }
         finally
         {

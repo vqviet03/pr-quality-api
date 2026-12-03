@@ -39,7 +39,8 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     /// results (screenshots too, when the provider may receive them) and says what still fails.
     /// </summary>
     public static readonly AgentRole SolutionChecker = new("solution_checker", "checker/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_logs", "view_screenshots"], 6000, 8, TimeSpan.FromMinutes(3));
-    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter, SolutionChecker];
+    public static readonly AgentRole VisualInspector = new("visual_inspector", "visual-inspector/v1", [DataClass.Screenshots, DataClass.PrText, DataClass.Logs], [], 1800, 0, TimeSpan.FromMinutes(1));
+    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter, SolutionChecker, VisualInspector];
 }
 
 public sealed class AiProvider

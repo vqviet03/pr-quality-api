@@ -103,7 +103,8 @@ public sealed class MockScenario
 public sealed record ExecResult(int ExitCode, bool TimedOut, string Stdout, string Stderr, long DurationMs);
 
 /// <summary>One browser check: open <see cref="Route"/> in the workspace's app at <see cref="Viewport"/> and run the steps.</summary>
-public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null, bool Capture = true, bool UseMocks = true);
+public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null, bool Capture = true, bool UseMocks = true, BrowserCaptureOptions? Evidence = null);
+public sealed record BrowserCaptureOptions(string? ReadySelector = null, int NavigationTimeoutMs = 60_000, int DataTimeoutMs = 45_000);
 
 /// <summary>Login steps for a test-only account, followed by an assertion that identifies its role.</summary>
 public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string VerifySelector, string VerifyText);
@@ -112,7 +113,7 @@ public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string Ve
 /// <see cref="Result"/> is the scenario script's result (status, steps, console). Screenshot and trace come back as bytes,
 /// so the caller (which owns artifact storage) never reads the runner's disk.
 /// </summary>
-public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[]? Trace);
+public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[]? Trace, byte[]? LaterScreenshot = null);
 
 /// <summary>
 /// Runner contract (v1). A workspace is addressed by the id given to <see cref="PrepareAsync"/>; the runner owns

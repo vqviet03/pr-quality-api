@@ -23,7 +23,7 @@ public sealed record StepBox(double X, double Y, double W, double H);
 /// body, expected status) or command (shell command, optional input and expected output). <see cref="Mocks"/> picks a mock
 /// scenario per mock id while it runs.
 /// </summary>
-public sealed record GeneratedScenario(Guid Id, string Code, string Name, string Kind, string? Command, string ConfigJson, Dictionary<string, string>? Mocks)
+public sealed record GeneratedScenario(Guid Id, string Code, string Name, string Kind, string? Command, string ConfigJson, Dictionary<string, string>? Mocks, string? VisualPurpose = null)
 {
     public CheckScenario ToScenario(Guid repoId) => new()
     {
@@ -34,6 +34,7 @@ public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, s
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public bool CredentialRejected { get; init; }
+    public VisualEvidence? Visual { get; init; }
 }
 
 /// <summary>Implemented by Review: maps run results to criteria, evidence and findings.</summary>
@@ -48,12 +49,12 @@ public sealed record DraftSeed(Guid SolutionId, string Label, int Version, Guid 
 
 public sealed class ArtifactService(ExecutionDbContext db, IArtifactStore store, LinkSigner signer, IClock clock)
 {
-    public async Task<Artifact> SaveAsync(Guid orgId, Guid repoId, Guid? runId, Guid? sessionId, string kind, string name, string contentType, Stream content, string sha, string version, int ttlDays, CancellationToken ct)
+    public async Task<Artifact> SaveAsync(Guid orgId, Guid repoId, Guid? runId, Guid? sessionId, string kind, string name, string contentType, Stream content, string sha, string version, int ttlDays, CancellationToken ct, VisualEvidence? visual = null)
     {
         var id = Guid.NewGuid();
         // The store may add its own prefix (e.g. which bucket holds the object): keep the key it returns.
         var key = await store.PutAsync($"{orgId}/{repoId}/{(runId ?? sessionId)}/{id}-{name}", content, contentType, ct);
-        var a = new Artifact { Id = id, OrgId = orgId, RepoId = repoId, RunId = runId, SessionId = sessionId, Kind = kind, Name = name, StorageKey = key, ContentType = contentType, Size = await store.SizeAsync(key, ct), CommitSha = sha, VersionLabel = version, CreatedAt = clock.UtcNow, ExpiresAt = clock.UtcNow.AddDays(ttlDays) };
+        var a = new Artifact { Id = id, OrgId = orgId, RepoId = repoId, RunId = runId, SessionId = sessionId, Kind = kind, Name = name, StorageKey = key, ContentType = contentType, VisualJson = visual is null ? null : Json.Serialize(visual), Size = await store.SizeAsync(key, ct), CommitSha = sha, VersionLabel = version, CreatedAt = clock.UtcNow, ExpiresAt = clock.UtcNow.AddDays(ttlDays) };
         db.Artifacts.Add(a);
         await db.SaveChangesAsync(ct);
         return a;
@@ -125,12 +126,12 @@ public sealed class WorkspaceBuilder(AccessDbContext access, IEnumerable<IGitHos
     }
 }
 
-public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, ILogger<ScenarioExecutor> log)
+public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, VisualEvidenceInspector inspector, ILogger<ScenarioExecutor> log)
 {
     public static bool NeedsApp(CheckScenario s) => s.Kind is "playwright" or "http";
 
     public async Task<ScenarioResult> ExecuteAsync(string ws, CheckScenario s, RuntimeConfig rc, Guid orgId, Guid repoId, Guid? runId, Guid? sessionId,
-        string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false)
+        string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null)
     {
         var sw = Stopwatch.StartNew();
         var evidence = new List<Guid>();
@@ -139,6 +140,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
         var cfg = Json.Deserialize(s.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
         string status;
         var credentialRejected = false;
+        VisualEvidence? visual = null;
         try
         {
             switch (s.Kind)
@@ -151,7 +153,12 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     if (cfg.TryGetValue("role", out var roleValue) && roleValue.GetString() is { Length: > 0 } roleName &&
                         !rc.BrowserRoles.TryGetValue(roleName, out role))
                         throw new InvalidOperationException($"Chưa cấu hình tài khoản thử nghiệm cho vai trò {roleName}.");
-                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime), ct);
+                    var capture = privateRuntime ? null : new BrowserCaptureOptions(
+                        cfg.TryGetValue("readySelector", out var ready) && ready.ValueKind == System.Text.Json.JsonValueKind.String ? ready.GetString() : null,
+                        Timeout("navigationTimeoutMs", 60_000), Timeout("dataTimeoutMs", 45_000));
+                    int Timeout(string name, int fallback) => cfg.TryGetValue(name, out var t) && t.ValueKind == System.Text.Json.JsonValueKind.Number && t.TryGetInt32(out var ms)
+                        ? Math.Clamp(ms, 5_000, 120_000) : fallback;
+                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime, Evidence: capture), ct);
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
                     var n = 0;
@@ -177,8 +184,20 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         await onLog("browser", level, text);
                     }
                     var label = $"{route} · {viewport[0]}×{viewport[1]}";
-                    if (!privateRuntime && browse.Screenshot is { } shot)
-                        evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "screenshot", $"{s.Name} · {label}.png", "image/png", new MemoryStream(shot), sha, version, 30, ct)).Id);
+                    if (!privateRuntime)
+                    {
+                        var purpose = Trim(visualPurpose ?? (tags.Length == 0 ? s.Name : $"{string.Join(", ", tags)} · {s.Name}"), 700);
+                        var inspection = await inspector.InspectAsync(orgId, repoId, browse, route, viewport, purpose, steps, ct);
+                        visual = inspection.Evidence;
+                        await onLog("system", visual.Status is "issues" or "unusable" or "unverified" ? "warn" : "info", visual.Caption);
+                        if (status == "passed" && tags.Contains("PAGE") && (inspection.Image is null || visual.Status == "issues"))
+                        {
+                            status = inspection.Image is null ? "error" : "failed";
+                            steps.Add(new StepResult("Kiểm tra ảnh", status, visual.Issues.Length == 0 ? visual.Caption : string.Join(" · ", visual.Issues)));
+                        }
+                        if (inspection.Image is { } shot)
+                            evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "screenshot", $"{s.Name} · {label}.png", "image/png", new MemoryStream(shot), sha, version, 30, ct, visual)).Id);
+                    }
                     if (!privateRuntime && browse.Trace is { } trace)
                         evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "trace", $"{s.Name} · trace.zip", "application/zip", new MemoryStream(trace), sha, version, 14, ct)).Id);
                     break;
@@ -233,7 +252,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
             steps.Add(new StepResult("runner", "error", error));
             await onLog("system", "error", $"{s.Name}: {error}");
         }
-        return new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags) { CredentialRejected = credentialRejected };
+        return new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags) { CredentialRejected = credentialRejected, Visual = visual };
     }
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
@@ -471,10 +490,11 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 ct.ThrowIfCancellationRequested();
                 await Log(run.Id, "system", "info", s.Name, $"Đang chạy kịch bản {s.Name}.", ct);
                 // A generated test may ask for other mock data: switch the mock scenarios (re-read per request) while it runs.
-                var mocks = generated.FirstOrDefault(g => g.Id == s.Id)?.Mocks;
+                var scenario = generated.FirstOrDefault(g => g.Id == s.Id);
+                var mocks = scenario?.Mocks;
                 if (mocks is { Count: > 0 } && rc.Mocks.Count > 0)
                     await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct);
-                var r = await exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun);
+                var r = await exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}");
                 if (r.CredentialRejected && trial?.AuthInputs is { Count: > 0 } stale)
                 {
                     await personalInputs.InvalidateAsync(personalScope, trial, stale, ct);

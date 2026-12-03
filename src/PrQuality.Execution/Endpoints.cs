@@ -30,6 +30,7 @@ public static class ExecutionEndpoints
     public static object ArtifactDto(Artifact a, ArtifactService svc, Guid userId) => new
     {
         a.Id, a.Kind, a.Name, a.ContentType, a.Size, a.CommitSha, a.VersionLabel, a.RunId, a.SessionId, a.CreatedAt, a.ExpiresAt,
+        visual = Json.Deserialize<VisualEvidence?>(a.VisualJson, null),
         expired = a.DeletedAt is not null, url = a.DeletedAt is null ? svc.SignedUrl(a, userId) : null,
     };
 
@@ -645,7 +646,8 @@ public static class RunboxTests
         var events = sp.GetRequiredService<RunboxEvents>();
         var exec = sp.GetRequiredService<ScenarioExecutor>();
         var s = await db.Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId);
-        if (!live.Sessions.TryGetValue(sessionId, out var st)) return;
+        if (s.DataMode == "configured" || !live.Sessions.TryGetValue(sessionId, out var st)) return;
+        using var subject = AgentSubject.Use($"runbox:{sessionId}");
         var scenarios = await projects.Scenarios.AsNoTracking().Where(x => x.RepoId == s.RepoId && x.Enabled && (x.Kind == "playwright" || x.Kind == "http")).ToListAsync();
         var runner = sp.GetRequiredService<IRunner>();
         foreach (var (f, content) in (await runner.ListFilesAsync(st.Workspace, "tests/runbox", ".scenario.json", 50, CancellationToken.None)).OrderBy(x => x.Key))
@@ -663,7 +665,7 @@ public static class RunboxTests
             await events.AppendAsync(sessionId, Channels.Activity, "scenario.started", new { name = sc.Name, kind = sc.Kind, status = "running" }, version);
             var r = await exec.ExecuteAsync(st.Workspace, sc, st.Config, s.OrgId, s.RepoId, null, sessionId, s.CommitSha, $"{s.SolutionLabel ?? s.CommitSha[..7]}·v{version}",
                 (src, lvl, text) => events.AppendAsync(sessionId, Channels.Env, "log", new { source = src, level = lvl, text, scenario = sc.Name }, version), CancellationToken.None);
-            await events.AppendAsync(sessionId, Channels.Activity, "scenario.finished", new { name = sc.Name, kind = sc.Kind, status = r.Status, steps = r.Steps, evidence = r.EvidenceIds, durationMs = r.DurationMs }, version);
+            await events.AppendAsync(sessionId, Channels.Activity, "scenario.finished", new { name = sc.Name, kind = sc.Kind, status = r.Status, steps = r.Steps, evidence = r.EvidenceIds, visual = r.Visual, durationMs = r.DurationMs }, version);
             foreach (var e in r.EvidenceIds) await events.AppendAsync(sessionId, Channels.Env, "artifact.created", new { artifactId = e, scenario = sc.Name }, version);
         }
         // Optional automatic resend of recent requests against the new version (write requests only when enabled and allowed).
@@ -690,8 +692,21 @@ public static class RunboxTests
         var events = sp.GetRequiredService<RunboxEvents>();
         var s = await db.Sessions.AsNoTracking().FirstAsync(x => x.Id == sessionId);
         if (!live.Sessions.TryGetValue(sessionId, out var st)) return;
+        if (s.DataMode == "configured") return;
+        using var subject = AgentSubject.Use($"runbox:{sessionId}");
+        await events.AppendAsync(sessionId, Channels.Env, "screenshot.preparing", new { caption = "Đang đợi giao diện lên dữ liệu và kiểm tra ảnh chụp." });
+        var requestRoute = route ?? "/";
         var sc = new CheckScenario { Id = Guid.NewGuid(), Name = "Ảnh chụp thủ công", Kind = "playwright", ConfigJson = Json.Serialize(new { route = route ?? "/", viewport = viewport ?? [1280, 800], steps = Array.Empty<object>() }) };
-        var r = await sp.GetRequiredService<ScenarioExecutor>().ExecuteAsync(st.Workspace, sc, st.Config, s.OrgId, s.RepoId, null, sessionId, s.CommitSha, $"v{s.WorkspaceVersion}", (_, _, _) => Task.CompletedTask, CancellationToken.None);
+        var r = await sp.GetRequiredService<ScenarioExecutor>().ExecuteAsync(st.Workspace, sc, st.Config, s.OrgId, s.RepoId, null, sessionId, s.CommitSha, $"v{s.WorkspaceVersion}", (_, _, _) => Task.CompletedTask, CancellationToken.None,
+            visualPurpose: s.SolutionLabel is { } label ? $"Giải pháp {label} · {requestRoute}" : $"Kiểm tra thủ công màn hình {requestRoute}");
+        var visual = r.Visual;
+        await events.AppendAsync(sessionId, Channels.Env, "screenshot.reviewed", new
+        {
+            status = visual?.Status ?? "unusable",
+            caption = visual?.Caption ?? r.Steps.LastOrDefault()?.Error ?? "Không chụp được ảnh.",
+            purpose = visual?.Purpose,
+            issues = visual?.Issues ?? [],
+        });
         foreach (var e in r.EvidenceIds) await events.AppendAsync(sessionId, Channels.Env, "artifact.created", new { artifactId = e, scenario = sc.Name });
     }
 }
@@ -737,6 +752,8 @@ public static class ExecutionRegistration
         s.AddScoped<ArtifactService>();
         s.AddScoped<WorkspaceBuilder>();
         s.AddScoped<ScenarioExecutor>();
+        s.AddScoped<VisualEvidenceInspector>();
+        s.AddScoped<IFixtureResponder, VisualEvidenceFixture>();
         s.AddScoped<RunService>();
         s.AddScoped<PersonalRuntimeInputs>();
         s.AddScoped<IJobHandler, RunVerifyHandler>();
