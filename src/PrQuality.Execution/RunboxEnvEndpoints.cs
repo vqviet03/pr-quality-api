@@ -23,6 +23,7 @@ public sealed class RunboxEnvFixture : IFixtureResponder
         EnvSetupContext c => Json.Serialize(Setup(c)),
         EnvDoctorContext c => Json.Serialize(Doctor(c)),
         EnvGuideContext c => Json.Serialize(new { targets = Guide(c) }),
+        FailureFacts c => Json.Serialize(Advise(c)),
         _ => "{}",
     };
 
@@ -70,8 +71,16 @@ public sealed class RunboxEnvFixture : IFixtureResponder
         if (log.Contains("Cannot find module") && c.Files.Keys.Any(k => k.EndsWith("package.json")) && c.Profile.StartCommand != "node server.js")
             return new { kind = "environment", summary = "Lệnh khởi động trỏ tới file không tồn tại", explanation = "package.json khai báo lệnh start là node server.js.",
                 patch = new { startCommand = "node server.js", listen = "socket" } };
+        if (c.Hints is { Count: > 0 } hints)
+            return new { kind = "environment", summary = hints[0].Reason, explanation = "Lệnh hiện tại thất bại; dùng cách sửa đã biết phù hợp với lỗi.", patch = hints[0].Patch };
         return new { kind = "unknown", summary = "Không xác định được nguyên nhân" };
     }
+
+    /// <summary>Errors that name the runner's setup stop; anything else is treated as passing and the person is asked.</summary>
+    private static object Advise(FailureFacts c) =>
+        System.Text.RegularExpressions.Regex.IsMatch(c.Error, "isolation|permission|forbidden|quota", RegexOptions.IgnoreCase)
+            ? new { cause = "configuration", action = "stop", summary = $"Máy chạy thử cấu hình sai: {c.Error.Split('\n')[0]}", explanation = "Thử lại không giúp được cho tới khi cấu hình được sửa.", waitSeconds = 0, adminAction = "Quản trị viên kiểm tra cấu hình máy chạy thử rồi deploy lại." }
+            : new { cause = "transient", action = "ask", summary = $"Máy chạy thử tạm thời lỗi: {c.Error.Split('\n')[0]}", explanation = "Thường là do mạng hoặc máy đang quá tải; thử lại sau ít phút có thể được.", waitSeconds = 5, adminAction = (string?)null };
 
     private static List<GuideTarget> Guide(EnvGuideContext c) =>
         c.Profile.Routes.Take(3).Select((route, i) => new GuideTarget

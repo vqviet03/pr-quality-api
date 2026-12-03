@@ -213,4 +213,7 @@ public interface IRunnerVmSettings
 
     /// <summary>How many workspaces the VM runs at once (1–4); null = use the configured default.</summary>
     Task<int?> MaxSessionsAsync(CancellationToken ct) => Task.FromResult<int?>(null);
+
+    /// <summary>How many times a failed step is tried again after the agent read the failure; null = use the configured default.</summary>
+    Task<int?> MaxRetriesAsync(CancellationToken ct) => Task.FromResult<int?>(null);
 }

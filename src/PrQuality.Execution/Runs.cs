@@ -39,6 +39,9 @@ public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, s
 /// <summary>Implemented by Review: maps run results to criteria, evidence and findings.</summary>
 public interface IRunCompletionListener { Task OnRunCompletedAsync(Run run, CancellationToken ct); }
 
+/// <summary>Told when a run stops on a failure of the runner and waits for a person's choice (wait and retry, retry now, stop).</summary>
+public interface IRunAttentionListener { Task OnRunNeedsDecisionAsync(Run run, RetryDecision decision, CancellationToken ct); }
+
 /// <summary>Implemented by Fixes: provides the draft changes a Runbox or verification run starts from.</summary>
 public interface IDraftSource
 {
@@ -298,10 +301,15 @@ public sealed class RunCheckpoint
     public RuntimeConfig? PreparedProfile { get; set; }
     public List<string> RequiredNames { get; set; } = [];
     public List<ScenarioResult> Done { get; set; } = [];
+    /// <summary>Failures of the runner so far (each read by the agent), and whether the one automatic retry of an agent's run was used.</summary>
+    public int Retries { get; set; }
+    public bool AutoRetried { get; set; }
+    public List<string> Failures { get; set; } = [];
 }
 
 public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxEnvRunner envRunner,
-    IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs, JobQueue jobs, RunboxEnvAgent envAgent, PersonalRuntimeInputs personalInputs, CurrentUserAccessor actor, RepoAuthorizer auth) : IJobHandler
+    IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs, JobQueue jobs, RunboxEnvAgent envAgent, PersonalRuntimeInputs personalInputs, CurrentUserAccessor actor, RepoAuthorizer auth,
+    RetryAdvisor advisor, IEnumerable<IRunAttentionListener> attention) : IJobHandler
 {
     public string Kind => "run.verify";
 
@@ -337,6 +345,26 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 await personalInputs.EstablishOwnerAsync(personalScope, actor, ct);
                 await auth.RequireAsync(run.RepoId, RepoAction.Operate, ct);
                 await auth.RequireAsync(run.RepoId, RepoAction.Configure, ct);
+            }
+            if (run.Status == "WaitingDecision" && Json.Deserialize<RetryDecision?>(run.DecisionJson, null) is { } pending)
+            {
+                if (pending.Choice is null)
+                {
+                    if (clock.UtcNow < pending.ExpiresAt)
+                        return new JobOutcome.WaitUntil(Min(clock.UtcNow.AddSeconds(10), pending.ExpiresAt), "waiting_decision");
+                    return await StopAsync(run, cp, privateRun, $"Không ai chọn hướng tiếp theo trong {Math.Round(advisor.DecisionTimeout.TotalMinutes)} phút nên lượt chạy đã dừng. Lỗi: {pending.Summary}");
+                }
+                if (pending.Choice == RetryDecision.Stop)
+                    return await StopAsync(run, cp, privateRun, $"Đã dừng theo lựa chọn của bạn. Lỗi: {pending.Summary}");
+                run.DecisionJson = null; run.Error = null; run.Status = "Queued";
+                await db.SaveChangesAsync(ct);
+                var max = await advisor.MaxRetriesAsync(ct);
+                if (pending.Choice == RetryDecision.WaitRetry)
+                {
+                    await Log(run.Id, "system", "info", "", $"Đã chọn: chờ {RetryAdvisor.Describe(pending.WaitSeconds)} rồi thử lại (lần {cp.Retries + 1}/{max + 1}).", ct);
+                    return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(pending.WaitSeconds), "retry_after_decision");
+                }
+                await Log(run.Id, "system", "info", "", $"Đã chọn: thử lại ngay (lần {cp.Retries + 1}/{max + 1}).", ct);
             }
             if (trial is not null && run.Status == "WaitingInput")
             {
@@ -432,7 +460,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 var boot = await envRunner.RunAsync(repo, ws, rc, files, null,
                     (type, payload) => Log(run.Id, "system", "info", type, Json.Serialize(payload), CancellationToken.None),
                     (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None),
-                    maxRepairs: 2, ct, sessionDraft: true, trial: trial, allowSharedSecrets: false);
+                    maxRepairs: await advisor.MaxRetriesAsync(ct), ct, sessionDraft: true, trial: trial, allowSharedSecrets: false);
                 if (!boot.Ok && boot.Diagnosis?.MissingVariables is { Count: > 0 } missing)
                 {
                     if (trial is not null)
@@ -457,6 +485,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                         throw AppException.Conflict("run_needs_data", "Thiếu dữ liệu chạy thử. Hãy chạy bằng cấu hình cá nhân hoặc cập nhật mock của dự án.");
                     }
                 }
+                if (!boot.Ok && boot.Diagnosis?.Kind == "infrastructure")
+                    throw new RunboxBootFailed(boot.Diagnosis.Summary, true, boot.Last.Step, privateRun ? null : boot.Last.LogTail);
                 if (!boot.Ok) throw new InvalidOperationException(boot.Diagnosis?.Summary ?? boot.Last.Message);
                 rc = boot.Config;
             }
@@ -534,18 +564,57 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             }
             throw;
         }
+        catch (Exception ex) when (RetryAdvisor.IsTransient(ex) && !ct.IsCancellationRequested)
+        {
+            // The runner or the machine failed: nothing is retried blindly. The agent reads the failure; an agent's own run
+            // waits and tries once more by itself, then (like a person's run) waits for a person's choice.
+            log.LogWarning("Run {Id}: runner failure {Type}", run.Id, ex.GetType().Name);
+            var max = await advisor.MaxRetriesAsync(CancellationToken.None);
+            var reason = RetryAdvisor.Reason(ex);
+            if (trial is not null) reason = trial.Redact(reason);
+            var boot = ex as RunboxBootFailed;
+            cp.Retries++;
+            var facts = new FailureFacts(boot is null ? "runner" : "boot", reason, boot?.Step, boot?.LogTail, cp.Retries, max, cp.Failures.ToList(), runner.Id);
+            await Log(run.Id, "system", "warn", "", $"{reason}. Agent đang phân tích lỗi để chọn hướng tiếp theo.", CancellationToken.None);
+            var advice = await advisor.AdviseAsync(run.OrgId, run.RepoId, facts, CancellationToken.None);
+            cp.Failures.Add($"lần {cp.Retries}: {reason} — {advice.Summary}");
+            run.ResultsJson = Json.Serialize(cp.Done);
+            await Log(run.Id, "system", "warn", "analysis", $"Phân tích: {advice.Summary}{(advice.Explanation is { Length: > 0 } x ? " " + x : "")}", CancellationToken.None);
+            if (advice.Action == "stop")
+                return await StopAsync(run, cp, privateRun, advice.AdminAction is { Length: > 0 } who ? $"{advice.Summary} {who}" : advice.Summary);
+            if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
+            if (RunnerHistory.RunType(run) != "run" && !cp.AutoRetried)
+            {
+                cp.AutoRetried = true;
+                if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
+                run.Status = "Queued";
+                await db.SaveChangesAsync(CancellationToken.None);
+                await Log(run.Id, "system", "info", "", $"Lượt chạy do agent khởi tạo: tôi tự chờ {RetryAdvisor.Describe(advice.WaitSeconds)} rồi thử lại một lần (lần {cp.Retries + 1}/{max + 1}). Nếu vẫn lỗi, tôi sẽ hỏi bạn.", CancellationToken.None);
+                return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(advice.WaitSeconds), "retry_after_analysis");
+            }
+            var decision = RetryDecision.From(advice, facts, clock.UtcNow, advisor.DecisionTimeout);
+            run.Status = "WaitingDecision";
+            run.DecisionJson = Json.Serialize(decision);
+            run.Error = decision.Summary;
+            await db.SaveChangesAsync(CancellationToken.None);
+            await Log(run.Id, "system", "warn", "decision", $"Chờ bạn chọn hướng tiếp theo trong {Math.Round(advisor.DecisionTimeout.TotalMinutes)} phút: {string.Join(" · ", decision.Options.Select(o => o.Label))}.", CancellationToken.None);
+            foreach (var listener in privateRun ? [] : attention)
+            {
+                try { await listener.OnRunNeedsDecisionAsync(run, decision, CancellationToken.None); }
+                catch (Exception notifyError) { log.LogWarning(notifyError, "Could not announce run {Id} waiting for a choice", run.Id); }
+            }
+            return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(10), "waiting_decision");
+        }
         catch (Exception ex)
         {
             if (!privateRun) log.LogWarning(ex, "Run {Id} interrupted", run.Id);
             else log.LogWarning("Private run {Id} interrupted: {Type}", run.Id, ex.GetType().Name);
             var error = !privateRun || ex is AppException { Code: "runtime_input_wait_expired" } ? ex.Message : "Lượt kiểm thử riêng bị gián đoạn. Xem bước môi trường gần nhất hoặc chạy lại bằng mock.";
-            var retry = ctx.Job.Attempt < ctx.Job.MaxAttempts && ex is RunnerUnavailableException or HttpRequestException or WorkspaceGoneException;
-            run.Status = retry ? "Interrupted" : "Error";
+            run.Status = "Error";
             run.Error = error; run.ResultsJson = Json.Serialize(cp.Done);
-            if (!retry) run.EndedAt = clock.UtcNow;
+            run.EndedAt = clock.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
             await Log(run.Id, "system", "error", "", $"Lượt chạy gián đoạn: {error}", CancellationToken.None);
-            if (retry) return new JobOutcome.Retry(error);
             foreach (var listener in privateRun ? [] : listeners) await listener.OnRunCompletedAsync(run, CancellationToken.None);
             return new JobOutcome.Fail(error);
         }
@@ -554,6 +623,20 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             if (ws != "") { try { await runner.DestroyAsync(ws, CancellationToken.None); } catch (Exception ex) { log.LogWarning(ex, "Could not remove workspace {Ws}", ws); } }
         }
     }
+
+    /// <summary>Ends a run that is not tried again (the agent said retrying cannot help, the person chose to stop, nobody chose in time).</summary>
+    private async Task<JobOutcome> StopAsync(Run run, RunCheckpoint cp, bool privateRun, string error)
+    {
+        run.Status = "Error";
+        run.Error = error; run.ResultsJson = Json.Serialize(cp.Done);
+        run.EndedAt = clock.UtcNow;
+        await db.SaveChangesAsync(CancellationToken.None);
+        await Log(run.Id, "system", "error", "", $"Lượt chạy dừng: {error}", CancellationToken.None);
+        foreach (var listener in privateRun ? [] : listeners) await listener.OnRunCompletedAsync(run, CancellationToken.None);
+        return new JobOutcome.Fail(error);
+    }
+
+    private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 
     private async Task<JobOutcome> WaitForInputsAsync(Run run, JobContext ctx, RunCheckpoint cp, RunboxTrial trial)
     {

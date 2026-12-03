@@ -38,8 +38,8 @@ public static class InfraFailure
     ];
 
     /// <summary>
-    /// Network errors: often a passing glitch (worth one retry), but they can also come from the project itself, e.g. an install
-    /// script downloading a browser, which the model can fix in the profile. So they are retried, never reported as the machine's fault.
+    /// Network errors: often a passing glitch, but they can also come from the project itself (e.g. an install script
+    /// downloading a browser). Either way the agent reads the failure (RetryAdvisor) and the person decides how to go on.
     /// </summary>
     private static readonly string[] Network = ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "socket hang up", "network aborted"];
 
@@ -52,7 +52,7 @@ public static class InfraFailure
         return null;
     }
 
-    /// <summary>A failure worth retrying once as it is: the machine failed, or the network had a glitch.</summary>
+    /// <summary>The machine failed, or the network had a glitch: not the project's fault, so not the doctor's to fix.</summary>
     public static string? Transient(int exitCode, string output) =>
         Detect(exitCode, output) ?? (Network.FirstOrDefault(n => output.Contains(n, StringComparison.Ordinal)) is { } n ? $"Lỗi mạng khi cài ({n})" : null);
 }
@@ -270,7 +270,10 @@ public sealed class RunboxGuide
 }
 
 public sealed record EnvSetupContext(Dictionary<string, string> Files, List<string> Tree, string Repo, bool UseMocks = true);
-public sealed record EnvDoctorContext(RuntimeConfig Profile, BootResult Failure, Dictionary<string, string> Files);
+public sealed record EnvDoctorContext(RuntimeConfig Profile, BootResult Failure, Dictionary<string, string> Files, List<EnvHint>? Hints = null);
+
+/// <summary>A known fix the doctor may use as its patch, with why it might apply.</summary>
+public sealed record EnvHint(string Reason, JsonObject Patch);
 public sealed record EnvGuideContext(RuntimeConfig Profile, string PrTitle, string PrBody, List<string> ChangedFiles, Dictionary<string, string> ChangedContent);
 
 /// <summary>Starts a workspace's app from its profile: mocks file, dependency install (cached per lockfile), build, start, readiness.</summary>
@@ -407,15 +410,8 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
                 var installRc = rc.With(c => { c.CommandTimeoutSeconds = Math.Clamp(rc.InstallTimeoutSeconds, 30, 3600); c.InstallNetwork = true; c.ResolvedSecrets = []; if (redact is not null) c.Env = []; });
                 var r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
                 string? infra = null;
-                // A failure of the machine (memory, network) is retried once as it is; asking the model about it never helps.
-                if (r.ExitCode != 0 && !r.TimedOut && InfraFailure.Transient(r.ExitCode, r.Stdout + r.Stderr) is { } first)
-                {
-                    Keep($"[install] {first}; thử lại một lần");
-                    await onOutput("install", "stderr", $"{first}. Đang thử lại một lần (không cần AI).");
-                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
-                    r = await WithProgressAsync(ws, rc, "install", "Đang cài thư viện (lần 2)", onOutput, () => runner.ExecAsync(ws, install, installRc, Out("install"), ct), ct);
-                }
-                if (r.ExitCode != 0 && !r.TimedOut) infra = InfraFailure.Detect(r.ExitCode, r.Stdout + r.Stderr);
+                // A failure of the machine (memory, network) is not retried here: the agent reads it and the person chooses.
+                if (r.ExitCode != 0 && !r.TimedOut) infra = InfraFailure.Transient(r.ExitCode, r.Stdout + r.Stderr);
                 if (r.ExitCode != 0 && redact is null) await KeepNpmLogAsync(ws, rc, Keep, onOutput, ct);
                 // npm's download cache is only useful to this one install; in a RAM-backed workspace it is memory we need for the app.
                 await CleanNpmCacheAsync(ws, rc.With(c => c.ResolvedSecrets = []), ct);
@@ -529,6 +525,9 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
     public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct, bool configured = false)
     {
         var user = new StringBuilder($"Profile:\n{Json.Serialize(RunboxProfiles.Public(ctx.Profile))}\nFailed step: {ctx.Failure.Step} — {ctx.Failure.Message}\nLast output:\n{ctx.Failure.LogTail}\n");
+        if (ctx.Hints is { Count: > 0 } hints)
+            user.Append("Known fixes you may use as the patch, only if the output shows they fit:\n")
+                .Append(string.Join('\n', hints.Select(h => $"- {h.Reason} patch: {h.Patch.ToJsonString()}"))).Append('\n');
         foreach (var (path, content) in ctx.Files) user.Append($"\n--- {path} ---\n{content}\n");
         return (await agents.RunStructuredAsync<EnvDiagnosis>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt + (configured
             ? "This trial uses operator-provided test settings. Leave mocks empty. If a required setting is missing, return its name only in missingVariables, never a value."
@@ -805,27 +804,21 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             }
             if (last.Infrastructure is { } infra)
             {
-                // The machine failed, not the repository or its profile: no model call, no profile change, one clear message.
-                var message = $"Runner gặp lỗi trong bước {last.Step}: {infra}. Không phải lỗi của repository nên không cần AI sửa. Hãy thử lại; nếu vẫn lỗi, tăng bộ nhớ của runner.";
+                // The machine failed, not the repository or its profile: no profile change here. The caller has the agent read
+                // the failure and lets the person choose how to go on (RetryAdvisor).
+                var message = $"Runner gặp lỗi trong bước {last.Step}: {infra}. Đây không phải lỗi của dự án.";
                 diagnosis = new EnvDiagnosis { Kind = "infrastructure", Summary = message, Explanation = last.Message };
                 if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, message, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
                 await onEvent("env.unresolved", new { message, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
-            if (attempt < maxRepairs && RepairStartCommand(rc.StartCommand, last) is { } command)
-            {
-                rc = rc.With(c => c.StartCommand = command);
-                const string message = "Đã bỏ tùy chọn --strictPort vì Next.js không hỗ trợ; đang khởi động lại.";
-                if (trial is null) await envs.RecordAsync(repo.Id, "doctor", true, last.Step, message, new { startCommand = command }, by, null, last.LogTail, null, ct);
-                await onEvent("env.diagnosing", new { message, step = last.Step });
-                continue;
-            }
-            await onEvent("env.diagnosing", new { message = "Tôi đang chẩn đoán lỗi khởi động", step = last.Step, error = last.Message });
+            await onEvent("env.diagnosing", new { message = $"Tôi đang phân tích lỗi khởi động (lần {attempt + 1}/{maxRepairs + 1})", step = last.Step, error = last.Message });
             try
             {
                 var visibleFailure = trial is null ? last : last with { LogTail = "" };
                 diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id,
-                    new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), visibleFailure, RunboxEnvironments.DoctorFiles(files, rc, visibleFailure.LogTail)),
+                    new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), visibleFailure, RunboxEnvironments.DoctorFiles(files, rc, visibleFailure.LogTail),
+                        Hints(rc, last, files, tried)),
                     ct, configured: trial is not null);
             }
             catch (Exception ex) when (ex is TransientAiException or AppException)
@@ -851,21 +844,6 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 await onEvent("env.code_error", new { message = diagnosis.Summary, diagnosis.Explanation, diagnosis.File, diagnosis.Line, diagnosis.Suggestion, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
-            if (attempt < maxRepairs && (diagnosis.Patch is null || diagnosis.Patch.Count == 0) && last.Step is "install" or "start" &&
-                RunboxFallback.Detect(files) is { } fallback && (fallback.StartCommand != rc.StartCommand || fallback.InstallCommand != rc.InstallCommand))
-            {
-                var alternative = rc.With(c =>
-                {
-                    c.WorkDir = fallback.WorkDir; c.StartCommand = fallback.StartCommand; c.InstallCommand = fallback.InstallCommand;
-                    c.Listen = fallback.Listen; c.CacheKeyFiles = fallback.CacheKeyFiles; c.CachePaths = fallback.CachePaths;
-                });
-                if (tried.Add(Json.Serialize(RunboxProfiles.Public(alternative))))
-                {
-                    rc = alternative;
-                    await onEvent("env.repaired", new { message = "Tôi thử lại với lệnh chạy được xác định từ package.json.", step = last.Step });
-                    continue;
-                }
-            }
             if (diagnosis.Kind != "environment" || diagnosis.Patch is null || diagnosis.Patch.Count == 0 || attempt == maxRepairs)
             {
                 if (trial is null) await envs.RecordAsync(repo.Id, "doctor", false, last.Step, string.IsNullOrWhiteSpace(diagnosis.Summary) ? last.Message : diagnosis.Summary, null, by, sessionDraft ? null : "failed", last.LogTail, null, ct);
@@ -888,9 +866,37 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             }
             rc = next;
             if (trial is null) await envs.RecordAsync(repo.Id, "doctor", true, last.Step, diagnosis.Summary, diagnosis.Patch, by, null, last.LogTail, null, ct);
-            await onEvent("env.repaired", new { message = diagnosis.Summary, diagnosis.Explanation, patch = diagnosis.Patch });
+            await onEvent("env.repaired", new { message = $"{diagnosis.Summary} Tôi chạy lại với cách sửa này (lần {attempt + 2}/{maxRepairs + 1}).", diagnosis.Explanation, patch = diagnosis.Patch });
         }
         return new(false, rc, last, diagnosis);
+    }
+
+    /// <summary>
+    /// Known fixes the doctor may choose from (it decides; nothing is applied without its reading): dropping --strictPort from a
+    /// Next.js command, and the commands package.json declares when the profile's own commands failed. Ones already tried are left out.
+    /// </summary>
+    internal static List<EnvHint> Hints(RuntimeConfig rc, BootResult failure, Dictionary<string, string> files, ISet<string> tried)
+    {
+        var hints = new List<EnvHint>();
+        if (RepairStartCommand(rc.StartCommand, failure) is { } command)
+            hints.Add(new("Next.js không hỗ trợ tùy chọn --strictPort: bỏ tùy chọn này khỏi lệnh khởi động.", new JsonObject { ["startCommand"] = command }));
+        if (failure.Step is "install" or "start" && RunboxFallback.Detect(files) is { } fallback &&
+            (fallback.StartCommand != rc.StartCommand || fallback.InstallCommand != rc.InstallCommand))
+        {
+            var alternative = rc.With(c =>
+            {
+                c.WorkDir = fallback.WorkDir; c.StartCommand = fallback.StartCommand; c.InstallCommand = fallback.InstallCommand;
+                c.Listen = fallback.Listen; c.CacheKeyFiles = fallback.CacheKeyFiles; c.CachePaths = fallback.CachePaths;
+            });
+            if (!tried.Contains(Json.Serialize(RunboxProfiles.Public(alternative))))
+                hints.Add(new("Dùng lệnh cài và lệnh chạy khai báo trong package.json.", new JsonObject
+                {
+                    ["workDir"] = fallback.WorkDir, ["installCommand"] = fallback.InstallCommand, ["startCommand"] = fallback.StartCommand, ["listen"] = fallback.Listen,
+                    ["cacheKeyFiles"] = new JsonArray(fallback.CacheKeyFiles.Select(f => (JsonNode?)f).ToArray()),
+                    ["cachePaths"] = new JsonArray(fallback.CachePaths.Select(f => (JsonNode?)f).ToArray()),
+                }));
+        }
+        return hints;
     }
 
     internal static string? RepairStartCommand(string command, BootResult failure)
@@ -904,6 +910,9 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
     }
 }
 
+/// <summary>Failures of the runner during one setup job, each read by the agent.</summary>
+public sealed class RunboxSetupCheckpoint { public int Retries { get; set; } public List<string> Failures { get; set; } = []; }
+
 public sealed class RunboxSetupPayload { public Guid RepoId { get; set; } public Guid? RequestedBy { get; set; } /** <summary>Commit to analyse (a pull request's head); default: the default branch.</summary> */ public string? Sha { get; set; } }
 
 /// <summary>
@@ -911,7 +920,8 @@ public sealed class RunboxSetupPayload { public Guid RepoId { get; set; } public
 /// scratch workspace confirms it (repairing environment problems), and the result is saved for every later session.
 /// </summary>
 public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbContextAccessor access, WorkspaceBuilder builder, IRunner runner,
-    RunboxEnvironments envs, RunboxEnvAgent agent, RunboxEnvRunner envRunner, IEnumerable<PrQuality.Projects.Git.IGitHost> hosts, IConfiguration config, ILogger<RunboxSetupHandler> log) : IJobHandler
+    RunboxEnvironments envs, RunboxEnvAgent agent, RunboxEnvRunner envRunner, IEnumerable<PrQuality.Projects.Git.IGitHost> hosts, IConfiguration config, ILogger<RunboxSetupHandler> log,
+    RetryAdvisor advisor, IClock clock) : IJobHandler
 {
     public const string JobKind = "runbox.setup";
     public string Kind => JobKind;
@@ -933,15 +943,33 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
             if (rc is null) return new JobOutcome.Done(new { status = "failed" });
             await runner.PrepareAsync(ws, files, rc, ctx.CancellationToken);
             var outcome = await envRunner.RunAsync(repo, ws, rc, files, p.RequestedBy, (_, _) => Task.CompletedTask, (_, _, _) => Task.CompletedTask,
-                config.GetValue("Runbox:MaxRepairs", 3), ctx.CancellationToken);
+                await advisor.MaxRetriesAsync(ctx.CancellationToken), ctx.CancellationToken);
+            if (!outcome.Ok && outcome.Diagnosis?.Kind == "infrastructure")
+                throw new RunboxBootFailed(outcome.Diagnosis.Summary, true, outcome.Last.Step, outcome.Last.LogTail);
             return new JobOutcome.Done(new { status = outcome.Ok ? "ready" : outcome.Diagnosis?.Kind == "code" ? "code_error" : "failed" });
         }
-        catch (Exception ex) when (ex is RunnerUnavailableException or HttpRequestException or WorkspaceGoneException or TransientAiException)
+        catch (Exception ex) when (RetryAdvisor.IsTransient(ex) && !ctx.CancellationToken.IsCancellationRequested)
         {
-            var retry = ctx.Job.Attempt < ctx.Job.MaxAttempts;
-            var message = retry ? $"Thiết lập tạm gián đoạn, sẽ tự thử lại: {ex.Message}" : ex.Message;
-            await envs.RecordAsync(repo.Id, "setup", false, "setup", message, null, p.RequestedBy, retry ? "setting_up" : "failed", null, null, CancellationToken.None);
-            return new JobOutcome.Retry(ex.Message);
+            // Nobody watches a setup: the agent reads the failure, and a passing one is tried once more after the wait it suggests.
+            // After that the setup stops with the reading; "Thiết lập lại" starts it again.
+            var cp = ctx.Checkpoint<RunboxSetupCheckpoint>();
+            cp.Retries++;
+            var reason = RetryAdvisor.Reason(ex);
+            var boot = ex as RunboxBootFailed;
+            var max = await advisor.MaxRetriesAsync(CancellationToken.None);
+            var advice = await advisor.AdviseAsync(repo.OrgId, repo.Id,
+                new FailureFacts(boot is null ? "runner" : "boot", reason, boot?.Step, boot?.LogTail, cp.Retries, max, cp.Failures.ToList(), runner.Id), CancellationToken.None);
+            cp.Failures.Add($"lần {cp.Retries}: {reason} — {advice.Summary}");
+            if (advice.Action == "ask" && cp.Retries == 1 && await ctx.SaveCheckpointAsync(cp))
+            {
+                await envs.RecordAsync(repo.Id, "setup", false, "setup",
+                    $"{advice.Summary} Tôi tự chờ {RetryAdvisor.Describe(advice.WaitSeconds)} rồi thử lại một lần.", null, p.RequestedBy, "setting_up", null, null, CancellationToken.None);
+                return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(advice.WaitSeconds), "retry_after_analysis");
+            }
+            var message = advice.Action == "stop" && advice.AdminAction is { Length: > 0 } who ? $"{advice.Summary} {who}"
+                : $"{advice.Summary} Đã thử lại mà vẫn lỗi; bấm \"Thiết lập lại\" khi máy chạy thử ổn định.";
+            await envs.RecordAsync(repo.Id, "setup", false, "setup", message, null, p.RequestedBy, "failed", null, null, CancellationToken.None);
+            return new JobOutcome.Done(new { status = "failed", error = message });
         }
         catch (OperationCanceledException) when (ctx.CancellationToken.IsCancellationRequested)
         {

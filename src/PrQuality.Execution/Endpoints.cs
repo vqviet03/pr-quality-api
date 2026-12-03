@@ -25,6 +25,7 @@ public static class ExecutionEndpoints
         r.CreatedAt, r.StartedAt, r.EndedAt, r.ReviewRunId, r.SolutionId, r.DraftVersion, r.RunnerId, r.InputWaitSince,
         privateRun = r.PrivateOwnerId != null, inputs = Json.Deserialize(r.InputsJson, new List<RunboxInput>()),
         results = Json.Deserialize(r.ResultsJson, new List<ScenarioResult>()),
+        decision = r.Status == "WaitingDecision" ? Json.Deserialize<RetryDecision?>(r.DecisionJson, null) : null,
     };
 
     public static object ArtifactDto(Artifact a, ArtifactService svc, Guid userId) => new
@@ -106,6 +107,24 @@ public static class ExecutionEndpoints
             return Ok(new { status = "WaitingInput" });
         });
 
+        // A run stopped on a failure of the runner waits for a choice: wait and retry, retry now, or stop. The job picks it up within seconds.
+        runs.MapPost("/{id:guid}/decision", async (Guid id, RetryChoiceRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunLogSink logs, CancellationToken ct) =>
+        {
+            var run = await db.Runs.FirstOrDefaultAsync(r => r.Id == id, ct) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
+            RequireRunOwner(run, user);
+            await auth.RequireAsync(run.RepoId, RepoAction.Operate, ct);
+            if (req.Choice is not (RetryDecision.WaitRetry or RetryDecision.RetryNow or RetryDecision.Stop))
+                throw AppException.BadRequest("invalid_choice", "Lựa chọn không hợp lệ.");
+            if (run.Status != "WaitingDecision" || Json.Deserialize<RetryDecision?>(run.DecisionJson, null) is not { Choice: null } decision)
+                throw AppException.Conflict("run_not_deciding", "Lượt chạy này hiện không chờ bạn chọn.");
+            decision.Choice = req.Choice;
+            decision.ChosenBy = user.UserId;
+            run.DecisionJson = Json.Serialize(decision);
+            await db.SaveChangesAsync(ct);
+            await logs.WriteAsync(run.Id, "system", "info", "decision", $"Đã nhận lựa chọn: {decision.Options.First(o => o.Id == req.Choice).Label}.");
+            return Ok(new { choice = req.Choice });
+        });
+
         runs.MapGet("/{id:guid}/logs", async (Guid id, string? source, string? level, long? after, RepoAuthorizer auth, ExecutionDbContext db, ICurrentUser user) =>
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
@@ -166,9 +185,11 @@ public static class ExecutionEndpoints
                 throw AppException.BadRequest("invalid_idle_minutes", $"Thời gian chờ tắt phải từ 0 đến {HybridRunner.MaxIdleMinutes} phút.");
             if (req.MaxSessions is < 1 or > HybridRunner.MaxSessionsLimit)
                 throw AppException.BadRequest("invalid_max_sessions", $"Số phiên cùng lúc phải từ 1 đến {HybridRunner.MaxSessionsLimit}.");
+            if (req.MaxRetries is < 0 or > RetryAdvisor.MaxRetriesLimit)
+                throw AppException.BadRequest("invalid_max_retries", $"Số lần chạy lại phải từ 0 đến {RetryAdvisor.MaxRetriesLimit}.");
             var row = await db.RunnerSettings.FirstOrDefaultAsync(s => s.Key == "vm", ct);
             if (row is null) db.RunnerSettings.Add(row = new RunnerSetting { Key = "vm" });
-            row.IdleMinutes = req.IdleMinutes; row.MaxSessions = req.MaxSessions; row.UpdatedBy = user.UserId; row.UpdatedAt = clock.UtcNow;
+            row.IdleMinutes = req.IdleMinutes; row.MaxSessions = req.MaxSessions; row.MaxRetries = req.MaxRetries; row.UpdatedBy = user.UserId; row.UpdatedAt = clock.UtcNow;
             await db.SaveChangesAsync(ct);
             sp.GetService<RunnerVmSettings>()?.Forget();
             return Ok(await RunnerVmDto(sp, ct));
@@ -195,6 +216,8 @@ public static class ExecutionEndpoints
             enabled = true, name = hybrid.VmName, status, busy = active > 0, active, waiting, idleSince = active > 0 ? (DateTimeOffset?)null : idleSince,
             idleMinutes = row?.IdleMinutes, defaultIdleMinutes = (int)hybrid.DefaultIdle.TotalMinutes, maxIdleMinutes = HybridRunner.MaxIdleMinutes,
             maxSessions = row?.MaxSessions, defaultMaxSessions = hybrid.DefaultSessions, maxSessionsLimit = HybridRunner.MaxSessionsLimit,
+            maxRetries = row?.MaxRetries, defaultMaxRetries = Math.Clamp(sp.GetRequiredService<IConfiguration>().GetValue("Runner:MaxRetries", RetryAdvisor.DefaultMaxRetries), 0, RetryAdvisor.MaxRetriesLimit),
+            maxRetriesLimit = RetryAdvisor.MaxRetriesLimit, decisionMinutes = sp.GetRequiredService<IConfiguration>().GetValue("Runner:DecisionMinutes", 10.0),
             cloudFallback = hybrid.HasCloudFallback,
             updatedAt = row?.UpdatedAt,
         };
@@ -325,6 +348,7 @@ public static class ExecutionEndpoints
             return Ok(new
             {
                 session = SessionDto(s, clock, live.Presences.ContainsKey(s.Id) ? live.IdleLeft(s.Id, RunboxOptions.Of(config).Idle, clock.UtcNow) : null, preview), scenarios,
+                decision = live.Sessions.GetValueOrDefault(id)?.Decision,
                 config = new { source = new { commit = s.CommitSha, solution = s.SolutionLabel, draftVersion = s.DraftVersion }, rc.Routes, rc.Viewports, rc.ReadinessPath, rc.HotReloadGlobs, rc.StartCommand, rc.BuildCommand, resources = new { rc.CpuSeconds, rc.MemoryMb, rc.CommandTimeoutSeconds }, network = rc.Network, rc.AllowWriteResend, evidencePolicy = "Lưu ảnh/trace 30 ngày, log 30 ngày" },
             });
         });
@@ -336,6 +360,15 @@ public static class ExecutionEndpoints
             await auth.RequireAsync(s.RepoId, RepoAction.Configure);
             await engine.SupplyAsync(id, req.Values ?? [], req.ExpiresAt);
             return Ok(new { status = "Restarting" });
+        });
+
+        // After a failure of the runner or the machine the session waits for a choice: wait and retry, retry now, or stop.
+        g.MapPost("/{id:guid}/decision", async (Guid id, RetryChoiceRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEngine engine) =>
+        {
+            var s = await Owned(db, user, auth, id);
+            await auth.RequireAsync(s.RepoId, RepoAction.Operate);
+            await engine.ChooseAsync(id, req.Choice ?? "", user.UserId);
+            return Ok(new { choice = req.Choice });
         });
 
         g.MapPatch("/{id:guid}", async (Guid id, RunboxSettings req, ExecutionDbContext db, ICurrentUser user, IClock clock, RepoAuthorizer auth) =>
@@ -761,6 +794,7 @@ public sealed class RunboxSettings
 public sealed record StartRunRequest(Guid PrId, Guid[] ScenarioIds, string? DataMode = null, bool Confirm = false);
 public sealed record RetryRunRequest(string? DataMode = null, bool Confirm = false);
 public sealed record OpenRunboxRequest(Guid? PrId, Guid? SolutionId, int? DraftVersion, Guid? RepoId = null, string? DataMode = null, bool? Confirm = null);
+public sealed record RetryChoiceRequest(string? Choice);
 public sealed record RunboxInputsRequest(Dictionary<string, string>? Values, DateTimeOffset? ExpiresAt = null);
 public sealed record ChatRequest(string Text);
 public sealed record UserChangeRequest(string Kind, string Title, List<FileChange>? Changes, HttpExchangeRequest? Request);
@@ -768,7 +802,7 @@ public sealed record TerminalRequest(string Command);
 public sealed record HttpToolRequest(string Method, string Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, string? Body);
 public sealed record RerunRequest(string? Target);
 public sealed record ScreenshotRequest(string? Route, int[]? Viewport);
-public sealed record RunnerVmRequest(int? IdleMinutes, int? MaxSessions = null);
+public sealed record RunnerVmRequest(int? IdleMinutes, int? MaxSessions = null, int? MaxRetries = null);
 
 public static class ExecutionRegistration
 {
@@ -779,14 +813,15 @@ public static class ExecutionRegistration
         if (config.GetValue("Runner:Vm:Enabled", false))
         {
             s.AddSingleton<ComputeVm>();
-            s.AddSingleton<RunnerVmSettings>();
-            s.AddSingleton<IRunnerVmSettings>(sp => sp.GetRequiredService<RunnerVmSettings>());
             s.AddSingleton<HybridRunner>();
             s.AddSingleton<IRunner>(sp => sp.GetRequiredService<HybridRunner>());
             s.AddHostedService(sp => sp.GetRequiredService<HybridRunner>());
         }
         else if (string.Equals(config["Runner:Mode"], "remote", StringComparison.OrdinalIgnoreCase)) s.AddSingleton<IRunner, RemoteRunner>();
         else s.AddSingleton<IRunner, LocalSandboxRunner>();
+        s.AddSingleton<RunnerVmSettings>();
+        s.AddSingleton<IRunnerVmSettings>(sp => sp.GetRequiredService<RunnerVmSettings>());
+        s.AddScoped<RetryAdvisor>();
         s.AddSingleton<RunboxLive>();
         s.AddSingleton<RunboxEvents>();
         s.AddSingleton<RunLogSink>();

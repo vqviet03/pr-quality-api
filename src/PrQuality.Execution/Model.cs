@@ -19,6 +19,8 @@ public sealed class Run
     public string InputsJson { get; set; } = "[]";
     public string PublicMocksJson { get; set; } = "[]";
     public DateTimeOffset? InputWaitSince { get; set; }
+    /// <summary>A failure waiting for a person's choice (<see cref="RetryDecision"/>), or null.</summary>
+    public string? DecisionJson { get; set; }
     public string? EffectiveProfileHash { get; set; }
     public string ScenarioIdsJson { get; set; } = "[]";
     /// <summary>Tests the review agent wrote for this run from the pull request's criteria (<see cref="GeneratedScenario"/>), run like configured scenarios.</summary>
@@ -74,6 +76,8 @@ public sealed class RunnerSetting
     public int? IdleMinutes { get; set; }
     /// <summary>Workspaces the runner VM runs at once; null = the configured default.</summary>
     public int? MaxSessions { get; set; }
+    /// <summary>Times a failed step is tried again after the agent read the failure; null = the configured default (4).</summary>
+    public int? MaxRetries { get; set; }
     public Guid? UpdatedBy { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }

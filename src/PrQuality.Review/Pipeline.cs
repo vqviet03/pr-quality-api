@@ -74,6 +74,21 @@ public sealed class ReviewPrListener(ReviewDbContext db, JobQueue jobs, Shared.J
 }
 
 /// <summary>Maps verification results to criteria/findings and wakes the review job that is waiting for them.</summary>
+/// <summary>A run waiting for a person's choice after a failure of the runner shows in the notification bell.</summary>
+public sealed class RunDecisionNotifier(ReviewDbContext db, IClock clock) : IRunAttentionListener
+{
+    public async Task OnRunNeedsDecisionAsync(Run run, RetryDecision decision, CancellationToken ct)
+    {
+        var title = $"Lượt chạy{(run.PrNumber > 0 ? $" #{run.PrNumber}" : "")} cần bạn chọn hướng tiếp theo: {decision.Summary}";
+        db.Notifications.Add(new Notification
+        {
+            Id = Guid.NewGuid(), OrgId = run.OrgId, RepoId = run.RepoId, Kind = "run.decision", Severity = "warning",
+            Title = title.Length > 300 ? title[..300] : title, Link = $"/runs/{run.Id}", CreatedAt = clock.UtcNow,
+        });
+        await db.SaveChangesAsync(ct);
+    }
+}
+
 public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbContext jobsDb, ProjectsDbContext projects, IClock clock, Notifier notifier) : IRunCompletionListener
 {
     public async Task OnRunCompletedAsync(Run run, CancellationToken ct)
