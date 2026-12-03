@@ -46,8 +46,7 @@ async function main() {
       throw new Error(`Không mở được đúng trang ${route} (${response?.status() ?? 'không phản hồi'})`);
   };
   try {
-    let mocks = [];
-    if (cfg.mockFile && fs.existsSync(cfg.mockFile)) mocks = JSON.parse(fs.readFileSync(cfg.mockFile, 'utf8'));
+    const mocks = cfg.mocks || [];
     const matchesPath = (pattern, pathname) => {
       if (pattern.endsWith('*')) return pathname.startsWith(pattern.slice(0, -1));
       const expected = pattern.split('/').filter(Boolean);

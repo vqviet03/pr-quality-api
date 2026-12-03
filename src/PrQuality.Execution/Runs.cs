@@ -151,7 +151,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     if (cfg.TryGetValue("role", out var roleValue) && roleValue.GetString() is { Length: > 0 } roleName &&
                         !rc.BrowserRoles.TryGetValue(roleName, out role))
                         throw new InvalidOperationException($"Chưa cấu hình tài khoản thử nghiệm cho vai trò {roleName}.");
-                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, !privateRuntime, role, Capture: !privateRuntime), ct);
+                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime), ct);
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
                     var n = 0;
