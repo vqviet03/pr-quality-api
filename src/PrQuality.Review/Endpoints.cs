@@ -589,6 +589,7 @@ public static class ReviewRegistration
         s.AddScoped<IRunCompletionListener, ReviewRunListener>();
         s.AddScoped<IRunAttentionListener, RunDecisionNotifier>();
         s.AddScoped<PrQuality.Execution.IPullContextSource, ReviewPullContext>();
+        s.AddScoped<PrQuality.Execution.IFindingSource, ReviewFindingSource>();
         s.AddScoped<ReviewThreadSync>();
         s.AddScoped<FindingVerification>();
         s.AddScoped<IJobHandler, VerifyFindingsHandler>();

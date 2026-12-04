@@ -718,3 +718,16 @@ public sealed class RunLogSink(Microsoft.Extensions.DependencyInjection.IService
         finally { _gate.Release(); }
     }
 }
+
+/// <summary>
+/// A finding Runbox may open for: Runbox only shows a bug that running the app reproduced on screen (a failed run with a
+/// screenshot), or a solution of such a bug. Everything else is explained without running the whole project.
+/// </summary>
+public sealed record FindingSeed(Guid Id, string Code, string Title, Guid PrId, Guid RepoId, bool UiReproduced);
+
+public interface IFindingSource
+{
+    Task<FindingSeed?> GetAsync(Guid findingId, CancellationToken ct);
+    /// <summary>Ids of the pull request's findings reproduced on screen.</summary>
+    Task<List<Guid>> UiReproducedAsync(Guid prId, CancellationToken ct);
+}

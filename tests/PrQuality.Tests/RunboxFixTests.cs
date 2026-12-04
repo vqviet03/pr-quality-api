@@ -17,7 +17,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         var (owner, prId) = await Flows.Reviewed(f);
         var reader = await f.LoginAsync("an-pham");     // read-only on the repository
         var colleague = await f.LoginAsync("linh-nguyen"); // may run Runbox on the repository
-        var session = await (await owner.Post("/v1/runbox", new { prId })).Data();
+        var session = await (await owner.Post("/v1/runbox", new { prId, findingId = await Flows.UiFinding(f, prId) })).Data();
         var id = session.GetProperty("id").GetString()!;
         Assert.InRange(session.GetProperty("remainingSeconds").GetInt32(), 29 * 60, 30 * 60);   // stops after 30 minutes without activity
         using var beat = new CancellationTokenSource();
@@ -97,7 +97,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
     public async Task Runbox_ends_when_nobody_opens_it()
     {
         var (owner, prId) = await Flows.Reviewed(f);
-        var id = (await (await owner.Post("/v1/runbox", new { prId })).Data()).GetProperty("id").GetString()!;
+        var id = (await (await owner.Post("/v1/runbox", new { prId, findingId = await Flows.UiFinding(f, prId) })).Data()).GetProperty("id").GetString()!;
         var ended = await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ended", 40);
         Assert.Equal("left", ended.GetProperty("session").GetProperty("endReason").GetString());
     }
@@ -107,7 +107,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
     {
         var (owner, prId) = await Flows.Reviewed(f);
         var colleague = await f.LoginAsync("linh-nguyen");
-        var id = (await (await owner.Post("/v1/runbox", new { prId })).Data()).GetProperty("id").GetString()!;
+        var id = (await (await owner.Post("/v1/runbox", new { prId, findingId = await Flows.UiFinding(f, prId) })).Data()).GetProperty("id").GetString()!;
         using var beat = new CancellationTokenSource();
         var views = new System.Collections.Concurrent.ConcurrentDictionary<string, HttpClient>(new Dictionary<string, HttpClient> { ["tab-1"] = owner, ["tab-2"] = owner, ["other-person"] = colleague });
         _ = Task.Run(async () =>

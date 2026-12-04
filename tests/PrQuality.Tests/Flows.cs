@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using PrQuality.Api;
 
 namespace PrQuality.Tests;
@@ -57,4 +59,32 @@ public static class Flows
     public static Dictionary<string, string> Statuses(JsonElement requirements) =>
         requirements.GetProperty("items").EnumerateArray().Where(i => i.GetProperty("kind").GetString() == "requirement")
             .ToDictionary(i => i.GetProperty("code").GetString()!, i => i.GetProperty("status").GetString()!);
+
+    /// <summary>
+    /// Marks one of the pull request's findings as reproduced on screen (a failed run with a screenshot), the only kind of
+    /// finding Runbox opens for. Returns its id.
+    /// </summary>
+    public static async Task<string> UiFinding(ApiFactory f, string prId)
+    {
+        using var scope = f.Services.CreateScope();
+        var review = scope.ServiceProvider.GetRequiredService<PrQuality.Review.ReviewDbContext>();
+        var execution = scope.ServiceProvider.GetRequiredService<PrQuality.Execution.ExecutionDbContext>();
+        var pr = Guid.Parse(prId);
+        var finding = await review.Findings.Where(x => x.PrId == pr).OrderBy(x => x.Code).FirstAsync();
+        var evidence = PrQuality.Shared.Json.Deserialize(finding.EvidenceJson, new List<PrQuality.Review.EvidenceRef>());
+        if (!evidence.Any(e => e.Type == "run" && e.Status == "failed" && e.ArtifactIds.Count > 0))
+        {
+            var shot = new PrQuality.Execution.Artifact
+            {
+                Id = Guid.NewGuid(), OrgId = (await review.Runs.FirstAsync(r => r.Id == finding.ReviewRunId)).OrgId, RepoId = finding.RepoId, Kind = "screenshot", Name = "repro.png",
+                StorageKey = $"test/{Guid.NewGuid()}.png", ContentType = "image/png", CommitSha = finding.CommitSha, VersionLabel = "test", CreatedAt = DateTimeOffset.UtcNow, ExpiresAt = DateTimeOffset.UtcNow.AddDays(30),
+            };
+            execution.Artifacts.Add(shot);
+            await execution.SaveChangesAsync();
+            evidence.Add(new PrQuality.Review.EvidenceRef("run", Guid.NewGuid(), Guid.NewGuid(), "Tái hiện khi chạy app", "failed", [shot.Id], "test"));
+            finding.EvidenceJson = PrQuality.Shared.Json.Serialize(evidence);
+            await review.SaveChangesAsync();
+        }
+        return finding.Id.ToString();
+    }
 }

@@ -107,6 +107,9 @@ public sealed class RunboxSession
     public string CommitSha { get; set; } = "";
     public Guid? SolutionId { get; set; }
     public string? SolutionLabel { get; set; }
+    /// <summary>The reproduced UI finding this session shows (directly or through one of its solutions).</summary>
+    public Guid? FindingId { get; set; }
+    public string? FindingCode { get; set; }
     public int? DraftVersion { get; set; }
     public int WorkspaceVersion { get; set; } = 1;
     public string Status { get; set; } = "Starting"; // Starting Ready Restarting Failed Ended
