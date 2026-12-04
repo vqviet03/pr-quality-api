@@ -73,8 +73,16 @@ print(vm["machineType"].rsplit("/", 1)[-1], vm.get("scheduling", {}).get("provis
         instance set-scheduling "$NAME" --provisioning-model SPOT --instance-termination-action STOP \
           --maintenance-policy TERMINATE --no-restart-on-failure >/dev/null
       else
-        instance set-scheduling "$NAME" --provisioning-model STANDARD --clear-instance-termination-action \
-          --maintenance-policy MIGRATE --restart-on-failure >/dev/null
+        # Spot instances may have preemptible=true in their current scheduling settings. Clear it in the same request.
+        if ! scheduling_error=$(instance set-scheduling "$NAME" --provisioning-model STANDARD --no-preemptible \
+          --clear-instance-termination-action --maintenance-policy MIGRATE --restart-on-failure 2>&1); then
+          if [ "$CUR_MODEL" = SPOT ] && grep -Fq 'For preemptible, only allowed provisioning_model value is SPOT' <<<"$scheduling_error"; then
+            echo "::warning::GCP rejected in-place conversion of $NAME to Standard. Keeping this VM on Spot and proceeding with the verified runner deployment." >&2
+          else
+            printf '%s\n' "$scheduling_error" >&2
+            exit 1
+          fi
+        fi
       fi
     fi
     [ "$CUR_DISK" -ge "$DISK_GB" ] || gcloud compute disks resize "$BOOT_DISK" --project "$PROJECT" --zone "$ZONE" --size "${DISK_GB}GB" --quiet >/dev/null
