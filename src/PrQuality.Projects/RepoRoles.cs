@@ -50,8 +50,22 @@ public static class RepoRolesEndpoints
         return n;
     }
 
-    private static async Task<HashSet<Guid>> OrgMembersAsync(AccessDbContext access, Guid orgId) =>
-        (await access.Memberships.AsNoTracking().Where(m => m.OrgId == orgId).Select(m => m.UserId).ToListAsync()).ToHashSet();
+    /// <summary>
+    /// Members of the organization who have access to this repository on Git (read, write or admin), with their Git login.
+    /// Nobody else is listed or can be given a role here: people with no relation to the repository stay invisible.
+    /// When the Git server does not tell who has access, nobody is listed (fail closed).
+    /// </summary>
+    private static async Task<Dictionary<Guid, string>> RepoMembersAsync(RepoAuthorizer auth, RepoAccess a, AccessDbContext access)
+    {
+        if (a.Identity is null) return [];
+        var people = await auth.HostFor(a.Server).ListCollaboratorsAsync(a.Server, a.Identity, a.Ref, default);
+        if (people is null || people.Count == 0) return [];
+        var orgMembers = await access.Memberships.AsNoTracking().Where(m => m.OrgId == a.Repo.OrgId).Select(m => m.UserId).ToListAsync();
+        var ids = people.Keys.ToList();
+        return await access.Identities.AsNoTracking()
+            .Where(i => i.GitServerId == a.Server.Id && ids.Contains(i.GitUserId) && orgMembers.Contains(i.UserId))
+            .ToDictionaryAsync(i => i.UserId, i => i.Login);
+    }
 
     public static void MapRepoRoles(this IEndpointRouteBuilder app)
     {
@@ -67,15 +81,15 @@ public static class RepoRolesEndpoints
             var roles = await db.RepoRoles.AsNoTracking().Where(r => r.RepoId == id).OrderBy(r => r.Builtin == null).ThenBy(r => r.CreatedAt).ToListAsync();
             var groups = await db.RepoGroups.AsNoTracking().Where(x => x.RepoId == id).OrderBy(x => x.Name).ToListAsync();
             var assignments = await db.RoleAssignments.AsNoTracking().Where(x => x.RepoId == id).ToListAsync();
-            var memberIds = await OrgMembersAsync(access, a.Repo.OrgId);
+            var logins = await RepoMembersAsync(auth, a, access);
+            var memberIds = logins.Keys.ToList();
             var users = await access.Users.AsNoTracking().Where(u => memberIds.Contains(u.Id)).ToListAsync();
-            var logins = await access.Identities.AsNoTracking().Where(i => i.GitServerId == a.Server.Id && memberIds.Contains(i.UserId)).ToDictionaryAsync(i => i.UserId, i => i.Login);
             return Ok(new
             {
                 me, canManage = true, actions = RepoActions.All, readLevel = RepoActions.ReadLevel, adminLevel = RepoActions.AdminLevel,
                 roles = roles.Select(r => new { r.Id, r.Name, r.Description, r.Builtin, actions = Json.Deserialize(r.ActionsJson, Array.Empty<string>()), assigned = assignments.Count(x => x.RoleId == r.Id) }),
-                groups = groups.Select(x => new { x.Id, x.Name, members = Json.Deserialize(x.MembersJson, new List<Guid>()) }),
-                assignments = assignments.Select(x => new { x.SubjectKind, x.SubjectId, x.RoleId }),
+                groups = groups.Select(x => new { x.Id, x.Name, members = Json.Deserialize(x.MembersJson, new List<Guid>()).Where(logins.ContainsKey) }),
+                assignments = assignments.Where(x => x.SubjectKind != "user" || logins.ContainsKey(x.SubjectId)).Select(x => new { x.SubjectKind, x.SubjectId, x.RoleId }),
                 members = users.OrderBy(u => u.DisplayName).Select(u => new { u.Id, u.DisplayName, login = logins.GetValueOrDefault(u.Id) }),
             });
         });
@@ -119,7 +133,7 @@ public static class RepoRolesEndpoints
         g.MapPost("/groups", async (Guid id, GroupRequest req, RepoAuthorizer auth, ProjectsDbContext db, AccessDbContext access, IClock clock, IAuditSink audit) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.ManageRoles);
-            var members = await ValidMembers(access, a.Repo.OrgId, req.Members);
+            var members = await ValidMembers(auth, a, access, req.Members);
             var group = new RepoGroup { Id = Guid.NewGuid(), RepoId = id, Name = CleanName(req.Name), MembersJson = Json.Serialize(members), CreatedAt = clock.UtcNow };
             if (await db.RepoGroups.AnyAsync(x => x.RepoId == id && x.Name == group.Name)) throw AppException.Conflict("name_taken", "Đã có nhóm cùng tên.");
             db.RepoGroups.Add(group);
@@ -133,7 +147,7 @@ public static class RepoRolesEndpoints
             var a = await auth.RequireAsync(id, RepoAction.ManageRoles);
             var group = await db.RepoGroups.FirstOrDefaultAsync(x => x.Id == groupId && x.RepoId == id) ?? throw AppException.NotFoundOrForbidden("nhóm");
             group.Name = CleanName(req.Name ?? group.Name);
-            if (req.Members is not null) group.MembersJson = Json.Serialize(await ValidMembers(access, a.Repo.OrgId, req.Members));
+            if (req.Members is not null) group.MembersJson = Json.Serialize(await ValidMembers(auth, a, access, req.Members));
             await db.SaveChangesAsync();
             await audit.WriteAsync("repo_group.updated", "repo_group", groupId.ToString(), new { group.Name, members = group.MembersJson }, id);
             return Ok(new { ok = true });
@@ -158,7 +172,7 @@ public static class RepoRolesEndpoints
             if (items.Count > 500) throw AppException.BadRequest("too_many", "Tối đa 500 phân quyền.");
             var roleIds = (await db.RepoRoles.Where(r => r.RepoId == id).Select(r => r.Id).ToListAsync()).ToHashSet();
             var groupIds = (await db.RepoGroups.Where(x => x.RepoId == id).Select(x => x.Id).ToListAsync()).ToHashSet();
-            var members = await OrgMembersAsync(access, a.Repo.OrgId);
+            var members = (await RepoMembersAsync(auth, a, access)).Keys.ToHashSet();
             foreach (var i in items)
             {
                 if (!roleIds.Contains(i.RoleId)) throw AppException.BadRequest("unknown_role", "Vai trò không thuộc repository này.");
@@ -174,11 +188,11 @@ public static class RepoRolesEndpoints
         });
     }
 
-    private static async Task<List<Guid>> ValidMembers(AccessDbContext access, Guid orgId, Guid[]? ids)
+    private static async Task<List<Guid>> ValidMembers(RepoAuthorizer auth, RepoAccess a, AccessDbContext access, Guid[]? ids)
     {
         var list = (ids ?? []).Distinct().ToList();
-        var members = await OrgMembersAsync(access, orgId);
-        if (list.Any(x => !members.Contains(x))) throw AppException.BadRequest("unknown_member", "Có người không thuộc tổ chức.");
+        var members = await RepoMembersAsync(auth, a, access);
+        if (list.Any(x => !members.ContainsKey(x))) throw AppException.BadRequest("unknown_member", "Có người không có quyền trên Git với repository này.");
         return list;
     }
 }

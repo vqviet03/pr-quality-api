@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace PrQuality.Tests;
 
@@ -34,6 +35,14 @@ public sealed class RepoRolesTests(ApiFactory f) : IClassFixture<ApiFactory>
         // A custom role: may edit code by hand and discuss, but not use AI.
         var noAi = (await (await owner.Post($"{url}/roles", new { name = "Sửa tay, không AI", actions = new[] { "comment", "edit_code", "runbox" } })).Data()).GetProperty("id").GetString();
         var users = setup.GetProperty("members").EnumerateArray().ToDictionary(m => m.GetProperty("login").GetString() ?? "", m => m.GetProperty("id").GetString());
+        // Only people with access to the repository on Git are listed: an organization member with none stays invisible here
+        // and cannot be given a role or put in a group.
+        Assert.Equal(["an-pham", "linh-nguyen", "minh-tran"], users.Keys.Order());
+        Guid outsider;
+        using (var scope = f.Services.CreateScope())
+            outsider = scope.ServiceProvider.GetRequiredService<PrQuality.Access.AccessDbContext>().Identities.First(i => i.Login == "khoa-le").UserId;
+        Assert.Equal("unknown_subject", await (await owner.Put($"{url}/assignments", new { items = new object[] { new { subjectKind = "user", subjectId = outsider, roleId = viewer } } })).ErrorCode());
+        Assert.Equal("unknown_member", await (await owner.Post($"{url}/groups", new { name = "Ngoài repo", members = new[] { outsider } })).ErrorCode());
         await (await owner.Put($"{url}/assignments", new { items = new object[]
         {
             new { subjectKind = "user", subjectId = users["linh-nguyen"], roleId = noAi },

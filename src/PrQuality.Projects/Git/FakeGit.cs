@@ -129,6 +129,14 @@ public sealed class FakeGitHost(FakeGitDbContext db, GitIdentityTokens identityT
         return (await db.Grants.AsNoTracking().FirstOrDefaultAsync(g => g.RepoId == repo.Id && g.UserId == identity.GitUserId, ct))?.Permission;
     }
 
+    public async Task<Dictionary<string, string>?> ListCollaboratorsAsync(GitServer s, GitIdentity viewer, GitRepoRef r, CancellationToken ct)
+    {
+        if (await identityTokens.GetAsync(s, viewer, ct) is null) return null;
+        var repo = await db.Repos.AsNoTracking().FirstOrDefaultAsync(x => x.ServerId == s.Id && x.FullName == r.FullName, ct);
+        if (repo is null) return null;
+        return await db.Grants.AsNoTracking().Where(g => g.RepoId == repo.Id).ToDictionaryAsync(g => g.UserId, g => g.Permission, ct);
+    }
+
     public async Task<List<GitRepoSummary>> ListUserReposAsync(GitServer s, GitIdentity identity, CancellationToken ct) =>
         (await identityTokens.GetAsync(s, identity, ct)) is null ? throw AppException.Forbidden("git_identity_required", "Cần liên kết lại tài khoản Git.") :
         await db.Grants.AsNoTracking().Where(g => g.UserId == identity.GitUserId)
