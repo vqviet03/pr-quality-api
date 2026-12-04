@@ -124,3 +124,28 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         return new JobOutcome.Done(new { generated = generated.Count, verificationRun = vr.Id });
     }
 }
+
+/// <summary>Which findings Runbox may show: a run of the app reproduced them and captured the screen (a failed test with a screenshot).</summary>
+public sealed class ReviewFindingSource(ReviewDbContext db, ExecutionDbContext execution) : IFindingSource
+{
+    public async Task<FindingSeed?> GetAsync(Guid findingId, CancellationToken ct)
+    {
+        var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == findingId, ct);
+        if (f is null) return null;
+        var shown = await ShownAsync([f], ct);
+        return new FindingSeed(f.Id, f.Code, f.Title, f.PrId, f.RepoId, shown.Contains(f.Id));
+    }
+
+    public async Task<List<Guid>> UiReproducedAsync(Guid prId, CancellationToken ct) =>
+        (await ShownAsync(await db.Findings.AsNoTracking().Where(x => x.PrId == prId).ToListAsync(ct), ct)).ToList();
+
+    private async Task<HashSet<Guid>> ShownAsync(IReadOnlyList<Finding> findings, CancellationToken ct)
+    {
+        var evidence = findings.ToDictionary(f => f.Id, f => Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>())
+            .Where(e => e.Type == "run" && e.Status == "failed").SelectMany(e => e.ArtifactIds ?? []).ToList());
+        var ids = evidence.Values.SelectMany(x => x).Distinct().ToList();
+        if (ids.Count == 0) return [];
+        var images = (await execution.Artifacts.AsNoTracking().Where(a => ids.Contains(a.Id) && a.DeletedAt == null && a.ContentType.StartsWith("image/")).Select(a => a.Id).ToListAsync(ct)).ToHashSet();
+        return evidence.Where(e => e.Value.Any(images.Contains)).Select(e => e.Key).ToHashSet();
+    }
+}

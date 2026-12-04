@@ -240,6 +240,8 @@ public static class ExecutionEndpoints
         await auth.RequireAsync(a.RepoId, RepoAction.Read);
     }
 
+    public const string ScopeMessage = "Runbox chỉ mở cho lỗi giao diện đã tái hiện được khi chạy app, hoặc giải pháp của lỗi đó.";
+
     public const string MockOnlyMessage = "Tạm thời chỉ hỗ trợ dữ liệu giả lập: runner không nhận cấu hình hay biến môi trường bí mật của người dùng.";
 
     private static async Task<bool> RunModeAsync(string? mode, bool confirm, Guid repoId, RepoAuthorizer auth, IConfiguration config)
@@ -258,7 +260,7 @@ public static class ExecutionEndpoints
     /// <param name="idleLeft">Seconds before the session stops for lack of activity (from the live presence when known).</param>
     private static object SessionDto(RunboxSession s, IClock clock, int? idleLeft = null, string? previewBase = null) => new
     {
-        s.Id, s.Code, s.RepoId, s.PrId, s.PrNumber, s.CommitSha, s.SolutionId, s.SolutionLabel, s.DraftVersion, s.WorkspaceVersion, s.Status, s.EndReason,
+        s.Id, s.Code, s.RepoId, s.PrId, s.PrNumber, s.CommitSha, s.FindingId, s.FindingCode, s.SolutionId, s.SolutionLabel, s.DraftVersion, s.WorkspaceVersion, s.Status, s.EndReason,
         s.CreatedAt, s.ExpiresAt, s.LastSeq, s.DataMode, remainingSeconds = s.Status == "Ended" ? 0 : idleLeft ?? Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
         tools = Json.Deserialize(s.ToolsJson, Array.Empty<string>()), settings = Json.Deserialize(s.SettingsJson, new RunboxSettings()),
         previewBase = previewBase ?? $"/v1/runbox/{s.Id}/preview/",
@@ -279,45 +281,48 @@ public static class ExecutionEndpoints
         });
 
         g.MapPost("", async (OpenRunboxRequest req, RepoAuthorizer auth, ProjectsDbContext projects, ExecutionDbContext db,
-            IEnumerable<IDraftSource> drafts, RunboxEngine engine, RunboxLive live, RunboxEvents events, ICurrentUser user, IClock clock, IConfiguration config, IAuditSink audit, IRunner runner) =>
+            IEnumerable<IDraftSource> drafts, IEnumerable<IFindingSource> findingSources, RunboxEngine engine, RunboxLive live, RunboxEvents events, ICurrentUser user, IClock clock, IConfiguration config, IAuditSink audit, IRunner runner) =>
         {
-            if ((req.PrId is null) == (req.RepoId is null))
-                throw AppException.BadRequest("runbox_source", "Chọn một dự án hoặc một PR để chạy thử.");
-            var mode = req.DataMode ?? (req.RepoId is null ? "profile" : "mock");
+            // Runbox shows one reproduced UI bug or one of its solutions; the whole project, a branch or a whole PR is not run.
+            if (req.PrId is null || req.SolutionId is null && req.FindingId is null)
+                throw AppException.BadRequest("runbox_scope", ScopeMessage);
+            var mode = req.DataMode ?? "profile";
             if (mode is not ("profile" or "mock" or "configured") || mode == "configured" && req.Confirm != true)
                 throw AppException.BadRequest("runbox_data_mode", "Xác nhận trước khi dùng cấu hình thử nghiệm.");
-            var pr = req.PrId is { } id
-                ? await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id) ?? throw AppException.NotFoundOrForbidden("pull request")
-                : null;
             if (mode == "configured" && !MockCoverage.ConfiguredAllowed(config)) throw AppException.Conflict("runner_mock_only", MockOnlyMessage);
-            var repoId = pr?.RepoId ?? req.RepoId!.Value;
+            var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
+            var repoId = pr.RepoId;
             var a = await auth.RequireAsync(repoId, RepoAction.Operate);
             if (mode == "configured") await auth.RequireAsync(repoId, RepoAction.Configure);
+            DraftSeed? seed = null;
+            if (req.SolutionId is { } sid)
+            {
+                seed = await drafts.First().GetAsync(sid, req.DraftVersion, default);
+                if (seed is null || seed.RepoId != repoId || seed.PrId != pr.Id)
+                    throw AppException.NotFoundOrForbidden("giải pháp");
+            }
+            var findingId = seed?.FindingId ?? req.FindingId!.Value;
+            var finding = findingSources.FirstOrDefault() is { } source ? await source.GetAsync(findingId, default) : null;
+            if (finding is null || finding.PrId != pr.Id) throw AppException.NotFoundOrForbidden("phát hiện");
+            if (!finding.UiReproduced) throw AppException.Conflict("runbox_scope", ScopeMessage);
             var profile = await projects.Runtimes.AsNoTracking().FirstOrDefaultAsync(r => r.RepoId == repoId);
             if (profile is { Enabled: false }) throw AppException.Conflict("runtime_disabled", "Runner đã được tắt trên dự án.");
             var limit = config.GetValue("Runbox:MaxActivePerUser", 2);
             if (await db.Sessions.CountAsync(s => s.OwnerUserId == user.UserId && s.Status != "Ended" && s.Status != "Failed") >= limit)
                 throw new AppException(429, "runbox_limit", $"Mỗi người dùng được mở tối đa {limit} phiên Runbox cùng lúc. Dừng phiên cũ trước.");
-            DraftSeed? seed = null;
-            if (req.SolutionId is { } sid)
-            {
-                seed = await drafts.First().GetAsync(sid, req.DraftVersion, default);
-                if (seed is null || seed.RepoId != repoId || seed.PrId != pr?.Id)
-                    throw AppException.NotFoundOrForbidden("giải pháp");
-            }
             var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
             var now = clock.UtcNow;
             var s = new RunboxSession
             {
                 Id = Guid.NewGuid(), Code = $"RB-{Random.Shared.Next(100, 999)}{Random.Shared.Next(0, 9)}", OrgId = a.Repo.OrgId, OwnerUserId = user.UserId, RepoId = repoId, DataMode = mode,
-                PrId = pr?.Id, PrNumber = pr?.Number ?? 0, CommitSha = seed?.BaseSha ?? pr?.HeadSha ?? "", SolutionId = seed?.SolutionId, SolutionLabel = seed?.Label, DraftVersion = seed?.Version,
+                PrId = pr.Id, PrNumber = pr.Number, CommitSha = seed?.BaseSha ?? pr.HeadSha, FindingId = finding.Id, FindingCode = finding.Code, SolutionId = seed?.SolutionId, SolutionLabel = seed?.Label, DraftVersion = seed?.Version,
                 ToolsJson = mode == "configured" ? "[\"web\"]" : profile?.ToolsJson ?? "[\"web\",\"terminal\",\"http\"]", CreatedAt = now, ExpiresAt = now + RunboxOptions.Of(config).Idle, LastHeartbeat = now, RunnerId = runner.Id,
                 SettingsJson = Json.Serialize(new RunboxSettings { Route = rc.DefaultRoute, Viewport = rc.Viewports.FirstOrDefault() ?? [1280, 800] }),
             };
             db.Sessions.Add(s);
             await db.SaveChangesAsync();
             live.PresenceOf(s.Id, now);
-            await audit.WriteAsync("runbox.opened", "runbox", s.Id.ToString(), new { s.Code, s.PrNumber, s.SolutionLabel, s.DraftVersion, s.DataMode }, repoId);
+            await audit.WriteAsync("runbox.opened", "runbox", s.Id.ToString(), new { s.Code, s.PrNumber, s.FindingCode, s.SolutionLabel, s.DraftVersion, s.DataMode }, repoId);
             _ = Task.Run(() => engine.StartAsync(s.Id, seed?.Changes, rc));
             return Ok(SessionDto(s, clock));
         });
@@ -330,6 +335,13 @@ public static class ExecutionEndpoints
         });
 
         // What runs may use: while configured mode is off, only synthetic data (mocks) and the repository's own mock modes.
+        g.MapGet("/eligible", async (Guid prId, ProjectsDbContext projects, RepoAuthorizer auth, IEnumerable<IFindingSource> sources, CancellationToken ct) =>
+        {
+            var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == prId, ct) ?? throw AppException.NotFoundOrForbidden("pull request");
+            await auth.RequireAsync(pr.RepoId, RepoAction.Read);
+            return Ok(new { findingIds = sources.FirstOrDefault() is { } source ? await source.UiReproducedAsync(prId, ct) : [] });
+        });
+
         g.MapGet("/policy", (IConfiguration config) => Ok(new
         {
             configuredAllowed = MockCoverage.ConfiguredAllowed(config),
@@ -823,7 +835,7 @@ public sealed class RunboxSettings
 
 public sealed record StartRunRequest(Guid PrId, Guid[] ScenarioIds, string? DataMode = null, bool Confirm = false);
 public sealed record RetryRunRequest(string? DataMode = null, bool Confirm = false);
-public sealed record OpenRunboxRequest(Guid? PrId, Guid? SolutionId, int? DraftVersion, Guid? RepoId = null, string? DataMode = null, bool? Confirm = null);
+public sealed record OpenRunboxRequest(Guid? PrId, Guid? SolutionId, int? DraftVersion, Guid? FindingId = null, string? DataMode = null, bool? Confirm = null);
 public sealed record RetryChoiceRequest(string? Choice);
 public sealed record RunboxInputsRequest(Dictionary<string, string>? Values, DateTimeOffset? ExpiresAt = null);
 public sealed record ChatRequest(string Text);

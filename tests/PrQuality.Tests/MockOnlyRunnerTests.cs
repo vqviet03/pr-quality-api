@@ -13,7 +13,7 @@ public sealed class MockOnlyRunnerTests(NoWorkerFactory f) : IClassFixture<NoWor
         var policy = await owner.GetData("/v1/runbox/policy");
         Assert.False(policy.GetProperty("configuredAllowed").GetBoolean());
 
-        var open = await owner.Post("/v1/runbox", new { repoId = Guid.NewGuid(), dataMode = "configured", confirm = true });
+        var open = await owner.Post("/v1/runbox", new { prId = Guid.NewGuid(), findingId = Guid.NewGuid(), dataMode = "configured", confirm = true });
         Assert.Equal(HttpStatusCode.Conflict, open.StatusCode);
         Assert.Contains("runner_mock_only", await open.Content.ReadAsStringAsync());
 

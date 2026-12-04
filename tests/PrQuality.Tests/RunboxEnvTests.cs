@@ -28,9 +28,9 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
         await sp.GetRequiredService<ExecutionDbContext>().Environments.Where(e => e.RepoId == repoId).ExecuteDeleteAsync();
     }
 
-    private static async Task<(string Id, CancellationTokenSource Beat)> OpenAsync(HttpClient c, string prId)
+    private async Task<(string Id, CancellationTokenSource Beat)> OpenAsync(HttpClient c, string prId)
     {
-        var session = await (await c.Post("/v1/runbox", new { prId })).Data();
+        var session = await (await c.Post("/v1/runbox", new { prId, findingId = await Flows.UiFinding(f, prId) })).Data();
         var id = session.GetProperty("id").GetString()!;
         var beat = new CancellationTokenSource();
         _ = Task.Run(async () => { while (!beat.IsCancellationRequested) { try { await c.Post($"/v1/runbox/{id}/heartbeat"); await Task.Delay(2000, beat.Token); } catch { } } });
