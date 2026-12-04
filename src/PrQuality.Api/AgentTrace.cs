@@ -17,6 +17,30 @@ public static class TraceView
         r.Status is "Failed" or "Interrupted" || steps.Any(s => s.Name == "invalid_output" && s.Detail.StartsWith("Kết quả không đúng mẫu, hết lượt", StringComparison.Ordinal));
 }
 
+public static partial class AiQuality
+{
+    /// <summary>
+    /// The reasons listed in a rejected-answer step, folded so the same mistake counts once: indexes, numbers and quoted values
+    /// become placeholders ("findings[3].line 120 …" and "findings[0].line 7 …" are one reason).
+    /// </summary>
+    public static IEnumerable<string> Reasons(string detail) => detail.Split('\n').Skip(1)
+        .Where(l => l.StartsWith("- ", StringComparison.Ordinal)).Select(l => Fold(l[2..]));
+
+    public static string Fold(string reason)
+    {
+        var r = Quoted().Replace(reason, "\"…\"");
+        r = Index().Replace(r, "[n]");
+        r = Number().Replace(r, "N");
+        r = Trailing().Replace(r, "");   // the list of valid values that ends a reason
+        return r.Length > 160 ? r[..160] + "…" : r;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex("\"[^\"]*\"")] private static partial System.Text.RegularExpressions.Regex Quoted();
+    [System.Text.RegularExpressions.GeneratedRegex(@"\[\d+\]")] private static partial System.Text.RegularExpressions.Regex Index();
+    [System.Text.RegularExpressions.GeneratedRegex(@"\b\d+\b")] private static partial System.Text.RegularExpressions.Regex Number();
+    [System.Text.RegularExpressions.GeneratedRegex(@"\s*\([^()]*\)\.?$")] private static partial System.Text.RegularExpressions.Regex Trailing();
+}
+
 public static class AgentTraceEndpoints
 {
     private static readonly string[] Kinds = ["review_run", "solution", "finding", "ask", "runbox", "runbox_env", "map", "run"];
@@ -127,6 +151,45 @@ public static class AgentTraceEndpoints
             // Runs of the app on the runner for the same task (verification, reproduction, screenshots), with their errors,
             // shown in the same trace; they are not AI calls, so they never count in AI usage or costs.
             return new { data = agentRuns.Concat(runnerRuns.Select(r => (r.At, r.Data))).OrderByDescending(x => x.Item1).Select(x => x.Item2) };
+        });
+
+        // How well each agent follows its contract: how often its answers were sent back, given up on or used without their bad
+        // items, and the most frequent reasons (numbers and quoted values folded together), so prompts and schemas can be fixed
+        // where it matters. Managers only.
+        app.MapGet("/v1/admin/ai-quality", async (int? days, AiDbContext ai, PrQuality.Access.AccessPolicy policy, ICurrentUser user) =>
+        {
+            await policy.RequireAsync(PrQuality.Access.Permissions.OpsHealth);
+            var since = DateTimeOffset.UtcNow.AddDays(-Math.Clamp(days ?? 7, 1, 90));
+            var runs = await ai.AgentRuns.AsNoTracking().Where(r => r.OrgId == user.OrgId && r.CreatedAt >= since)
+                .Select(r => new { r.Id, r.Role, r.Status }).ToListAsync();
+            var ids = runs.Select(r => r.Id).ToList();
+            var steps = await ai.AgentSteps.AsNoTracking().Where(s => s.Name == "invalid_output" && ids.Contains(s.RunId)).Select(s => new { s.RunId, s.Detail }).ToListAsync();
+            var byRun = steps.GroupBy(s => s.RunId).ToDictionary(g => g.Key, g => g.Select(x => x.Detail).ToList());
+            static string Kind(string d) => d.StartsWith("Kết quả không đúng mẫu, đã yêu cầu", StringComparison.Ordinal) ? "retried"
+                : d.StartsWith("Kết quả không đúng mẫu, hết lượt", StringComparison.Ordinal) ? "gave_up" : d.StartsWith("Đã dùng kết quả", StringComparison.Ordinal) ? "salvaged" : "other";
+            var roles = runs.GroupBy(r => r.Role).Select(g =>
+            {
+                var kinds = g.Select(r => byRun.TryGetValue(r.Id, out var d) ? d.Select(Kind).ToList() : []).ToList();
+                var calls = g.Count();
+                var retried = kinds.Count(k => k.Contains("retried"));
+                var errors = g.SelectMany(r => byRun.GetValueOrDefault(r.Id) ?? []).SelectMany(AiQuality.Reasons).ToList();
+                return new
+                {
+                    role = g.Key, calls, retried, gaveUp = kinds.Count(k => k.Contains("gave_up")), salvaged = kinds.Count(k => k.Contains("salvaged")),
+                    providerFailed = g.Count(r => r.Status is "Failed" or "Interrupted"),
+                    retryRate = calls == 0 ? 0 : Math.Round((double)retried / calls, 3),
+                    topErrors = errors.GroupBy(e => e).OrderByDescending(e => e.Count()).Take(6).Select(e => new { reason = e.Key, count = e.Count() }),
+                };
+            }).OrderByDescending(x => x.retryRate).ThenByDescending(x => x.calls).ToList();
+            return new
+            {
+                data = new
+                {
+                    days = Math.Clamp(days ?? 7, 1, 90), calls = runs.Count, retried = roles.Sum(r => r.retried), gaveUp = roles.Sum(r => r.gaveUp), salvaged = roles.Sum(r => r.salvaged),
+                    roles,
+                    topErrors = steps.SelectMany(s => AiQuality.Reasons(s.Detail)).GroupBy(e => e).OrderByDescending(e => e.Count()).Take(10).Select(e => new { reason = e.Key, count = e.Count() }),
+                },
+            };
         });
 
         // Managers look up the code a user quotes: every review, scan, job, app run or agent call it may stand for, with the full

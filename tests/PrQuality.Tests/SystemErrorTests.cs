@@ -50,6 +50,13 @@ public sealed class SystemErrorTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Contains("role \\\"admin\\\"", all.Single(r => r.GetProperty("id").GetGuid() == failed).GetRawText());
         var found = await owner.GetData($"/v1/admin/errors/{code}");
         Assert.Contains("role \\\"admin\\\"", found.GetProperty("agentRuns").GetRawText());
+
+        // The managers' view of how well agents follow their contracts counts these attempts.
+        Assert.Equal("permission_denied", await (await member.GetAsync("/v1/admin/ai-quality")).ErrorCode());
+        var quality = await owner.GetData("/v1/admin/ai-quality?days=7");
+        Assert.True(quality.GetProperty("retried").GetInt32() >= 1);
+        Assert.True(quality.GetProperty("gaveUp").GetInt32() >= 1);
+        Assert.Contains(quality.GetProperty("roles").EnumerateArray(), r => r.GetProperty("retryRate").GetDouble() > 0 && r.GetProperty("topErrors").GetArrayLength() > 0);
     }
 
     [Fact]
@@ -58,5 +65,18 @@ public sealed class SystemErrorTests(ApiFactory f) : IClassFixture<ApiFactory>
         var id = Guid.NewGuid();
         Assert.Equal(id.ToString("N")[..8], SystemErrors.Prefix(SystemErrors.Code(id)));
         Assert.Null(SystemErrors.Prefix("not a code"));
+    }
+}
+
+public sealed class AiQualityFoldTests
+{
+    [Fact]
+    public void The_same_mistake_counts_once_whatever_its_index_value_or_list()
+    {
+        var a = PrQuality.Api.AiQuality.Fold("findings[3] \"Log thừa\": path \"src/a.ts\" không có trong các file được cung cấp (chép đúng đường dẫn; các file: x, y).");
+        var b = PrQuality.Api.AiQuality.Fold("findings[0] \"Sai\": path \"lib/b.ts\" không có trong các file được cung cấp (chép đúng đường dẫn; các file: z).");
+        Assert.Equal(a, b);
+        Assert.Equal(["x: thiếu"], PrQuality.Api.AiQuality.Reasons("Kết quả không đúng mẫu, đã yêu cầu AI làm lại:\n- x: thiếu").ToList());
+        Assert.Contains("condition (khi nào xảy ra) không được trống", PrQuality.Api.AiQuality.Fold("findings[1] \"t\": condition (khi nào xảy ra) không được trống."));
     }
 }
