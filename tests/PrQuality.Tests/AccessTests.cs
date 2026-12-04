@@ -65,7 +65,7 @@ public sealed class AccessTests(ApiFactory f) : IClassFixture<ApiFactory>
 
         Assert.Equal("operate", (await owner.GetData($"/v1/pulls/{prId}")).GetProperty("access").GetProperty("state").GetString());
         Assert.Equal("read_only", (await reader.GetData($"/v1/pulls/{prId}")).GetProperty("access").GetProperty("state").GetString());
-        Assert.Equal("action_denied", await (await reader.Post("/v1/runbox", new { prId })).ErrorCode());
+        Assert.Equal("action_denied", await (await reader.Post("/v1/runbox", new { prId, findingId = Guid.NewGuid() })).ErrorCode());
 
         // Outsider: no list entries, no search hits, deep links answer like a missing PR (no content leaks).
         Assert.Empty((await outsider.GetData("/v1/pulls")).GetProperty("items").EnumerateArray());

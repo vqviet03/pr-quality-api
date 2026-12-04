@@ -291,7 +291,8 @@ public sealed class ArtifactJanitor(IServiceScopeFactory scopes, IClock clock, I
                     await db.Artifacts.Where(a => a.OrgId == p.OrgId && a.Kind == p.ArtifactKind && a.DeletedAt == null)
                         .ExecuteUpdateAsync(s => s.SetProperty(a => a.ExpiresAt, a => a.CreatedAt.AddDays(p.TtlDays)), stop);
                 var now = clock.UtcNow;
-                foreach (var a in await db.Artifacts.Where(a => a.DeletedAt == null && a.ExpiresAt < now).Take(500).ToListAsync(stop))
+                // Files of Runbox sessions that no longer exist (removed history) go too.
+                foreach (var a in await db.Artifacts.Where(a => a.DeletedAt == null && (a.ExpiresAt < now || a.SessionId != null && !db.Sessions.Any(x => x.Id == a.SessionId))).Take(500).ToListAsync(stop))
                 {
                     await store.DeleteAsync(a.StorageKey, stop);
                     a.DeletedAt = now;

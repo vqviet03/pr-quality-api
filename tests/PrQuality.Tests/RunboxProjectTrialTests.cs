@@ -10,30 +10,40 @@ namespace PrQuality.Tests;
 public sealed class RunboxProjectTrialTests(ConfiguredRunnerFactory f) : IClassFixture<ConfiguredRunnerFactory>
 {
     [Fact]
-    public async Task Project_mock_trial_uses_default_branch_without_a_pull_request()
+    public async Task Runbox_opens_only_for_a_ui_reproduced_finding_or_its_solution()
     {
-        var owner = await f.LoginAsync("minh-tran");
-        var (repo, sha) = await DefaultBranchAsync();
-        var opened = await (await owner.Post("/v1/runbox", new { repoId = repo, dataMode = "mock" })).Data();
-        var id = opened.GetProperty("id").GetString()!;
-        Assert.Equal(JsonValueKind.Null, opened.GetProperty("prId").ValueKind);
-        using var beat = KeepOpen(owner, id);
-        try
+        var (owner, prId) = await Flows.Reviewed(f);
+        var (repo, _) = await DefaultBranchAsync();
+        // The whole project, a branch or a whole pull request is no longer run.
+        Assert.Equal("runbox_scope", await (await owner.Post("/v1/runbox", new { repoId = repo, dataMode = "mock" })).ErrorCode());
+        Assert.Equal("runbox_scope", await (await owner.Post("/v1/runbox", new { prId })).ErrorCode());
+        Assert.False((await owner.GetData($"/v1/projects/{repo}")).GetProperty("runboxTrial").GetBoolean());
+
+        // A finding not reproduced on screen gets no Runbox; one reproduced with a screenshot does.
+        using (var scope = f.Services.CreateScope())
         {
-            var ready = await WaitFor(owner, id, "Ready");
-            Assert.Equal(sha, ready.GetProperty("commitSha").GetString());
-            var health = await owner.GetAsync($"/v1/runbox/{id}/preview/health");
-            Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+            var review = scope.ServiceProvider.GetRequiredService<PrQuality.Review.ReviewDbContext>();
+            var pr = Guid.Parse(prId);
+            await review.Findings.Where(x => x.PrId == pr).ExecuteUpdateAsync(u => u.SetProperty(x => x.EvidenceJson, "[]"));
+            var other = await review.Findings.Where(x => x.PrId == pr).OrderByDescending(x => x.Code).Select(x => x.Id).FirstAsync();
+            Assert.Equal("runbox_scope", await (await owner.Post("/v1/runbox", new { prId, findingId = other })).ErrorCode());
         }
-        finally { beat.Cancel(); await owner.Post($"/v1/runbox/{id}/stop"); }
+        var findingId = await Flows.UiFinding(f, prId);
+        var eligible = (await owner.GetData($"/v1/runbox/eligible?prId={prId}")).GetProperty("findingIds").EnumerateArray().Select(x => x.GetString()).ToList();
+        Assert.Equal([findingId], eligible);
+        var opened = await (await owner.Post("/v1/runbox", new { prId, findingId, dataMode = "mock" })).Data();
+        var id = opened.GetProperty("id").GetString()!;
+        Assert.Equal(findingId, opened.GetProperty("findingId").GetString());
+        await owner.Post($"/v1/runbox/{id}/stop");
     }
 
     [Fact]
     public async Task Configured_trial_pauses_twice_and_resumes_without_revealing_supplied_values()
     {
-        var owner = await f.LoginAsync("minh-tran");
-        var (repo, sha) = await DefaultBranchAsync();
+        var (owner, prId) = await Flows.Reviewed(f);
+        var findingId = await Flows.UiFinding(f, prId);
         using var scope = f.Services.CreateScope();
+        var sha = (await scope.ServiceProvider.GetRequiredService<ProjectsDbContext>().Pulls.SingleAsync(p => p.Id == Guid.Parse(prId))).HeadSha;
         var git = scope.ServiceProvider.GetRequiredService<FakeGitDbContext>();
         var saved = await git.Commits.SingleAsync(c => c.Sha == sha);
         var original = saved.FilesJson;
@@ -49,9 +59,9 @@ public sealed class RunboxProjectTrialTests(ConfiguredRunnerFactory f) : IClassF
         await git.SaveChangesAsync();
         try
         {
-            var rejected = await owner.Post("/v1/runbox", new { repoId = repo, dataMode = "configured" });
+            var rejected = await owner.Post("/v1/runbox", new { prId, findingId, dataMode = "configured" });
             Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
-            var opened = await (await owner.Post("/v1/runbox", new { repoId = repo, dataMode = "configured", confirm = true })).Data();
+            var opened = await (await owner.Post("/v1/runbox", new { prId, findingId, dataMode = "configured", confirm = true })).Data();
             var id = opened.GetProperty("id").GetString()!;
             using var beat = KeepOpen(owner, id);
             try

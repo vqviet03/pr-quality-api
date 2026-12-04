@@ -132,7 +132,7 @@ public sealed class RetryDecisionTests(FlakyRunnerFactory f) : IClassFixture<Fla
         var (owner, pr) = await Flows.Reviewed(f);
         f.FailMessage = "Runner VM đang khởi động lại.";
         Interlocked.Exchange(ref f.FailPrepares, 1);
-        var id = (await (await owner.Post("/v1/runbox", new { prId = pr })).Data()).GetProperty("id").GetString();
+        var id = (await (await owner.Post("/v1/runbox", new { prId = pr, findingId = await Flows.UiFinding(f, pr) })).Data()).GetProperty("id").GetString();
         using var beat = new CancellationTokenSource();
         _ = Task.Run(async () => { while (!beat.IsCancellationRequested) { try { await owner.Post($"/v1/runbox/{id}/heartbeat"); await Task.Delay(2000, beat.Token); } catch { } } });
         try
