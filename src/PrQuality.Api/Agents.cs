@@ -501,7 +501,7 @@ public static class AgentContracts
         [AgentRole.Explainer.Name] = [C<PrQuality.Review.AgentAnswerHandler.AnswerDetails>(), C<PrQuality.Review.FindingDiagramAnswer>(), C<PrQuality.Review.SolutionDiagramAnswer>(), C<PrQuality.Fixes.CheckAskAnswer>()],
         [AgentRole.FixProposer.Name] = [C<PrQuality.Fixes.FixProposalAnswer>(), C<PrQuality.Execution.ChatTail>()],
         [AgentRole.ProjectMapper.Name] = [C<PrQuality.Projects.MapContent>()],
-        [AgentRole.RunboxEnv.Name] = [C<PrQuality.Execution.EnvProposal>(), C<PrQuality.Execution.EnvDiagnosis>(), C<PrQuality.Execution.GuideAnswer>(), C<PrQuality.Execution.RetryAdvice>()],
+        [AgentRole.RunboxEnv.Name] = [C<PrQuality.Execution.EnvProposalAnswer>(), C<PrQuality.Execution.EnvCause>(), C<PrQuality.Execution.EnvPatchAnswer>(), C<PrQuality.Execution.GuideAnswer>(), C<PrQuality.Execution.RetryAdvice>()],
         [AgentRole.SecurityReviewer.Name] = [C<PrQuality.Review.SecurityAnswer>()],
         [AgentRole.SecurityRefuter.Name] = [C<PrQuality.Review.RefuterAnswer>()],
         [AgentRole.SolutionChecker.Name] = [C<PrQuality.Fixes.CheckPlan>(), C<PrQuality.Fixes.CheckJudgement>(), C<PrQuality.Fixes.LatentReview>()],

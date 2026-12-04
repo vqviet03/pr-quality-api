@@ -240,7 +240,9 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
                 "summary explains what is wrong in that block, in the developer's language. There are no criteria: verdicts and previous are empty." + ReviewRules.Format + RepoTools.Hint(toolCalls),
                 $"Commit {head[..7]} of {branch}. Files {read + 1}–{read + batch.Count} of {files.Count}.\n\n{body}",
                 new ReviewerContext([], sample), batch.Select(b => $"{b.File.Path}@{head[..7]}"), ct,
-                new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls), a => batchRules.Check(a), salvage: batchRules.Salvage);
+                new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls)
+                { Enums = new Dictionary<string, IReadOnlyCollection<string>> { ["findings.path"] = batchRules.Files.Keys.ToList() } },
+                a => batchRules.Check(a), salvage: batchRules.Salvage);
             var res = answer.Last;
             await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
             var output = batchRules.Locate(answer.Value).ToOutput();
@@ -317,7 +319,9 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             "summary explains what is wrong in that block, in the developer's language. There are no criteria: verdicts and previous are empty." + ReviewRules.Format + RepoTools.Hint(toolCalls),
             $"Commit {head[..7]} of {branch}. Scope: {(paths.Length == 0 ? "whole repository" : string.Join(", ", paths))}. {files.Count} source files; the largest:\n{listing}",
             new ReviewerContext([], sample), sample.Select(f => $"{f.Path}@{head[..7]}"), ct,
-            new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls), a => quickRules.Check(a), salvage: quickRules.Salvage);
+            new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls)
+            { Enums = new Dictionary<string, IReadOnlyCollection<string>> { ["findings.path"] = quickRules.Files.Keys.ToList() } },
+            a => quickRules.Check(a), salvage: quickRules.Salvage);
         var res = answer.Last;
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         run.AgentRunsJson = Json.Serialize(answer.RunIds);
@@ -487,7 +491,9 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             "unverified: it needs running the app to tell; needs_clarification: the requirement is too vague. findings and previous are empty." + ReviewRules.Format + RepoTools.Hint(toolCalls),
             $"Requirements:\n{string.Join("\n", reqs.Select(r => $"{r.Code}: {r.Text}"))}",
             new ReviewerContext(reqs.Select(r => (r.Code, r.Text)).ToList(), sample), reqs.Select(r => r.Code), ct,
-            new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls), a => verdictRules.Check(a));
+            new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls)
+            { Enums = new Dictionary<string, IReadOnlyCollection<string>> { ["verdicts.code"] = verdictRules.Criteria } },
+            a => verdictRules.Check(a));
         var res = checkAnswer.Last;
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Concat(readAnswer.RunIds).Concat(checkAnswer.RunIds));

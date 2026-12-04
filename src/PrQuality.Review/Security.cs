@@ -217,7 +217,7 @@ public sealed class SecurityAnswerRules
             var at = $"findings[{i}] \"{(f.Title.Length > 50 ? f.Title[..50] + "…" : f.Title)}\"";
             if (string.IsNullOrWhiteSpace(f.Title) || string.IsNullOrWhiteSpace(f.Summary)) errors.Add($"{at}: title và summary không được trống.");
             else if (f.Title.Length > 160) errors.Add($"{at}: title tối đa 160 ký tự (đang {f.Title.Length}); đưa chi tiết vào summary.");
-            if (!ids.Contains(f.Category)) errors.Add($"{at}: category \"{f.Category}\" phải là mã mục trong checklist.");
+            if (!ids.Contains(f.Category)) errors.Add($"{at}: category \"{f.Category}\" phải là mã mục trong checklist ({string.Join(", ", ids)}).");
             if (!System.Text.RegularExpressions.Regex.IsMatch(f.Cwe ?? "", @"^CWE-\d+$")) errors.Add($"{at}: cwe phải có dạng CWE-<số>.");
             if (string.IsNullOrWhiteSpace(f.Attack)) errors.Add($"{at}: attack (tác động, ranh giới tin cậy bị ảnh hưởng) không được trống.");
             if (string.IsNullOrWhiteSpace(f.Fix)) errors.Add($"{at}: fix (thay đổi cần làm) không được trống.");
@@ -340,7 +340,13 @@ public sealed class SecurityReview(AgentRunner agents)
             SecurityPrompts.Reviewer + SecurityChecklist.Prompt() + SecurityPrompts.ReviewerOutput + (toolCalls > 0 ? Projects.Code.RepoTools.Hint(toolCalls) : ""),
             $"Scope: {scope}\n\n{material}" + (known.Count == 0 ? "" : "\n\nAlready reported (do not report again):\n" + string.Join("\n", known)),
             new SecurityFixtureContext(files), sources, ct,
-            new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, toolCalls),
+            new AgentCallOptions(prefix, toolCalls > 0 ? Projects.Code.RepoTools.Definitions : null, tools.RunAsync, toolCalls)
+            {
+                Enums = new Dictionary<string, IReadOnlyCollection<string>>
+                {
+                    ["coverage.category"] = SecurityChecklist.All.Select(c => c.Id).ToList(), ["findings.category"] = SecurityChecklist.All.Select(c => c.Id).ToList(),
+                },
+            },
             a => { foreach (var read in tools.Reads) shown.TryAdd(read.Split('@')[0].Split(':')[0], 0); return rules.Check(a); });
         runs.AddRange(answer.RunIds);
         var output = new SecurityAgentOutput(answer.Value.Boundaries, answer.Value.Coverage.Select(c => new SecurityCoverage(c.Category, c.Status, c.Note)).ToList(),
