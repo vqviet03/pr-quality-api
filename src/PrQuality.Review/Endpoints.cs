@@ -150,8 +150,9 @@ public static class ReviewEndpoints
             return Ok(new { total = rows.Count, page = pg, pageSize = size, items = rows.Skip((pg - 1) * size).Take(size), authors = pulls.Select(p => p.AuthorLogin).Distinct().Order() });
         });
 
-        g.MapGet("/pulls/{id:guid}", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
+        g.MapGet("/pulls/{id:guid}", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db, PrQuality.Access.AccessPolicy policy) =>
         {
+            var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
             var (pr, a) = await LoadPr(id, projects, auth);
             var latest = await LatestRun(db, id);
             var shown = await DisplayRun(db, id);
@@ -167,8 +168,8 @@ public static class ReviewEndpoints
                 },
                 repo = ProjectsEndpoints.RepoDto(a),
                 access = new { state = a.State, actions = a.Actions() },
-                latestRun = latest is null ? null : RunDto(latest, pr),
-                shownRun = shown is null ? null : RunDto(shown, pr),
+                latestRun = latest is null ? null : RunDto(latest, pr, full),
+                shownRun = shown is null ? null : RunDto(shown, pr, full),
                 criteria = reqs.GroupBy(r => r.Status).ToDictionary(x => x.Key, x => x.Count()),
                 findings = SeverityOrder.ToDictionary(s => s, s => findings.Count(f => f.Severity == s)),
                 topFinding = top is null ? null : FindingDto(top, shown, pr),
@@ -224,8 +225,9 @@ public static class ReviewEndpoints
 
         // Scan the whole repository again (also done once when the project is added).
         // Full repository scan: last run, findings, next scheduled run and the schedule (repository admins change it).
-        g.MapGet("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db, IClock clock, IConfiguration config) =>
+        g.MapGet("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db, IClock clock, IConfiguration config, PrQuality.Access.AccessPolicy policy) =>
         {
+            var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
             var a = await auth.RequireAsync(id, RepoAction.Read);
             var scan = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.RepoId == id && p.Kind == "repo_scan");
             var runs = scan is null ? [] : await db.Runs.AsNoTracking().Where(r => r.PrId == scan.Id).OrderByDescending(r => r.CreatedAt).Take(10).ToListAsync();
@@ -237,7 +239,7 @@ public static class ReviewEndpoints
                 settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
                 options = ScanOptions.For(a.Repo, null), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
                 nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
-                runs = runs.Select(r => new { r.Id, r.Status, r.StatusDetail, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, r.VerificationDetail, r.VerificationRunId, r.Verifying,
+                runs = runs.Select(r => new { r.Id, r.Status, StatusDetail = PublicDetail(r, full), systemError = r.Status == "Failed", errorCode = r.Status == "Failed" ? SystemErrors.Code(r.Id) : null, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, VerificationDetail = PublicVerification(r, full), r.VerificationRunId, r.Verifying,
                     security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null) }),
                 estimate = await EstimateAsync(a.Repo, projects, db, ScanOptions.For(a.Repo, null)),
                 defaultMaxCostUsd = config.GetValue("RepoScan:MaxCostUsd", 1.0m),
@@ -276,8 +278,9 @@ public static class ReviewEndpoints
             return Results.Json(new { data = new { queued = true, options } }, statusCode: StatusCodes.Status202Accepted);
         });
 
-        g.MapGet("/pulls/{id:guid}/requirements", async (Guid id, Guid? runId, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
+        g.MapGet("/pulls/{id:guid}/requirements", async (Guid id, Guid? runId, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db, PrQuality.Access.AccessPolicy policy) =>
         {
+            var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
             var (pr, _) = await LoadPr(id, projects, auth);
             var run = runId is null ? await DisplayRun(db, id) : await LatestRun(db, id, runId);
             if (run is null) return Ok(new { run = (object?)null, items = Array.Empty<object>() });
@@ -285,7 +288,7 @@ public static class ReviewEndpoints
             var reqs = await db.Requirements.AsNoTracking().Where(r => r.ReviewRunId == run.Id).OrderBy(r => r.Order).ToListAsync();
             return Ok(new
             {
-                run = RunDto(run, pr), summary = run.Summary, testGuide = run.TestGuide, descriptionVersion = run.DescVersion,
+                run = RunDto(run, pr, full), summary = run.Summary, testGuide = run.TestGuide, descriptionVersion = run.DescVersion,
                 plan = Json.Deserialize(run.PlanJson, new List<PlanItem>()),
                 items = reqs.Select(r => new
                 {
@@ -295,8 +298,9 @@ public static class ReviewEndpoints
             });
         });
 
-        g.MapGet("/pulls/{id:guid}/findings", async (Guid id, Guid? runId, string? severity, string? status, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
+        g.MapGet("/pulls/{id:guid}/findings", async (Guid id, Guid? runId, string? severity, string? status, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db, PrQuality.Access.AccessPolicy policy) =>
         {
+            var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
             var (pr, _) = await LoadPr(id, projects, auth);
             var run = runId is null ? await DisplayRun(db, id) : await LatestRun(db, id, runId);
             if (run is null) return Ok(new { run = (object?)null, items = Array.Empty<object>() });
@@ -314,13 +318,14 @@ public static class ReviewEndpoints
             var counts = FindingStatus.All.ToDictionary(s => s, s => all.Count(f => f.Status == s));
             return Ok(new
             {
-                run = RunDto(run, pr), items = list.OrderBy(f => Array.IndexOf(SeverityOrder, f.Severity)).ThenBy(f => f.Code).Select(f => FindingDto(f, run, pr)),
+                run = RunDto(run, pr, full), items = list.OrderBy(f => Array.IndexOf(SeverityOrder, f.Severity)).ThenBy(f => f.Code).Select(f => FindingDto(f, run, pr)),
                 counts = new { unresolved = all.Count(f => FindingStatus.IsActive(f.Status)), all = all.Count, byStatus = counts },
             });
         });
 
-        g.MapGet("/findings/{id:guid}", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user) =>
+        g.MapGet("/findings/{id:guid}", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user, PrQuality.Access.AccessPolicy policy) =>
         {
+            var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
             var (pr, a) = await LoadPr(f.PrId, projects, auth);
             var run = await db.Runs.AsNoTracking().FirstAsync(r => r.Id == f.ReviewRunId);
@@ -349,7 +354,7 @@ public static class ReviewEndpoints
             {
                 finding = FindingDto(f, run, pr), f.Condition, f.Impact, sources = Json.Deserialize(f.SourcesJson, new List<SourceRef>()),
                 requirement = req is null ? null : new { req.Id, req.Code, req.Text, req.Status, req.Rationale },
-                pr = new { pr.Id, pr.Number, pr.Title, pr.HeadSha, pr.HtmlUrl }, run = RunDto(run, pr), access = new { state = a.State, actions = a.Actions() },
+                pr = new { pr.Id, pr.Number, pr.Title, pr.HeadSha, pr.HtmlUrl }, run = RunDto(run, pr, full), access = new { state = a.State, actions = a.Actions() },
                 code, evidence,
                 artifacts = arts.Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)),
                 runs = runs.Select(r => ExecutionEndpoints.RunDto(r)),
@@ -377,13 +382,14 @@ public static class ReviewEndpoints
             });
         });
 
-        g.MapGet("/pulls/{id:guid}/history", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db) =>
+        g.MapGet("/pulls/{id:guid}/history", async (Guid id, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db, PrQuality.Access.AccessPolicy policy) =>
         {
+            var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
             var (pr, _) = await LoadPr(id, projects, auth);
             var runs = await db.Runs.AsNoTracking().Where(r => r.PrId == id).OrderByDescending(r => r.CreatedAt).ToListAsync();
             var revisions = await projects.Revisions.AsNoTracking().Where(r => r.PrId == id).OrderByDescending(r => r.CreatedAt).Select(r => new { r.Id, r.Kind, r.HeadSha, r.DescVersion, r.CreatedAt }).ToListAsync();
             var triggers = await projects.TriggerRuns.AsNoTracking().Where(t => t.PrId == id).OrderByDescending(t => t.CreatedAt).Take(50).ToListAsync();
-            return Ok(new { runs = runs.Select(r => RunDto(r, pr)), revisions, triggers });
+            return Ok(new { runs = runs.Select(r => RunDto(r, pr, full)), revisions, triggers });
         });
 
         // The diff with the code blocks the AI flagged: each annotation spans lines of the new file and explains the problem.
@@ -559,10 +565,21 @@ public static class ReviewEndpoints
         });
     }
 
-    public static object RunDto(ReviewRun r, PullRequest pr) => new
+    /// <summary>A review that stopped on an error is the system's fault, never the repository's: users see a code, managers the detail.</summary>
+    public static string? PublicDetail(ReviewRun r, bool full) =>
+        full || r.StatusDetail is null ? r.StatusDetail
+        : r.Status == "Failed" ? null
+        : r.StatusDetail.StartsWith("AI tạm lỗi", StringComparison.Ordinal) ? "Hệ thống AI tạm lỗi, đang tự thử lại." : r.StatusDetail;
+
+    /// <summary>A verification the runner could not finish is a system problem: others than managers see that and the run's code, not the runner's error.</summary>
+    public static string? PublicVerification(ReviewRun r, bool full) =>
+        full || r.VerificationDetail is null || !r.VerificationDetail.StartsWith("Kiểm thử chưa hoàn tất", StringComparison.Ordinal) ? r.VerificationDetail
+        : $"Kiểm thử chưa hoàn tất do lỗi hệ thống · mã {SystemErrors.Code(r.VerificationRunId ?? r.Id)}";
+
+    public static object RunDto(ReviewRun r, PullRequest pr, bool full = false) => new
     {
-        r.Id, r.Status, r.StatusDetail, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
-        r.VerificationRunId, r.VerificationDetail, r.ReusedFromRunId, r.DiffFilesTotal, r.DiffFilesLoaded, stale = r.IsStale(pr), currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
+        r.Id, r.Status, StatusDetail = PublicDetail(r, full), systemError = r.Status == "Failed", errorCode = r.Status == "Failed" ? SystemErrors.Code(r.Id) : null, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
+        r.VerificationRunId, VerificationDetail = PublicVerification(r, full), r.ReusedFromRunId, r.DiffFilesTotal, r.DiffFilesLoaded, stale = r.IsStale(pr), currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
         agentRuns = Json.Deserialize(r.AgentRunsJson, new List<Guid>()),
         security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null),
         securityChecklist = SecurityChecklist.All.Select(c => new { c.Id, c.Name, c.Cwe }),

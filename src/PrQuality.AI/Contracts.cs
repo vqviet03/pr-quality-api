@@ -212,7 +212,7 @@ public static class AgentRunnerContracts
     /// Runs an agent whose answer must follow the contract <typeparamref name="T"/>: the schema goes to the provider and into the
     /// prompt; the answer is checked against it and against <paramref name="validate"/> (the app's own rules: files exist, edits
     /// apply, every requirement has a verdict…). A rejected answer goes back to the AI with the exact reasons, up to
-    /// AI:MaxRepairs times (default 2); after that <see cref="AiOutputException"/> is thrown and nothing is used.
+    /// AI:MaxRepairs times (default 4, so five attempts); after that <see cref="AiOutputException"/> is thrown and nothing is used.
     /// </summary>
     public static async Task<StructuredResult<T>> RunStructuredAsync<T>(this AgentRunner runner, Guid orgId, Guid? repoId, AgentRole role, string system, string user,
         object? context, IEnumerable<string> sources, CancellationToken ct, AgentCallOptions? options = null, Func<T, IReadOnlyList<string>>? validate = null, int? maxRepairs = null)
