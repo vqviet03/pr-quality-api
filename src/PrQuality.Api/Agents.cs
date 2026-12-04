@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using PrQuality.Access;
 using PrQuality.AI;
+using PrQuality.Projects;
 using PrQuality.Shared;
 
 namespace PrQuality.Api;
@@ -13,6 +14,7 @@ public sealed record SkillRequest(string Name, string Kind, string? Description,
 public sealed record SkillRestoreRequest(int Version);
 public sealed record SkillMandatoryRequest(bool Mandatory);
 public sealed record AgentSkillsRequest(Guid[] SkillIds);
+public sealed record ProjectSkillOffRequest(string Role, Guid SkillId, bool Off);
 
 /// <summary>
 /// Agents and skills in the staff portal. Each part of an agent has its own permission (profile, persona, model, on/off, groups);
@@ -289,6 +291,110 @@ public static class AgentEndpoints
             await db.SaveChangesAsync(ct);
             await audit.WriteAsync("agent.skills_updated", "agent", role, new { before = current.OrderBy(l => l.Sort).Select(l => l.SkillId), after = ids });
             return Ok(new { role, skills = ids });
+        });
+    }
+
+    /// <summary>
+    /// Skills of one project: added to its agents only in this project. The organization's skills apply too; a project may switch off
+    /// those that are not mandatory. Managing them is the repository action ai_skills (repository admins by default).
+    /// </summary>
+    public static void MapProjectSkills(this IEndpointRouteBuilder app)
+    {
+        var g = app.MapGroup("/v1/repos/{id:guid}/skills");
+
+        g.MapGet("", async (Guid id, RepoAuthorizer auth, AiDbContext db, ICurrentUser user, IClock clock, CancellationToken ct) =>
+        {
+            var access = await auth.RequireAsync(id, RepoAction.Read, ct);
+            var orgId = access.Repo.OrgId;
+            await AgentProfiles.EnsureAsync(db, orgId, clock.UtcNow, ct);
+            var agents = await db.Agents.AsNoTracking().Where(a => a.OrgId == orgId).ToListAsync(ct);
+            var links = await db.AgentSkills.AsNoTracking().Where(l => l.OrgId == orgId && (l.RepoId == null || l.RepoId == id)).OrderBy(l => l.Sort).ToListAsync(ct);
+            var ids = links.Select(l => l.SkillId).Distinct().ToList();
+            var skills = await db.Skills.AsNoTracking().Where(s => ids.Contains(s.Id) && !s.Archived).ToDictionaryAsync(s => s.Id, ct);
+            var off = await db.ProjectSkillsOff.AsNoTracking().Where(o => o.RepoId == id).ToListAsync(ct);
+            return Ok(new
+            {
+                skills = await SkillsAsync(db, orgId, id, ct),
+                agents = AgentRole.All.Select(r =>
+                {
+                    var p = agents.FirstOrDefault(a => a.Role == r.Name);
+                    return new
+                    {
+                        role = r.Name, name = p?.Name ?? r.Name, avatar = p?.Avatar ?? "preset:robot", enabled = p?.Enabled ?? true,
+                        orgSkills = links.Where(l => l.Role == r.Name && l.RepoId == null && skills.ContainsKey(l.SkillId)).Select(l => skills[l.SkillId])
+                            .Select(s => new { s.Id, s.Name, s.Kind, s.CurrentVersion, s.Mandatory, off = !s.Mandatory && off.Any(o => o.Role == r.Name && o.SkillId == s.Id) }),
+                        projectSkills = links.Where(l => l.Role == r.Name && l.RepoId == id && skills.ContainsKey(l.SkillId)).Select(l => l.SkillId),
+                    };
+                }),
+                kinds = AgentProfiles.SkillKinds,
+                roles = AgentRole.All.Select(r => r.Name),
+                canManage = access.Actions().Contains(RepoActions.AiSkills),
+            });
+        });
+
+        g.MapGet("/{sid:guid}/versions", async (Guid id, Guid sid, RepoAuthorizer auth, AiDbContext db, CancellationToken ct) =>
+        {
+            await auth.RequireAsync(id, RepoAction.Read, ct);
+            var s = await db.Skills.AsNoTracking().FirstOrDefaultAsync(x => x.Id == sid && x.RepoId == id, ct) ?? throw AppException.NotFoundOrForbidden("skill");
+            var versions = await db.SkillVersions.AsNoTracking().Where(v => v.SkillId == sid).OrderByDescending(v => v.Version).ToListAsync(ct);
+            return Ok(new { s.CurrentVersion, versions = versions.Select(v => new { v.Version, v.Content, v.Note, v.AuthorName, v.CreatedAt }) });
+        });
+
+        g.MapPost("", async (Guid id, SkillRequest req, RepoAuthorizer auth, AiDbContext db, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
+        {
+            await auth.RequireAsync(id, RepoAction.AiSkills, ct);
+            var s = await CreateSkillAsync(db, user, clock, req, id, ct);
+            await audit.WriteAsync("project_skill.created", "skill", s.Id.ToString(), new { repoId = id, s.Name, s.Kind, roles = req.Roles });
+            return Ok(new { s.Id });
+        });
+
+        g.MapPut("/{sid:guid}", async (Guid id, Guid sid, SkillRequest req, RepoAuthorizer auth, AiDbContext db, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
+        {
+            await auth.RequireAsync(id, RepoAction.AiSkills, ct);
+            var s = await db.Skills.FirstOrDefaultAsync(x => x.Id == sid && x.RepoId == id && !x.Archived, ct) ?? throw AppException.NotFoundOrForbidden("skill");
+            var version = await UpdateSkillAsync(db, user, clock, s, req, ct);
+            if (req.Roles is { } roles)
+            {
+                if (roles.Any(r => AgentRole.All.All(x => x.Name != r))) throw AppException.BadRequest("unknown_agent", "Có agent không tồn tại.");
+                db.AgentSkills.RemoveRange(await db.AgentSkills.Where(l => l.SkillId == sid && l.RepoId == id).ToListAsync(ct));
+                db.AgentSkills.AddRange(roles.Distinct().Select(r => new AgentSkill { Id = Guid.NewGuid(), OrgId = s.OrgId, Role = r, SkillId = sid, RepoId = id, Sort = 100 }));
+                await db.SaveChangesAsync(ct);
+            }
+            await audit.WriteAsync("project_skill.updated", "skill", s.Id.ToString(), new { repoId = id, s.Name, version, req.Note, roles = req.Roles });
+            return Ok(new { s.Id, version });
+        });
+
+        g.MapPost("/{sid:guid}/restore", async (Guid id, Guid sid, SkillRestoreRequest req, RepoAuthorizer auth, AiDbContext db, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
+        {
+            await auth.RequireAsync(id, RepoAction.AiSkills, ct);
+            var s = await db.Skills.FirstOrDefaultAsync(x => x.Id == sid && x.RepoId == id && !x.Archived, ct) ?? throw AppException.NotFoundOrForbidden("skill");
+            var version = await RestoreSkillAsync(db, user, clock, s, req.Version, ct);
+            await audit.WriteAsync("project_skill.restored", "skill", s.Id.ToString(), new { repoId = id, from = req.Version, version });
+            return Ok(new { s.Id, version });
+        });
+
+        g.MapDelete("/{sid:guid}", async (Guid id, Guid sid, RepoAuthorizer auth, AiDbContext db, IClock clock, IAuditSink audit, CancellationToken ct) =>
+        {
+            await auth.RequireAsync(id, RepoAction.AiSkills, ct);
+            var s = await db.Skills.FirstOrDefaultAsync(x => x.Id == sid && x.RepoId == id && !x.Archived, ct) ?? throw AppException.NotFoundOrForbidden("skill");
+            await ArchiveSkillAsync(db, clock, s, ct);
+            await audit.WriteAsync("project_skill.deleted", "skill", s.Id.ToString(), new { repoId = id, s.Name });
+            return Ok(new { s.Id });
+        });
+
+        // Switch an organization skill off (or on again) for one agent in this project; mandatory skills stay on.
+        g.MapPut("/off", async (Guid id, ProjectSkillOffRequest req, RepoAuthorizer auth, AiDbContext db, IAuditSink audit, CancellationToken ct) =>
+        {
+            var access = await auth.RequireAsync(id, RepoAction.AiSkills, ct);
+            var s = await db.Skills.AsNoTracking().FirstOrDefaultAsync(x => x.Id == req.SkillId && x.OrgId == access.Repo.OrgId && x.RepoId == null && !x.Archived, ct)
+                ?? throw AppException.NotFoundOrForbidden("skill");
+            if (s.Mandatory) throw AppException.Conflict("skill_mandatory", "Skill này là bắt buộc của tổ chức, dự án không tắt được.");
+            var row = await db.ProjectSkillsOff.FirstOrDefaultAsync(o => o.RepoId == id && o.Role == req.Role && o.SkillId == req.SkillId, ct);
+            if (req.Off && row is null) db.ProjectSkillsOff.Add(new ProjectSkillOff { RepoId = id, Role = req.Role, SkillId = req.SkillId, OrgId = access.Repo.OrgId });
+            if (!req.Off && row is not null) db.ProjectSkillsOff.Remove(row);
+            await db.SaveChangesAsync(ct);
+            await audit.WriteAsync("project_skill.org_skill_toggled", "skill", s.Id.ToString(), new { repoId = id, req.Role, req.Off });
+            return Ok(new { req.Role, req.SkillId, req.Off });
         });
     }
 

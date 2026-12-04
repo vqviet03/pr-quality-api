@@ -92,3 +92,44 @@ public sealed class AgentTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal("agent_disabled", ex.Code);
     }
 }
+
+/// <summary>Projects add skills to their agents; repository admins manage them by default and cannot switch off mandatory skills.</summary>
+public sealed class ProjectSkillTests(ApiFactory f) : IClassFixture<ApiFactory>
+{
+    [Fact]
+    public async Task Repository_admins_add_project_skills_and_switch_off_optional_organization_skills()
+    {
+        var repo = PrQuality.Api.DemoSeed.RepoId;
+        var admin = await f.LoginAsync("minh-tran");     // Git admin
+        var writer = await f.LoginAsync("linh-nguyen");  // Git write
+        var d = await admin.GetData($"/v1/repos/{repo}/skills");
+        Assert.True(d.GetProperty("canManage").GetBoolean());
+        Assert.False((await writer.GetData($"/v1/repos/{repo}/skills")).GetProperty("canManage").GetBoolean());
+        Assert.Contains("ai_skills", (await admin.GetData($"/v1/repos/{repo}/access-control")).GetProperty("me").GetProperty("actions").GetRawText());
+
+        Assert.Equal("action_denied", await (await writer.Post($"/v1/repos/{repo}/skills", new { name = "X", kind = "knowledge", content = "x", roles = new[] { "reviewer" } })).ErrorCode());
+        var sid = (await (await admin.Post($"/v1/repos/{repo}/skills", new { name = "Quy ước repo", kind = "knowledge", content = "Repo này dùng pnpm và Vitest.", roles = new[] { "reviewer" } })).Data()).GetProperty("id").GetString();
+        await (await admin.Put($"/v1/repos/{repo}/skills/{sid}", new { name = "Quy ước repo", kind = "knowledge", content = "Repo này dùng pnpm, Vitest và Playwright.", roles = new[] { "reviewer", "fix_proposer" } })).Data();
+
+        // The organization's review criteria: optional, so the project may switch it off; once mandatory, it may not.
+        var reviewer = d.GetProperty("agents").EnumerateArray().First(a => a.GetProperty("role").GetString() == "reviewer");
+        var criteria = reviewer.GetProperty("orgSkills")[0].GetProperty("id").GetString();
+        await (await admin.Put($"/v1/repos/{repo}/skills/off", new { role = "reviewer", skillId = criteria, off = true })).Data();
+
+        using var scope = f.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AiDbContext>();
+        var org = PrQuality.Api.DemoSeed.OrgId;
+        var (inRepo, _, _) = await AgentProfiles.ComposeAsync(db, org, repo, "reviewer", default);
+        Assert.Contains("Playwright", inRepo);
+        Assert.Contains("(this project)", inRepo);
+        Assert.DoesNotContain("Tiêu chí review", inRepo);
+        var (elsewhere, _, _) = await AgentProfiles.ComposeAsync(db, org, null, "reviewer", default);
+        Assert.DoesNotContain("Playwright", elsewhere);
+        Assert.Contains("Tiêu chí review", elsewhere);
+
+        await (await admin.Put($"/v1/admin/skills/{criteria}/mandatory", new { mandatory = true })).Data();
+        var (again, _, _) = await AgentProfiles.ComposeAsync(db, org, repo, "reviewer", default);
+        Assert.Contains("Tiêu chí review", again);
+        Assert.Equal("skill_mandatory", await (await admin.Put($"/v1/repos/{repo}/skills/off", new { role = "reviewer", skillId = criteria, off = true })).ErrorCode());
+    }
+}
