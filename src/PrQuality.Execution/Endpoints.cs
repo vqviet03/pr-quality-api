@@ -601,6 +601,7 @@ public static class ExecutionEndpoints
         if (granted && http.Request.Headers.Origin == "null")
         {
             http.Response.Headers["Access-Control-Allow-Origin"] = "null";
+            http.Response.Headers["Access-Control-Expose-Headers"] = string.Join(", ", PreviewResponseHeaders);
             http.Response.Headers.Vary = "Origin";
             if (HttpMethods.IsOptions(http.Request.Method) && http.Request.Headers.ContainsKey("Access-Control-Request-Method"))
             {
@@ -613,6 +614,10 @@ public static class ExecutionEndpoints
         if (st is null || s.Status is "Starting" || !st.AppStarted) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
         var target = (path ?? "") + http.Request.QueryString;
         using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), new Uri(target, UriKind.Relative));
+        foreach (var name in PreviewRequestHeaders)
+            if (http.Request.Headers.TryGetValue(name, out var value)) req.Headers.TryAddWithoutValidation(name, value.ToArray());
+        if (granted && http.Request.Headers.Origin == "null" && http.Request.Headers.TryGetValue("Authorization", out var authorization))
+            req.Headers.TryAddWithoutValidation("Authorization", authorization.ToArray());
         if (http.Request.ContentLength > 0 || http.Request.Headers.TransferEncoding.Count > 0)
         {
             var ms = new MemoryStream(); await http.Request.Body.CopyToAsync(ms); ms.Position = 0;
@@ -624,6 +629,8 @@ public static class ExecutionEndpoints
         catch (Exception ex) when (ex is not OperationCanceledException) { return Results.Content(PreviewNotReady("Restarting"), "text/html; charset=utf-8", statusCode: 503); }
         using (res)
         {
+            foreach (var name in PreviewResponseHeaders)
+                if (res.Headers.TryGetValues(name, out var values)) http.Response.Headers[name] = values.ToArray();
             if ((int)res.StatusCode is >= 300 and < 400 && res.Headers.Location is { } location &&
                 PreviewRedirect(previewBase, path ?? "", location) is { } scoped)
                 http.Response.Headers.Location = scoped;
@@ -638,12 +645,18 @@ public static class ExecutionEndpoints
                 html = PreviewDocument.Scope(html, previewBase, path ?? "", bridge);
                 bytes = Encoding.UTF8.GetBytes(html);
             }
+            else if (type.StartsWith("text/x-component", StringComparison.OrdinalIgnoreCase) ||
+                path?.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) == true && req.Headers.Contains("RSC"))
+                bytes = Encoding.UTF8.GetBytes(PreviewDocument.ScopeNextFlight(Encoding.UTF8.GetString(bytes), previewBase));
             http.Response.Headers["X-Runbox-Version"] = s.WorkspaceVersion.ToString();
             http.Response.Headers.CacheControl = "no-store";
             http.Response.StatusCode = (int)res.StatusCode;
             return Results.Bytes(bytes, type);
         }
     }
+
+    private static readonly string[] PreviewRequestHeaders = ["Accept", "RSC", "Next-Url", "Next-Action", "Next-Router-State-Tree", "Next-Router-Prefetch", "Next-Router-Segment-Prefetch"];
+    private static readonly string[] PreviewResponseHeaders = ["X-Nextjs-Stale-Time", "X-Nextjs-Postponed", "X-Nextjs-Prerender", "X-Action-Redirect", "X-Action-Revalidated"];
 
     internal static string? PreviewRedirect(string previewBase, string path, Uri location)
     {

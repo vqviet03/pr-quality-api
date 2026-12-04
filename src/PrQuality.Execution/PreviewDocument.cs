@@ -1,9 +1,11 @@
 using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace PrQuality.Execution;
 
-internal static class PreviewDocument
+internal static partial class PreviewDocument
 {
     private static readonly string[] UrlAttributes = ["href", "src", "action", "formaction", "poster"];
 
@@ -29,10 +31,25 @@ internal static class PreviewDocument
         var slash = path.LastIndexOf('/');
         baseElement.SetAttribute("href", slash < 0 ? previewBase : previewBase + path[..(slash + 1)]);
         var script = document.CreateElement("script");
-        script.TextContent = bridge;
+        // Turbopack identifies loaded chunks by their attribute URL and exposes a base-path override.
+        var nextChunk = document.QuerySelectorAll("script[src]").Select(s => s.GetAttribute("src")!)
+            .FirstOrDefault(src => src.StartsWith(previewBase, StringComparison.Ordinal) && src.Contains("/_next/static/chunks/", StringComparison.Ordinal));
+        if (nextChunk is not null)
+            foreach (var flight in document.QuerySelectorAll("script:not([src])").Where(s => s.TextContent.Contains("self.__next_f", StringComparison.Ordinal)))
+                flight.TextContent = ScopeNextFlight(flight.TextContent, previewBase);
+        const string nextDirectory = "/_next/";
+        var turbo = nextChunk is null ? "" :
+            $"globalThis.TURBOPACK_CHUNK_BASE_PATH = {JsonSerializer.Serialize(nextChunk[..(nextChunk.IndexOf(nextDirectory, StringComparison.Ordinal) + nextDirectory.Length)])};\n";
+        script.TextContent = turbo + bridge;
         head.Prepend(baseElement, script);
         return "<!doctype html>" + document.DocumentElement.OuterHtml;
     }
+
+    [GeneratedRegex("(?<=\")/(?:[a-zA-Z0-9_.-]+/)*_next/static/(?:chunks|media)/")]
+    private static partial Regex FlightAsset();
+
+    internal static string ScopeNextFlight(string source, string previewBase) =>
+        FlightAsset().Replace(source, match => IsRootPath(match.Value, previewBase) ? previewBase + match.Value[1..] : match.Value);
 
     private static bool IsRootPath(string value, string previewBase) =>
         value.StartsWith('/') && !value.StartsWith("//", StringComparison.Ordinal) && !value.Contains('\\') &&
@@ -41,8 +58,14 @@ internal static class PreviewDocument
     internal const string BrowserBridge = """
         (() => {
           const scope = PREVIEW_BASE;
-          const scoped = (value) => typeof value === 'string' && /^\/(?![\/\\])/.test(value) && !value.startsWith(scope)
-            ? scope + value.slice(1) : value;
+          const scoped = (value) => {
+            const address = value instanceof URL ? value.href : value;
+            if (typeof address !== 'string') return value;
+            const sameOrigin = address.startsWith(location.origin + '/');
+            const path = sameOrigin ? address.slice(location.origin.length) : address;
+            return /^\/(?![\/\\])/.test(path) && !path.includes('\\') && !path.startsWith(scope)
+              ? (sameOrigin ? location.origin : '') + scope + path.slice(1) : value;
+          };
           const attribute = new Set(['href', 'src', 'action', 'formaction', 'poster']);
           const setAttribute = Element.prototype.setAttribute;
           Element.prototype.setAttribute = function (name, value) {
@@ -76,6 +99,26 @@ internal static class PreviewDocument
                 clear() { values.clear(); }
               } });
             }
+          }
+          try { void document.cookie; } catch {
+            const cookies = new Map();
+            Object.defineProperty(document, 'cookie', {
+              configurable: true,
+              get: () => [...cookies.values()].join('; '),
+              set(value) {
+                const [pair, ...attributes] = String(value).split(';');
+                const equals = pair.indexOf('=');
+                if (equals < 1) return;
+                const key = pair.slice(0, equals).trim();
+                const expired = attributes.some((attribute) => {
+                  const [name, rest] = attribute.trim().split(/=(.*)/s);
+                  return (name.toLowerCase() === 'max-age' && Number(rest) <= 0) ||
+                    (name.toLowerCase() === 'expires' && Date.parse(rest) <= Date.now());
+                });
+                if (expired) cookies.delete(key);
+                else cookies.set(key, pair.trim());
+              }
+            });
           }
         })();
         """;

@@ -13,11 +13,14 @@ public sealed class RunboxRecoveryTests
     {
         const string grant = "/v1/runbox/id/preview/_grant/value/";
         var html = PreviewDocument.Scope("""
-            <html><head><base href="/"><script src="/_next/static/bundle.js"></script></head>
+            <html><head><base href="/"><script src="/_next/static/chunks/bundle.js"></script>
+            <script>self.__next_f.push([1,"I[42,[\"/_next/static/chunks/client.js\"],\"default\"]"]);</script></head>
             <body><a href="/home/">Home</a><img srcset="/a.png 1x, /b.png 2x"><img src="relative.png"><a href="https://example.org/">External</a></body></html>
             """, grant, "login/", "window.test = true;");
         Assert.Contains($"<base href=\"{grant}login/\">", html);
-        Assert.Contains($"src=\"{grant}_next/static/bundle.js\"", html);
+        Assert.Contains($"src=\"{grant}_next/static/chunks/bundle.js\"", html);
+        Assert.Contains($"{grant}_next/static/chunks/client.js", html);
+        Assert.Contains($"TURBOPACK_CHUNK_BASE_PATH = \"{grant}_next/\"", html);
         Assert.Contains($"href=\"{grant}home/\"", html);
         Assert.Contains($"{grant}a.png 1x, {grant}b.png 2x", html);
         Assert.Contains("src=\"relative.png\"", html);

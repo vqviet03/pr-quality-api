@@ -388,6 +388,7 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         string Dir(string rel) => rc.WorkDir is { Length: > 0 } wd ? $"{wd.Trim('/')}/{rel}" : rel;
 
         await runner.StopAppAsync(ws, ct);
+        rc = await PreferStaticNextPreviewAsync(ws, rc, onOutput, ct);
         await runner.WriteFilesAsync(ws, [(MocksFile, rc.Mocks.Count == 0 ? null : Json.Serialize(rc.Mocks)), (HitsFile, rc.Mocks.Count == 0 ? null : "")], ct);
         if (rc.LocalStack is { } local)
             await onOutput("local-stack", "stdout", $"Chuẩn bị {local.Database switch { "postgres" => "PostgreSQL", "sqlite" => "SQLite", _ => "dịch vụ nội bộ" }} với dữ liệu giả lập và lệnh của dự án.");
@@ -451,6 +452,33 @@ public sealed class RunboxBooter(IRunner runner, IConfiguration config, ILogger<
         return new BootResult(false, "start", $"Ứng dụng không đạt readiness ({rc.ReadinessPath}) trong {(int)timeout.TotalSeconds} giây: {response}", Tail(), usedCache)
         { Infrastructure = InfraFailure.Detect(0, Tail()), ReadinessRejectedCredentials = readinessStatus is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden };
     }
+
+    private async Task<RuntimeConfig> PreferStaticNextPreviewAsync(string ws, RuntimeConfig rc, Func<string, string, string, Task> onOutput, CancellationToken ct)
+    {
+        if (rc.Listen != "tcp" || rc.BuildCommand is { Length: > 0 } || !Regex.IsMatch(rc.StartCommand, @"\bnext\s+dev\b|\bnpm\s+run\s+dev\b")) return rc;
+        string InWorkDir(string path) => rc.WorkDir is { Length: > 0 } dir ? $"{dir.TrimEnd('/')}/{path}" : path;
+        var configPaths = new[] { "next.config.js", "next.config.mjs", "next.config.ts" }.Select(InWorkDir).ToArray();
+        var manifest = InWorkDir("package.json");
+        var files = await runner.ReadFilesAsync(ws, configPaths.Append(manifest), ct);
+        if (!configPaths.Any(path => files.TryGetValue(path, out var source) && source is not null && Regex.IsMatch(source, "\\boutput\\s*:\\s*['\"]export['\"]")) ||
+            !files.TryGetValue(manifest, out var package) || package is null) return rc;
+        string script;
+        try
+        {
+            var scripts = JsonNode.Parse(package)?["scripts"];
+            if (scripts?["build"]?.GetValue<string>() is not { Length: > 0 } build || !Regex.IsMatch(build, @"\bnext\s+build\b") ||
+                scripts?["preview"]?.GetValue<string>() is not { } command ||
+                Regex.Match(command, @"^node\s+([\w./-]+\.[cm]?js)$") is not { Success: true } match) return rc;
+            script = match.Groups[1].Value;
+            Workspaces.SafeRelative(script);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException) { return rc; }
+        var preview = InWorkDir(script);
+        var sourceFiles = await runner.ReadFilesAsync(ws, [preview], ct);
+        if (!sourceFiles.TryGetValue(preview, out var entry) || entry is null || !Regex.IsMatch(entry, @"\bprocess\.env\.PORT\b")) return rc;
+        await onOutput("build", "stdout", "Dùng bản Next.js export và lệnh preview của dự án để mở giao diện qua proxy Runbox.");
+        return rc.With(c => { c.BuildCommand = "npm run build"; c.StartCommand = "npm run preview"; });
+    }
     private async Task<System.Net.HttpStatusCode?> ReadinessStatusAsync(string workspace, string path, CancellationToken ct)
     {
         using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -486,7 +514,7 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         "For a mock run, first look for a runnable repository backend, schema, migrations and development seeds. Prefer the real repository backend with a fresh, isolated local database and synthetic seed data. " +
         "Set profile.localStack to {\"database\":\"postgres|sqlite|none\",\"migrateCommand\":null,\"seedCommand\":null,\"backendCommand\":null} when needed. Use the engine the repo supports, use its own migration and idempotent synthetic seed commands, and do not run production seed scripts. Commands run in profile.workDir. " +
         "Use {{databaseUrl}} for the local PostgreSQL URL, {{databasePath}} for an SQLite file path (prefix file: when the library requires it). Omit backendCommand when the main startCommand already runs the backend. Otherwise bind backendCommand to 127.0.0.1:$PORT, point server-side callers to {{backend}} and use {{backendPath}} for browser clients if the app supports relative URLs. A standalone frontend with no local backend can use its built-in mock mode. " +
-        "Prefer the dev server for front ends. For dependencies that cannot be provided by a local service or built-in mode, point the base URL to {{mock}} (optionally with a path prefix) and add an HTTP mock with realistic sample data " +
+        "Prefer the project's build and preview scripts for Next.js static exports because browser dev sockets may be unavailable. For other front ends, use their documented start commands. For dependencies that cannot be provided by a local service or built-in mode, point the base URL to {{mock}} (optionally with a path prefix) and add an HTTP mock with realistic sample data " +
         "(in the app's language) for every endpoint the code calls, plus empty and error scenarios for lists; leave secretEnv empty; explain each mock in description and usedBy; " +
         "set supported=false with a reason when the project cannot run with Node.js alone. " +
         "List in dependencies every outside connection the app makes when it starts or a reviewer browses it (HTTP APIs, databases, caches, queues, auth providers, other SDKs): " +
