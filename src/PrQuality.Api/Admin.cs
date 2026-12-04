@@ -75,7 +75,7 @@ public static class AdminEndpoints
                 roles = AgentRole.All.Select(r => new { r.Name, r.PromptVersion, r.DataClasses, r.Tools, r.MaxTokens, r.MaxToolCalls, timeoutSeconds = r.Timeout.TotalSeconds }),
                 providers = list.Select(p => new
                 {
-                    p.Id, p.Name, p.Kind, p.DefaultModel, taskModels = Json.Deserialize(p.TaskModelsJson, new Dictionary<string, string>()), dataClasses = Json.Deserialize(p.DataClassesJson, Array.Empty<string>()),
+                    p.Id, p.Name, p.Kind, p.DefaultModel, dataClasses = Json.Deserialize(p.DataClassesJson, Array.Empty<string>()),
                     p.Priority, p.Enabled, p.ApiKeySecretRef, p.InputPricePerMTok, p.OutputPricePerMTok, p.UpdatedAt,
                     modelPrices = Json.Deserialize(p.ModelPricesJson, new Dictionary<string, ModelPrice>()),
                     lastError = recent.FirstOrDefault(r => r.ProviderName == p.Name && r.Status == "Failed")?.Error,
@@ -140,13 +140,13 @@ public static class AdminEndpoints
             if (req.Kind is not ("anthropic" or "gemini" or "fixture")) throw AppException.BadRequest("invalid_kind", "Loại nhà cung cấp không hỗ trợ.");
             var invalid = req.DataClasses.Except([DataClass.PrText, DataClass.Source, DataClass.Logs, DataClass.Screenshots, DataClass.Chat]).ToList();
             if (invalid.Count > 0) throw AppException.BadRequest("invalid_data_class", "Loại dữ liệu không hợp lệ.", invalid);
-            if (string.IsNullOrWhiteSpace(req.DefaultModel) || (req.TaskModels ?? new()).Values.Any(string.IsNullOrWhiteSpace))
-                throw AppException.BadRequest("invalid_model", "Chọn model cho nhà cung cấp và cho từng loại việc.");
+            // Models per agent are chosen on the agents page; the provider keeps its default model (used by agents that chose none).
+            if (string.IsNullOrWhiteSpace(req.DefaultModel))
+                throw AppException.BadRequest("invalid_model", "Chọn model mặc định cho nhà cung cấp.");
             if ((req.ModelPrices ?? new()).Values.Any(x => x.Input < 0 || x.Output < 0 || x.CacheRead < 0) || req.InputPricePerMTok < 0 || req.OutputPricePerMTok < 0)
                 throw AppException.BadRequest("invalid_price", "Giá không được âm.");
-            var before = new { p.Name, p.Kind, p.DefaultModel, taskModels = p.TaskModelsJson, modelPrices = p.ModelPricesJson, p.Enabled, p.Priority, p.InputPricePerMTok, p.OutputPricePerMTok };
-            var taskModels = (req.TaskModels ?? new()).Where(kv => AgentRole.All.Any(r => r.Name == kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value.Trim());
-            p.Name = req.Name; p.Kind = req.Kind; p.DefaultModel = req.DefaultModel.Trim(); p.TaskModelsJson = Json.Serialize(taskModels);
+            var before = new { p.Name, p.Kind, p.DefaultModel, modelPrices = p.ModelPricesJson, p.Enabled, p.Priority, p.InputPricePerMTok, p.OutputPricePerMTok };
+            p.Name = req.Name; p.Kind = req.Kind; p.DefaultModel = req.DefaultModel.Trim();
             p.ModelPricesJson = Json.Serialize(req.ModelPrices ?? new());
             p.DataClassesJson = Json.Serialize(req.DataClasses); p.Priority = req.Priority; p.Enabled = req.Enabled; p.ApiKeySecretRef = req.ApiKeySecretRef;
             p.InputPricePerMTok = req.InputPricePerMTok; p.OutputPricePerMTok = req.OutputPricePerMTok; p.UpdatedAt = clock.UtcNow;
@@ -154,7 +154,7 @@ public static class AdminEndpoints
             await audit.WriteAsync("ai_provider.updated", "ai_provider", p.Id.ToString(), new
             {
                 before,
-                after = new { p.Name, p.Kind, p.DefaultModel, taskModels = p.TaskModelsJson, modelPrices = p.ModelPricesJson, p.Enabled, p.Priority, p.InputPricePerMTok, p.OutputPricePerMTok },
+                after = new { p.Name, p.Kind, p.DefaultModel, modelPrices = p.ModelPricesJson, p.Enabled, p.Priority, p.InputPricePerMTok, p.OutputPricePerMTok },
                 req.DataClasses,
             });
             return Ok(new { p.Id });

@@ -169,6 +169,7 @@ public static class Hosting
         app.MapReview();
         app.MapFixes();
         app.MapAdmin();
+        app.MapAgents();
         app.MapCosts();
         if (config.GetValue("FakeGit:Enabled", false)) app.MapFakeGit();
         var web = config["App:StaticRoot"];

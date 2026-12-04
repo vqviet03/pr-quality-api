@@ -29,6 +29,12 @@ public static class Permissions
         FixScope = "fix.approve_scope", FixPublish = "fix.approve_publish", RunboxOpen = "runbox.open";
     // AI providers
     public const string AiProvidersView = "ai.providers.view", AiProvidersEdit = "ai.providers.edit", AiSettingsEdit = "ai.settings.edit", AiQuotasEdit = "ai.quotas.edit";
+    // AI agents: who sees them, and who changes each part of them
+    public const string AgentsView = "agents.view", AgentsProfile = "agents.profile.edit", AgentsPersona = "agents.persona.edit", AgentsModel = "agents.model.edit",
+        AgentsToggle = "agents.toggle", AgentsGroups = "agents.groups.manage";
+    // Skills (versioned instructions attached to agents)
+    public const string SkillsView = "skills.view", SkillsCreate = "skills.create", SkillsEdit = "skills.edit", SkillsDelete = "skills.delete",
+        SkillsAttach = "skills.attach", SkillsRestore = "skills.restore", SkillsMandatory = "skills.mandatory";
     // Usage and costs
     public const string UsageView = "usage.view", CostsView = "costs.view", CostsConnections = "costs.connections.manage", CostsAlerts = "costs.alerts.ack";
     // Operations
@@ -46,6 +52,9 @@ public static class Permissions
         new(ProjectConnect, "projects"), new(ProjectSettings, "projects"), new(ReviewTrigger, "projects"), new(RunboxOpen, "projects"),
         new(FixScope, "projects"), new(FixPublish, "projects"),
         new(AiProvidersView, "ai_providers"), new(AiProvidersEdit, "ai_providers"), new(AiSettingsEdit, "ai_providers"), new(AiQuotasEdit, "ai_providers"),
+        new(AgentsView, "agents"), new(AgentsProfile, "agents"), new(AgentsPersona, "agents"), new(AgentsModel, "agents"), new(AgentsToggle, "agents"), new(AgentsGroups, "agents"),
+        new(SkillsView, "skills"), new(SkillsCreate, "skills"), new(SkillsEdit, "skills"), new(SkillsDelete, "skills"), new(SkillsAttach, "skills"),
+        new(SkillsRestore, "skills"), new(SkillsMandatory, "skills"),
         new(UsageView, "usage"), new(CostsView, "usage"), new(CostsConnections, "usage"), new(CostsAlerts, "usage"),
         new(OpsHealth, "operations"), new(OpsJobsRetry, "operations"), new(OpsRunnerEdit, "operations"), new(AuditView, "operations"),
         new(SecretsManage, "system", true), new(RetentionManage, "system", true), new(ManagerAccounts, "system", true),
@@ -65,10 +74,10 @@ public static class Permissions
     public static Dictionary<string, string[]> Defaults => new()
     {
         [Roles.Admin] = Grantable,
-        [Roles.ProjectAdmin] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, UsageView, CostsView],
+        [Roles.ProjectAdmin] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, UsageView, CostsView, AgentsView, SkillsView],
         [Roles.Approver] = [ReviewTrigger, FixScope, FixPublish, RunboxOpen],
         // Repository actions are decided by the user's live Git permission (read/write/admin); the app role only narrows them.
-        [Roles.Member] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen],
+        [Roles.Member] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, AgentsView, SkillsView],
         [Roles.Operator] = [OpsHealth, OpsJobsRetry, AuditView, UsageView, CostsView],
         [Roles.Viewer] = [],
     };
