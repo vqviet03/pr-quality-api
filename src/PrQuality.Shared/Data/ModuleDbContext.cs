@@ -21,6 +21,25 @@ public abstract class ModuleDbContext(DbContextOptions options) : DbContext(opti
             if (p.Name.EndsWith("Json") && p.ClrType == typeof(string)) p.SetColumnType("jsonb");
         }
     }
+
+    public override int SaveChanges(bool acceptAllChangesOnSuccess) { FitLengths(); return base.SaveChanges(acceptAllChangesOnSuccess); }
+
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken ct = default) { FitLengths(); return base.SaveChangesAsync(acceptAllChangesOnSuccess, ct); }
+
+    /// <summary>
+    /// Text longer than its column (an AI title, an error message) is shortened with "…" instead of failing the whole save, which would
+    /// otherwise throw away a review or scan that is otherwise complete.
+    /// </summary>
+    private void FitLengths()
+    {
+        foreach (var entry in ChangeTracker.Entries())
+        {
+            if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
+            foreach (var p in entry.Properties)
+                if (p.Metadata.ClrType == typeof(string) && p.Metadata.GetMaxLength() is int max && p.CurrentValue is string v && v.Length > max)
+                    p.CurrentValue = v[..(max - 1)] + "…";
+        }
+    }
 }
 
 public sealed record ModuleRegistration(string Module, Type ContextType, System.Reflection.Assembly Assembly);

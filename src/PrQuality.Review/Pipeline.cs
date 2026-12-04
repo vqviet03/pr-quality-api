@@ -737,7 +737,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             ? $"\nThe project runs on the runner (no internet): start `{rc.StartCommand}`, routes {string.Join(", ", rc.Routes)}, viewports {Json.Serialize(rc.Viewports)}, " +
               $"mocks {Json.Serialize(rc.Mocks.Select(m => new { m.Id, m.Method, m.Path, scenarios = m.Scenarios.Select(x => x.Name) }))}.\n" +
               "For each unverified criterion no scenario covers, write at most one test in generated:[{code,name,kind,...}] (6 tests at most):\n" +
-              $"- kind playwright (screens): route, viewport [w,h], optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}], steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — include a loaded-content selector for evidence;\n" +
+              $"- kind playwright (screens): route, viewport [w,h], {(rc.BrowserRoles.Count == 0 ? "role always null (the app has no sign-in roles)" : $"optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}] or null")}, steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — include a loaded-content selector for evidence;\n" +
               "- kind http (API): method, path, body (JSON), expectStatus;\n" +
               "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
               "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." +
@@ -921,10 +921,10 @@ public static class GeneratedTests
             var mocks = (t.Mocks ?? []).Where(m => rc.Mocks.Any(x => x.Id == m.Key && x.Scenarios.Any(sc => sc.Name == m.Value))).ToDictionary();
             string? config = t.Kind switch
             {
-                "playwright" when Route(t.Route ?? rc.DefaultRoute) is { } route && (t.Role is null || rc.BrowserRoles.ContainsKey(t.Role)) => Json.Serialize(new
+                "playwright" when Route(t.Route ?? rc.DefaultRoute) is { } route && (t.Role is null || rc.BrowserRoles.Count == 0 || rc.BrowserRoles.ContainsKey(t.Role)) => Json.Serialize(new
                 {
                     route, viewport = t.Viewport is [var w, var h] && w is >= 240 and <= 2560 && h is >= 240 and <= 2560 ? t.Viewport : [1280, 800],
-                    steps = Steps(t.Steps), role = t.Role,
+                    steps = Steps(t.Steps), role = rc.BrowserRoles.Count == 0 ? null : t.Role,
                     readySelector = t.ReadySelector is { Length: > 0 and <= 240 } selector ? selector : null,
                 }),
                 "http" when Methods.Contains((t.Method ?? "").ToUpperInvariant()) && Route(t.Path) is { } path => Json.Serialize(new
