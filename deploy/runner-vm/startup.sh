@@ -52,12 +52,64 @@ clear_cache() {
 docker image prune -af --filter "until=24h" >/dev/null 2>&1 || true
 if disk_pressure; then clear_cache; fi
 
+# The runner container's AppArmor profile: Docker's docker-default with one change. docker-default denies every mount; this
+# allows only what the runner needs to give each workspace a /proc that hides the other workspaces' processes: making the
+# root of a workspace's own mount namespace private, then mounting a proc filesystem on /proc. Repository code cannot use
+# them (it runs without capabilities), and everything else docker-default forbids stays forbidden.
+mkdir -p /etc/apparmor.d
+cat > /etc/apparmor.d/prq-runner <<'APPARMOR'
+#include <tunables/global>
+
+profile prq-runner flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=prq-runner,
+
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  mount options=(rw, make-rprivate) -> /,
+  mount options=(make-rprivate) -> /,
+  mount fstype=proc -> /proc/,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  ptrace (trace,read,tracedby,readby) peer=prq-runner,
+}
+APPARMOR
+# Without AppArmor on this machine, or if the profile does not load, the runner starts as before: workspaces stay apart and
+# agents simply get no commands of their own (the runner reports it).
+APPARMOR_OPT=()
+if [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null && apparmor_parser -r -W /etc/apparmor.d/prq-runner; then
+  APPARMOR_OPT=(--security-opt apparmor=prq-runner)
+else
+  log 'runner AppArmor profile not loaded: agents get no commands of their own'
+fi
+
 # Options of the runner container. Bump RUN_CONFIG when they change, so the next boot recreates the container.
 # SYS_ADMIN lets the runner give each workspace its own network namespace (unshare -n; Docker's default seccomp profile
 # allows it with this capability); NET_ADMIN brings loopback up inside it. Commands of repository code drop both: they run
 # as an unprivileged per-workspace uid.
 STAGE=container-start
-RUN_CONFIG=netns-4
+RUN_CONFIG=netns-5-proc
 CURRENT="$(docker inspect -f '{{.Config.Image}} {{index .Config.Labels "prq-runner-config"}}' prq-runner 2>/dev/null || true)"
 if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
   old_resolver=$(docker inspect -f '{{.ResolvConfPath}}' prq-runner 2>/dev/null || true)
@@ -99,7 +151,7 @@ if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
   [ "$pull_status" = 0 ]
   docker run -d --name prq-runner --restart on-failure:3 --user 0:0 \
     --label "prq-runner-config=$RUN_CONFIG" \
-    --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN "${APPARMOR_OPT[@]}" \
     --dns 8.8.8.8 --dns 8.8.4.4 \
     -p "$IP:8080:8080" \
     -e Runner__Sandbox=linux \
