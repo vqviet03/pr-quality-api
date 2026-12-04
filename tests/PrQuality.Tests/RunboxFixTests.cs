@@ -30,7 +30,7 @@ public sealed class RunboxFixTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Equal(HttpStatusCode.NotFound, (await reader.Post($"/v1/runbox/{id}/terminal", new { command = "ls" })).StatusCode);
         Assert.True((await colleague.GetAsync($"/v1/runbox/{id}")).IsSuccessStatusCode);
         var html = await owner.GetStringAsync($"/v1/runbox/{id}/preview/exercises/new");
-        Assert.Contains($"<base href=\"/v1/runbox/{id}/preview/\">", html);
+        Assert.Contains($"<base href=\"/v1/runbox/{id}/preview/exercises/\">", html);
 
         // HTTP tool only reaches the session's own app.
         Assert.Equal("target_not_allowed", await (await owner.Post($"/v1/runbox/{id}/http", new { method = "GET", path = "http://169.254.169.254/" })).ErrorCode());
