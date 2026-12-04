@@ -211,6 +211,7 @@ public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : Modul
     public DbSet<ReviewRun> Runs => Set<ReviewRun>();
     public DbSet<Requirement> Requirements => Set<Requirement>();
     public DbSet<Finding> Findings => Set<Finding>();
+    public DbSet<Explanation> Explanations => Set<Explanation>();
     public DbSet<FindingStatusChange> StatusChanges => Set<FindingStatusChange>();
     public DbSet<AgentMessage> Messages => Set<AgentMessage>();
     public DbSet<Notification> Notifications => Set<Notification>();
@@ -226,6 +227,7 @@ public sealed class ReviewDbContext(DbContextOptions<ReviewDbContext> o) : Modul
         b.Entity<AgentMessage>(e => { e.ToTable("agent_messages"); e.HasIndex(x => new { x.ScopeType, x.ScopeId }); });
         b.Entity<Notification>(e => { e.ToTable("notifications"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.Property(x => x.Link).HasMaxLength(2000); });
         b.Entity<NotificationRead>(e => { e.ToTable("notification_reads"); e.HasKey(x => new { x.UserId, x.NotificationId }); });
+        b.Entity<Explanation>(e => { e.ToTable("explanations"); e.HasIndex(x => new { x.SubjectKind, x.SubjectId, x.Version }).IsUnique(); e.Property(x => x.Error).HasMaxLength(1000); });
         b.Entity<ScanFile>(e => { e.ToTable("scan_files"); e.HasKey(x => new { x.RepoId, x.Path }); });
         base.OnModelCreating(b);
     }
