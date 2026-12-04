@@ -86,12 +86,14 @@ public sealed class RunboxTrial
 
     public RuntimeConfig ConfigureProfile(RuntimeConfig rc, Dictionary<string, string> files, IEnumerable<string> required)
     {
-        var mocks = rc.Env.Where(pair => pair.Value.Contains("{{mock}}")).Select(pair => pair.Key).ToList();
+        var mocks = rc.Env.Where(pair => new[] { "{{mock}}", "{{backend}}", "{{backendPath}}", "{{databaseUrl}}", "{{databasePath}}" }
+            .Any(pair.Value.Contains)).Select(pair => pair.Key).ToList();
         var credentials = rc.Env.Keys.Where(key => Sensitive.IsMatch(key)).ToList();
         Discover(files, required.Concat(mocks).Concat(rc.SecretEnv.Keys).Concat(credentials));
         return rc.With(c =>
         {
             c.Mocks = [];
+            c.LocalStack = null;
             c.SecretEnv = [];
             c.ResolvedSecrets = [];
             c.BrowserRoles = [];
@@ -105,6 +107,7 @@ public sealed class RunboxTrial
     public RuntimeConfig ForBoot(RuntimeConfig rc) => rc.With(c =>
     {
         c.Mocks = [];
+        c.LocalStack = null;
         c.SecretEnv = [];
         foreach (var (name, value) in values)
             if (fields[name].Kind != "public") c.ResolvedSecrets[name] = value;

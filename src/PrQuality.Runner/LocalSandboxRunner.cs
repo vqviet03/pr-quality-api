@@ -69,6 +69,9 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     /// <summary>TCP ports inside the sandbox: the app on an even port, the mock server on the next one.</summary>
     public static int AppPort(string id) => 20_000 + (int)(BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("port:" + id)), 0) % 4_000) * 2;
     public static int MockPort(string id) => AppPort(id) + 1;
+    private static int BackendPort(string id) => AppPort(id) + 10_000;
+    private static int DatabasePort(string id) => AppPort(id) + 20_000;
+    private static string LocalData(string dir) => Path.Combine(dir, ".runbox", "local-data");
 
     [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,63}$")]
     private static partial System.Text.RegularExpressions.Regex EnvName();
@@ -246,7 +249,10 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         var tcp = rc.Listen == "tcp";
         foreach (var (k, v) in rc.Env.Concat(rc.ResolvedSecrets))
             if (EnvName().IsMatch(k) && !ReservedEnv.Contains(k))
-                psi.Environment[k] = v.Replace("{{port}}", AppPort(id).ToString()).Replace("{{app}}", $"http://127.0.0.1:{AppPort(id)}").Replace("{{mock}}", $"http://127.0.0.1:{MockPort(id)}");
+                psi.Environment[k] = v.Replace("{{port}}", AppPort(id).ToString()).Replace("{{app}}", $"http://127.0.0.1:{AppPort(id)}").Replace("{{mock}}", $"http://127.0.0.1:{MockPort(id)}")
+                    .Replace("{{backend}}", $"http://127.0.0.1:{BackendPort(id)}").Replace("{{backendPath}}", "/__runbox_backend")
+                    .Replace("{{databaseUrl}}", $"postgresql://runbox@127.0.0.1:{DatabasePort(id)}/runbox")
+                    .Replace("{{databasePath}}", Path.Combine(LocalData(dir), "app.sqlite"));
         psi.Environment["PORT"] = tcp ? AppPort(id).ToString() : SocketPath(dir);
         if (tcp) psi.Environment["HOST"] = "127.0.0.1";
         psi.Environment["PRQ_RUNBOX"] = "1";
@@ -308,11 +314,25 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         // Start script: the mock server (when mocks exist), the socket→TCP bridge for TCP apps, then the app itself.
         var prq = StateDirectory(id);
         Directory.CreateDirectory(prq);
-        foreach (var f in new[] { "bridge.cjs", "mock-server.cjs" }) File.Copy(RunnerScript(f), Path.Combine(prq, f), true);
+        var scripts = new[] { "bridge.cjs", "mock-server.cjs", "local-stack.sh" };
+        foreach (var f in scripts) File.Copy(RunnerScript(f), Path.Combine(prq, f), true);
         var script = new StringBuilder("#!/bin/bash\n");
+        if (rc.LocalStack is { } stack)
+        {
+            if (Mode == "linux-uid") throw new InvalidOperationException("Local backend and database require the runner's Linux network isolation.");
+            script.AppendLine($"source {ShellQuote(Path.Combine(prq, "local-stack.sh"))} {ShellQuote(LocalData(dir))} {DatabasePort(id)} {BackendPort(id)} || exit $?");
+            if (stack.Database == "postgres") script.AppendLine("start_postgres || exit $?");
+            if (stack.Database == "sqlite") script.AppendLine("start_sqlite || exit $?");
+        }
         if (File.Exists(Path.Combine(dir, ".runbox", "mocks.json"))) script.Append($"node {ShellQuote(Path.Combine(prq, "mock-server.cjs"))} {MockPort(id)} &\n");
-        if (rc.Listen == "tcp") script.Append($"node {ShellQuote(Path.Combine(prq, "bridge.cjs"))} {ShellQuote(sock)} {AppPort(id)} &\n");
+        if (rc.Listen == "tcp") script.Append($"node {ShellQuote(Path.Combine(prq, "bridge.cjs"))} {ShellQuote(sock)} {AppPort(id)}{(rc.LocalStack?.BackendCommand is { Length: > 0 } ? $" {BackendPort(id)}" : "")} &\n");
         if (rc.WorkDir is { Length: > 0 } wd) script.Append($"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' || exit 2\n");
+        if (rc.LocalStack is { } local)
+        {
+            if (local.MigrateCommand is { Length: > 0 } migrate) script.AppendLine($"run_setup migration {ShellQuote(migrate)} || exit $?");
+            if (local.SeedCommand is { Length: > 0 } seed) script.AppendLine($"run_setup seed {ShellQuote(seed)} || exit $?");
+            if (local.BackendCommand is { Length: > 0 } backend) script.AppendLine($"start_backend {ShellQuote(backend)} || exit $?");
+        }
         script.Append(rc.StartCommand).Append('\n');
         await File.WriteAllTextAsync(Path.Combine(prq, "start.sh"), script.ToString(), ct);
         if (OperatingSystem.IsLinux() && Sandboxed)
@@ -320,7 +340,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             const UnixFileMode traverse = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherExecute;
             File.SetUnixFileMode(Path.GetDirectoryName(prq)!, traverse);
             File.SetUnixFileMode(prq, traverse);
-            foreach (var file in new[] { "start.sh", "bridge.cjs", "mock-server.cjs" })
+            foreach (var file in scripts.Append("start.sh"))
                 File.SetUnixFileMode(Path.Combine(prq, file), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
         }
         var p = new Process { StartInfo = Wrap(id, dir, $"bash {ShellQuote(Path.Combine(prq, "start.sh"))}", rc, startApp: true), EnableRaisingEvents = true };

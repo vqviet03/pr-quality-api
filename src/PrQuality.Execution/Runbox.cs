@@ -365,7 +365,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     if (proposal.Dependencies is { Count: > 0 } deps)
                         await events.AppendAsync(sessionId, Channels.Env, "env.dependencies", new
                         {
-                            message = "Kết nối ra ngoài: " + string.Join("; ", deps.Select(d => $"{d.Name} → {d.Handling switch { "mock" => "giả lập", "builtin" => "chế độ giả lập có sẵn", "not_needed" => "không cần", _ => "không giả lập được" }}")),
+                            message = "Dịch vụ của dự án: " + string.Join("; ", deps.Select(d => $"{d.Name} → {d.Handling switch { "local" => "chạy trong runner với dữ liệu giả lập", "mock" => "giả lập HTTP", "builtin" => "chế độ giả lập có sẵn", "not_needed" => "không cần", _ => "không giả lập được" }}")),
                             dependencies = deps,
                         });
                     // Synthetic data only: an explicit "cannot run" or a connection that cannot be mocked stops here, before install.

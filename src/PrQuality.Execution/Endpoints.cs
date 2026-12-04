@@ -633,8 +633,9 @@ public static class ExecutionEndpoints
             {
                 await auth.RequireAsync(s.RepoId, RepoAction.Operate);
                 var html = Encoding.UTF8.GetString(bytes);
-                var inject = $"<base href=\"{previewBase}\"><script>{(s.DataMode == "configured" ? "" : ConsoleBridge)}{StepBridge.Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase))}</script>";
-                html = html.Contains("<head>") ? html.Replace("<head>", "<head>" + inject) : inject + html;
+                var bridge = (PreviewDocument.BrowserBridge + (s.DataMode == "configured" ? "" : ConsoleBridge) + StepBridge)
+                    .Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase));
+                html = PreviewDocument.Scope(html, previewBase, path ?? "", bridge);
                 bytes = Encoding.UTF8.GetBytes(html);
             }
             http.Response.Headers["X-Runbox-Version"] = s.WorkspaceVersion.ToString();
