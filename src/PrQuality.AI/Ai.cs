@@ -449,6 +449,16 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
         await db.SaveChangesAsync(ct);
     }
 
+    /// <summary>Notes on the trace that the last answer was used without the items that still broke a rule.</summary>
+    public async Task RecordSalvagedAsync(Guid runId, IReadOnlyList<string> errors, CancellationToken ct)
+    {
+        var seq = await db.AgentSteps.Where(x => x.RunId == runId).Select(x => (int?)x.Seq).MaxAsync(ct) ?? 0;
+        log.LogWarning("AI run {Run} answer used without invalid items: {Errors}", runId, string.Join(" | ", errors.Take(10)));
+        var detail = "Đã dùng kết quả, bỏ các mục vẫn sai sau lần làm lại cuối:\n" + string.Join("\n", errors.Take(20).Select(e => "- " + e));
+        db.AgentSteps.Add(new AgentStep { RunId = runId, Seq = seq + 1, Kind = "error", Name = "invalid_output", Detail = detail.Length > 2000 ? detail[..2000] : detail, At = clock.UtcNow });
+        await db.SaveChangesAsync(ct);
+    }
+
     /// <param name="onText">When set, the answer is streamed to it as it is generated. Once text has been streamed a failure is
     /// not retried on a fallback provider (the reader would see two answers spliced together).</param>
     public async Task<AgentResult> RunAsync(Guid orgId, Guid? repoId, AgentRole role, string system, string user, object? context,

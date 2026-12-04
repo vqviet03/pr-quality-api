@@ -101,7 +101,7 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
             PlannerRules.Format + FindingVerification.Prompt(findings, true) + RepoTools.Hint(toolCalls),
             $"Repository {repo.FullName} at {run.HeadSha[..7]} ({entry.HeadBranch}).",
             new PlannerContext([], []) { Generate = true, DefaultRoute = rc.DefaultRoute, Findings = findings.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = true },
-            [$"findings:{run.Id}"], ct, new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls), a => rules.Check(a));
+            [$"findings:{run.Id}"], ct, new AgentCallOptions(await code.SummaryAsync(repo, ct), RepoTools.Definitions, tools.RunAsync, toolCalls), a => rules.Check(a), salvage: rules.Salvage);
         var res = planned.Last;
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         var output = planned.Value.ToOutput();

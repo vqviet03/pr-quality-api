@@ -14,7 +14,7 @@ public static class TraceView
 
     /// <summary>The call ended on the system's side: the provider failed, it was cut off, or every attempt broke the contract.</summary>
     public static bool SystemFailure(AgentRun r, IEnumerable<AgentStep> steps) =>
-        r.Status is "Failed" or "Interrupted" || steps.Any(s => s.Name == "invalid_output" && !Retried(s));
+        r.Status is "Failed" or "Interrupted" || steps.Any(s => s.Name == "invalid_output" && s.Detail.StartsWith("Kết quả không đúng mẫu, hết lượt", StringComparison.Ordinal));
 }
 
 public static class AgentTraceEndpoints

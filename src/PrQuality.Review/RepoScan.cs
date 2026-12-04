@@ -233,17 +233,17 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             var sample = batch.Select(b => new ReviewFile(b.File.Path, null, b.Content)).ToList();
             var body = string.Join("\n\n", batch.Select(b => $"# File: {b.File.Path}\n```\n{b.Content}\n```"));
             // Findings must point at a block inside one of these files (lines as shown).
-            var batchRules = new ReviewRules { Files = batch.ToDictionary(b => b.File.Path, b => b.Content.Split('\n').Length), FindingNeedsPath = true, MaxFindings = 8 };
+            var batchRules = new ReviewRules { Files = batch.ToDictionary(b => b.File.Path, b => b.Content.Split('\n').Length), FindingNeedsPath = true, MaxFindings = 8, Content = path => batch.Where(b => b.File.Path == path).Select(b => b.Content).FirstOrDefault() };
             var answer = await agents.RunStructuredAsync<ReviewAnswer>(repo.OrgId, repo.Id, AgentRole.Reviewer,
                 $"Find real, potential problems in the files below, looking for: {focus}. Read every file excerpt shown. A truncation marker means the rest of the file is not included. " +
                 "Use the tools only to look at other files a problem depends on. Report at most 8 findings, most severe first, each pointing at the exact code block in one of these files; " +
                 "summary explains what is wrong in that block, in the developer's language. There are no criteria: verdicts and previous are empty." + ReviewRules.Format + RepoTools.Hint(toolCalls),
                 $"Commit {head[..7]} of {branch}. Files {read + 1}–{read + batch.Count} of {files.Count}.\n\n{body}",
                 new ReviewerContext([], sample), batch.Select(b => $"{b.File.Path}@{head[..7]}"), ct,
-                new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls), a => batchRules.Check(a));
+                new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls), a => batchRules.Check(a), salvage: batchRules.Salvage);
             var res = answer.Last;
             await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
-            var output = answer.Value.ToOutput();
+            var output = batchRules.Locate(answer.Value).ToOutput();
             created.AddRange(await StageFindingsAsync(run, scan, repo, head, output.Findings, batch.Select(b => b.File.Path).ToHashSet(), 8, ct));
 
             // Progress: the batch's files are read (by this run), so a retry or the next scan does not read them again.
@@ -317,7 +317,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             "summary explains what is wrong in that block, in the developer's language. There are no criteria: verdicts and previous are empty." + ReviewRules.Format + RepoTools.Hint(toolCalls),
             $"Commit {head[..7]} of {branch}. Scope: {(paths.Length == 0 ? "whole repository" : string.Join(", ", paths))}. {files.Count} source files; the largest:\n{listing}",
             new ReviewerContext([], sample), sample.Select(f => $"{f.Path}@{head[..7]}"), ct,
-            new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls), a => quickRules.Check(a));
+            new AgentCallOptions(prefix, toolCalls > 0 ? RepoTools.Definitions : null, tools.RunAsync, toolCalls), a => quickRules.Check(a), salvage: quickRules.Salvage);
         var res = answer.Last;
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         run.AgentRunsJson = Json.Serialize(answer.RunIds);

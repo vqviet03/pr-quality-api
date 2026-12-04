@@ -29,7 +29,8 @@ public sealed record ReviewAnswer(string Summary, List<VerdictAnswer> Verdicts, 
 public sealed record VerdictAnswer(string Code, [property: AllowedValues("passed", "failed", "unverified", "needs_clarification")] string Status, string Rationale, List<SourceAnswer> Sources);
 public sealed record SourceAnswer(string Path, int Line, int? EndLine);
 public sealed record FindingAnswer(string Title, string Summary, [property: AllowedValues("critical", "high", "medium", "low", "info")] string Severity, string Category,
-    string? Path, int? Line, int? EndLine, string? RequirementCode, string Condition, string Impact, [property: AllowedValues("verified", "hypothesis")] string Verification, ChangeAnswer? Change);
+    string? Path, int? Line, int? EndLine, string? RequirementCode, string Condition, string Impact, [property: AllowedValues("verified", "hypothesis")] string Verification, ChangeAnswer? Change,
+    [property: System.ComponentModel.Description("One line of the block copied exactly from the code (the app finds the line number from it), or null.")] string? Quote = null);
 public sealed record ChangeAnswer(string Path, int Line, [property: AllowedValues("after", "before")] string Side, string Reason);
 public sealed record PreviousAnswer(string Code, [property: AllowedValues("fixed", "still_open", "unclear")] string Status, string? Path, int? Line);
 
@@ -47,16 +48,20 @@ public sealed class ReviewRules
     /// <summary>Findings must point at a file (scans); a pull request may also report a problem with no single place.</summary>
     public bool FindingNeedsPath { get; init; }
     public int MaxFindings { get; init; } = 25;
+    /// <summary>The text of a file the answer may point at, when the app has it (to place a finding by the line it quotes).</summary>
+    public Func<string, string?>? Content { get; init; }
 
     public const string Format =
         " Rules for the answer: summary: 1-3 sentences. verdicts: exactly one per criterion code listed (none for other codes); status passed|failed|unverified|needs_clarification; " +
         "rationale: why, in the developer's language; sources: path and line of the code you rely on (at least one for passed or failed; paths exactly as given). " +
         "findings: each with title, summary (what is wrong in the code block), severity critical|high|medium|low|info, category, path and line of the block (endLine its last line, at most 200 lines later), " +
-        "condition (when it happens), impact (what goes wrong), verification verified|hypothesis, requirementCode (a listed criterion code or null), change (null unless the rules ask for it). " +
+        "condition (when it happens), impact (what goes wrong), verification verified|hypothesis, requirementCode (a listed criterion code or null), change (null unless the rules ask for it), " +
+        "quote (one line of that block copied exactly from the code, so the app can find the right line even if your line number is off; or null). " +
         "previous: exactly one entry per earlier open finding listed (none otherwise). Use [] for empty lists.";
 
     public List<string> Check(ReviewAnswer a)
     {
+        a = Locate(a);
         var errors = new List<string>();
         if (string.IsNullOrWhiteSpace(a.Summary)) errors.Add("summary: không được trống.");
         var codes = Criteria.ToHashSet();
@@ -74,31 +79,11 @@ public sealed class ReviewRules
             for (var k = 0; k < v.Sources.Count; k++) errors.AddRange(Place($"verdicts[{i}].sources[{k}]", v.Sources[k].Path, v.Sources[k].Line, v.Sources[k].EndLine));
         }
         if (a.Findings.Count > MaxFindings) errors.Add($"findings: tối đa {MaxFindings} phát hiện, đang có {a.Findings.Count}; giữ những cái nghiêm trọng nhất.");
-        for (var i = 0; i < a.Findings.Count; i++)
-        {
-            var f = a.Findings[i];
-            var at = $"findings[{i}] \"{Short(f.Title)}\"";
-            if (string.IsNullOrWhiteSpace(f.Title) || f.Title.Length > 200) errors.Add($"{at}: title cần 1-200 ký tự.");
-            if (string.IsNullOrWhiteSpace(f.Summary)) errors.Add($"{at}: summary không được trống.");
-            if (string.IsNullOrWhiteSpace(f.Condition)) errors.Add($"{at}: condition (khi nào xảy ra) không được trống.");
-            if (string.IsNullOrWhiteSpace(f.Impact)) errors.Add($"{at}: impact (hậu quả) không được trống.");
-            if (string.IsNullOrWhiteSpace(f.Category)) errors.Add($"{at}: category không được trống.");
-            if (f.RequirementCode is { } rc && !codes.Contains(rc)) errors.Add($"{at}: requirementCode \"{rc}\" không phải mã tiêu chí được giao (dùng null nếu không gắn tiêu chí).");
-            if (f.Path is null) { if (FindingNeedsPath) errors.Add($"{at}: cần path và line của đoạn code gây lỗi."); }
-            else
-            {
-                if (f.Line is null) errors.Add($"{at}: có path thì cần line.");
-                errors.AddRange(Place(at, f.Path, f.Line ?? 1, f.EndLine));
-                if (f.EndLine is { } el && f.Line is { } ln && el - ln > 200) errors.Add($"{at}: endLine cách line quá 200 dòng; chỉ khoanh đúng khối gây lỗi.");
-            }
-            if (InScope is not null && !InScope(f.Path, f.Line, f.Change is { } c ? new ChangeAnchor(c.Path, c.Line, c.Side, c.Reason) : null))
-                errors.Add($"{at}: không nằm trên dòng PR thêm vào; chỉ báo lỗi do PR gây ra, và với lỗi ngoài dòng thêm thì cần change {{path, line, side, reason}} chỉ đúng dòng thay đổi gây ra nó.");
-            if (f.Change is { } ch && string.IsNullOrWhiteSpace(ch.Reason)) errors.Add($"{at}: change.reason không được trống.");
-        }
+        for (var i = 0; i < a.Findings.Count; i++) errors.AddRange(FindingErrors(a.Findings[i], i, codes));
         var open = Open.ToHashSet();
         foreach (var g in a.Previous.GroupBy(p => p.Code))
         {
-            if (!open.Contains(g.Key)) errors.Add($"previous: \"{g.Key}\" không phải phát hiện cũ còn mở được liệt kê.");
+            if (!open.Contains(g.Key)) errors.Add($"previous: \"{g.Key}\" không phải phát hiện cũ còn mở được liệt kê ({(open.Count == 0 ? "không có, dùng []" : "chỉ dùng: " + string.Join(", ", open))}).");
             else if (g.Count() > 1) errors.Add($"previous: {g.Key} xuất hiện {g.Count()} lần, chỉ được một.");
         }
         foreach (var missing in open.Except(a.Previous.Select(p => p.Code))) errors.Add($"previous: thiếu trạng thái cho phát hiện cũ {missing} (fixed | still_open | unclear).");
@@ -106,10 +91,76 @@ public sealed class ReviewRules
         return errors;
     }
 
+    private List<string> FindingErrors(FindingAnswer f, int i, HashSet<string> codes)
+    {
+        var errors = new List<string>();
+        var at = $"findings[{i}] \"{Short(f.Title)}\"";
+        if (string.IsNullOrWhiteSpace(f.Title) || f.Title.Length > 200) errors.Add($"{at}: title cần 1-200 ký tự.");
+        if (string.IsNullOrWhiteSpace(f.Summary)) errors.Add($"{at}: summary không được trống.");
+        if (string.IsNullOrWhiteSpace(f.Condition)) errors.Add($"{at}: condition (khi nào xảy ra) không được trống.");
+        if (string.IsNullOrWhiteSpace(f.Impact)) errors.Add($"{at}: impact (hậu quả) không được trống.");
+        if (string.IsNullOrWhiteSpace(f.Category)) errors.Add($"{at}: category không được trống.");
+        if (f.RequirementCode is { } rc && !codes.Contains(rc)) errors.Add($"{at}: requirementCode \"{rc}\" không phải mã tiêu chí được giao ({(codes.Count == 0 ? "không có tiêu chí nào, dùng null" : string.Join(", ", codes) + " hoặc null")}).");
+        if (f.Path is null) { if (FindingNeedsPath) errors.Add($"{at}: cần path và line của đoạn code gây lỗi."); }
+        else
+        {
+            if (f.Line is null) errors.Add($"{at}: có path thì cần line.");
+            errors.AddRange(Place(at, f.Path, f.Line ?? 1, f.EndLine));
+            if (f.EndLine is { } el && f.Line is { } ln && el - ln > 200) errors.Add($"{at}: endLine cách line quá 200 dòng; chỉ khoanh đúng khối gây lỗi.");
+        }
+        if (InScope is not null && !InScope(f.Path, f.Line, f.Change is { } c ? new ChangeAnchor(c.Path, c.Line, c.Side, c.Reason) : null))
+            errors.Add($"{at}: không nằm trên dòng PR thêm vào; chỉ báo lỗi do PR gây ra, và với lỗi ngoài dòng thêm thì cần change {{path, line, side, reason}} chỉ đúng dòng thay đổi gây ra nó.");
+        if (f.Change is { } ch && string.IsNullOrWhiteSpace(ch.Reason)) errors.Add($"{at}: change.reason không được trống.");
+        return errors;
+    }
+
+    /// <summary>
+    /// Findings placed by the line they quote: when the quoted code is not at the line given, the line (and the block's end, by the
+    /// same amount) moves to where it is, nearest to the line given. Models copy code well and count lines badly.
+    /// </summary>
+    public ReviewAnswer Locate(ReviewAnswer a)
+    {
+        if (Content is null || a.Findings.All(f => string.IsNullOrWhiteSpace(f.Quote) || f.Path is null)) return a;
+        return a with { Findings = a.Findings.Select(f => Place(f)).ToList() };
+
+        FindingAnswer Place(FindingAnswer f)
+        {
+            if (f.Path is null || f.Quote is not { } q || Content(f.Path) is not { } text) return f;
+            var needle = q.Split('\n').Select(x => x.Trim()).FirstOrDefault(x => x.Length >= 3);
+            if (needle is null) return f;
+            var lines = text.Split('\n');
+            var given = f.Line ?? 1;
+            if (given >= 1 && given <= lines.Length && lines[given - 1].Contains(needle, StringComparison.Ordinal)) return f;
+            var hits = Enumerable.Range(1, lines.Length).Where(n => lines[n - 1].Contains(needle, StringComparison.Ordinal)).ToList();
+            if (hits.Count == 0) return f;
+            var at = hits.MinBy(n => Math.Abs(n - given));
+            var end = f.EndLine is { } el && el >= given ? Math.Min(lines.Length, at + (el - given)) : f.EndLine is null ? (int?)null : at;
+            return f with { Line = at, EndLine = end };
+        }
+    }
+
+    private static readonly string[] SeverityOrder = ["critical", "high", "medium", "low", "info"];
+
+    /// <summary>
+    /// After the last correction: the answer without the findings that still break a rule (and only the most severe ones when
+    /// there are too many), so one bad finding does not throw away the whole review. Null when the rest still has errors
+    /// (a missing verdict, a wrong summary): those cannot be fixed by leaving something out.
+    /// </summary>
+    public ReviewAnswer? Salvage(ReviewAnswer a)
+    {
+        a = Locate(a);
+        var codes = Criteria.ToHashSet();
+        var kept = a.Findings.Where((f, i) => FindingErrors(f, i, codes).Count == 0)
+            .OrderBy(f => Array.IndexOf(SeverityOrder, f.Severity)).Take(MaxFindings).ToList();
+        if (kept.Count == a.Findings.Count) return null;
+        var rest = a with { Findings = kept };
+        return Check(rest).Count == 0 ? rest : null;
+    }
+
     /// <summary>A path the answer may point at, and lines inside that file.</summary>
     private IEnumerable<string> Place(string at, string path, int line, int? endLine)
     {
-        if (!Files.TryGetValue(path, out var lines)) { yield return $"{at}: path \"{path}\" không có trong các file được cung cấp (chép đúng đường dẫn)."; yield break; }
+        if (!Files.TryGetValue(path, out var lines)) { yield return $"{at}: path \"{path}\" không có trong các file được cung cấp (chép đúng đường dẫn; các file: {string.Join(", ", Files.Keys.Take(15))}{(Files.Count > 15 ? ", …" : "")})."; yield break; }
         if (line < 1 || (lines > 0 && line > lines)) yield return $"{at}: line {line} nằm ngoài file {path} ({lines} dòng).";
         if (endLine is { } el && (el < line || (lines > 0 && el > lines))) yield return $"{at}: endLine {el} phải từ line {line} đến {lines}.";
     }
@@ -188,7 +239,13 @@ public sealed class PlannerRules
         "generated: tests you write (or []); each test: code (a listed criterion or finding code, or PAGE for a screenshot only), name, kind playwright|http|command, and only the fields of its kind (others null): " +
         "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), readySelector (a CSS selector for visible loaded content at the end, or null), visualPurpose (what issue, criterion or change the screenshot should demonstrate), steps (action, selector for click|fill|select|expectHidden|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
         "http: method GET|POST|PUT|PATCH|DELETE, path (app path), body (a JSON text or null), expectStatus 100-599; command: command (one line), stdin or null, expectOutput or null. " +
-        "mocks: [{mockId, scenario}] only from the listed mocks, else [].";
+        "mocks: [{mockId, scenario}] only from the listed mocks, else []. " +
+        "Common mistakes the app rejects: a full URL as route or path (use /groups, not http://localhost/groups); a role that is not listed; a scenarioId you made up; " +
+        "a code that is not listed; a step without the field its action needs. Example of one playwright test: " +
+        "{\"code\":\"R-1\",\"name\":\"Thêm nhóm hiện trong danh sách\",\"kind\":\"playwright\",\"route\":\"/groups\",\"viewport\":[1280,800],\"role\":null," +
+        "\"steps\":[{\"action\":\"click\",\"selector\":\"[data-testid=add-group]\",\"value\":null,\"text\":null,\"pattern\":null,\"level\":null,\"ms\":null,\"name\":\"Bấm Thêm nhóm\"}," +
+        "{\"action\":\"expectText\",\"selector\":null,\"value\":null,\"text\":\"Nhóm mới\",\"pattern\":null,\"level\":null,\"ms\":null,\"name\":\"Thấy nhóm mới\"}]," +
+        "\"method\":null,\"path\":null,\"body\":null,\"expectStatus\":null,\"command\":null,\"stdin\":null,\"expectOutput\":null,\"mocks\":[],\"readySelector\":\"main\",\"visualPurpose\":\"Nhóm mới hiện trong danh sách\"}.";
 
     private static readonly string[] NeedSelector = ["click", "fill", "select", "expectHidden", "expectVisibleInViewport"];
 
@@ -205,54 +262,75 @@ public sealed class PlannerRules
         foreach (var p in a.Plan)
         {
             foreach (var id in p.ScenarioIds)
-                if (!Guid.TryParse(id, out var g) || !Scenarios.Contains(g)) errors.Add($"plan {p.Code}: scenarioId \"{id}\" không có trong danh sách kịch bản (không được tự đặt id).");
+                if (!Guid.TryParse(id, out var g) || !Scenarios.Contains(g)) errors.Add($"plan {p.Code}: scenarioId \"{id}\" không có trong danh sách kịch bản (không được tự đặt id; {(Scenarios.Count == 0 ? "không có kịch bản nào, dùng []" : "chỉ dùng: " + string.Join(", ", Scenarios.Take(20)))}).");
             if (p.ScenarioIds.Count == 0 && !a.Generated.Any(t => t.Code == p.Code) && string.IsNullOrWhiteSpace(p.Note))
                 errors.Add($"plan {p.Code}: không có kịch bản hay test nào, cần note nói còn thiếu gì.");
         }
         if (a.Generated.Count > MaxTests) errors.Add($"generated: tối đa {MaxTests} test, đang có {a.Generated.Count}.");
+        for (var i = 0; i < a.Generated.Count; i++) errors.AddRange(TestErrors(a.Generated[i], i));
+        return errors;
+    }
+
+    private List<string> TestErrors(GeneratedAnswer t, int i)
+    {
+        var errors = new List<string>();
         var codes = TestCodes.ToHashSet();
         var rc = Runtime ?? new RuntimeConfig();
-        for (var i = 0; i < a.Generated.Count; i++)
+        var at = $"generated[{i}] \"{t.Name}\"";
+        if (!codes.Contains(t.Code)) errors.Add($"{at}: code \"{t.Code}\" phải là một mã được liệt kê ({string.Join(", ", codes)}).");
+        if (string.IsNullOrWhiteSpace(t.Name) || t.Name.Length > 120) errors.Add($"{at}: name cần 1-120 ký tự.");
+        foreach (var m in t.Mocks.Where(m => !rc.Mocks.Any(x => x.Id == m.MockId && x.Scenarios.Any(s => s.Name == m.Scenario))))
+            errors.Add($"{at}: mock {m.MockId}/{m.Scenario} không có trong danh sách mock ({(rc.Mocks.Count == 0 ? "không có mock nào, dùng []" : "chỉ dùng: " + string.Join(", ", rc.Mocks.SelectMany(x => x.Scenarios.Select(sc => $"{x.Id}/{sc.Name}")).Take(30)))}).");
+        switch (t.Kind)
         {
-            var t = a.Generated[i];
-            var at = $"generated[{i}] \"{t.Name}\"";
-            if (!codes.Contains(t.Code)) errors.Add($"{at}: code \"{t.Code}\" phải là một mã được liệt kê ({string.Join(", ", codes)}).");
-            if (string.IsNullOrWhiteSpace(t.Name) || t.Name.Length > 120) errors.Add($"{at}: name cần 1-120 ký tự.");
-            foreach (var m in t.Mocks.Where(m => !rc.Mocks.Any(x => x.Id == m.MockId && x.Scenarios.Any(s => s.Name == m.Scenario))))
-                errors.Add($"{at}: mock {m.MockId}/{m.Scenario} không có trong danh sách mock.");
-            switch (t.Kind)
-            {
-                case "playwright":
-                    if (!AppPath(t.Route)) errors.Add($"{at}: route phải là đường dẫn trong app, bắt đầu bằng / (không phải URL đầy đủ).");
-                    if (t.Viewport is not { Count: 2 } vp || vp.Any(v => v is < 240 or > 2560)) errors.Add($"{at}: viewport phải là [rộng, cao] trong 240-2560.");
-                    // Without sign-in roles every test runs signed out: a role named anyway is ignored, not a reason to redo the whole plan.
-                    if (rc.BrowserRoles.Count > 0 && t.Role is { } role && !rc.BrowserRoles.ContainsKey(role)) errors.Add($"{at}: role \"{role}\" không có (dùng null hoặc {string.Join(", ", rc.BrowserRoles.Keys)}).");
-                    if (t.Steps.Count > 20) errors.Add($"{at}: tối đa 20 bước.");
-                    for (var k = 0; k < t.Steps.Count; k++)
-                    {
-                        var s = t.Steps[k];
-                        if (NeedSelector.Contains(s.Action) && string.IsNullOrWhiteSpace(s.Selector)) errors.Add($"{at}.steps[{k}] {s.Action}: cần selector.");
-                        if (s.Action is "fill" or "select" && s.Value is null) errors.Add($"{at}.steps[{k}] {s.Action}: cần value.");
-                        if (s.Action == "expectText" && string.IsNullOrWhiteSpace(s.Text)) errors.Add($"{at}.steps[{k}] expectText: cần text.");
-                        if (string.IsNullOrWhiteSpace(s.Name)) errors.Add($"{at}.steps[{k}]: cần name mô tả bước.");
-                    }
-                    break;
-                case "http":
-                    if (t.Method is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE")) errors.Add($"{at}: method phải là GET|POST|PUT|PATCH|DELETE.");
-                    if (!AppPath(t.Path)) errors.Add($"{at}: path phải là đường dẫn trong app, bắt đầu bằng /.");
-                    if (t.ExpectStatus is not (>= 100 and <= 599)) errors.Add($"{at}: expectStatus phải trong 100-599.");
-                    if (!string.IsNullOrWhiteSpace(t.Body))
-                    {
-                        if (t.Body.Length > 20_000) errors.Add($"{at}: body tối đa 20000 ký tự.");
-                        else try { System.Text.Json.JsonDocument.Parse(t.Body).Dispose(); } catch (System.Text.Json.JsonException) { errors.Add($"{at}: body phải là chuỗi JSON hợp lệ."); }
-                    }
-                    break;
-                case "command":
-                    if (string.IsNullOrWhiteSpace(t.Command) || t.Command.Length > 500 || t.Command.Contains('\n')) errors.Add($"{at}: command cần một dòng, tối đa 500 ký tự.");
-                    break;
-            }
+            case "playwright":
+                if (!AppPath(t.Route)) errors.Add($"{at}: route phải là đường dẫn trong app, bắt đầu bằng / (không phải URL đầy đủ).");
+                if (t.Viewport is not { Count: 2 } vp || vp.Any(v => v is < 240 or > 2560)) errors.Add($"{at}: viewport phải là [rộng, cao] trong 240-2560.");
+                // Without sign-in roles every test runs signed out: a role named anyway is ignored, not a reason to redo the whole plan.
+                if (rc.BrowserRoles.Count > 0 && t.Role is { } role && !rc.BrowserRoles.ContainsKey(role)) errors.Add($"{at}: role \"{role}\" không có (dùng null hoặc {string.Join(", ", rc.BrowserRoles.Keys)}).");
+                if (t.Steps.Count > 20) errors.Add($"{at}: tối đa 20 bước.");
+                for (var k = 0; k < t.Steps.Count; k++)
+                {
+                    var s = t.Steps[k];
+                    if (NeedSelector.Contains(s.Action) && string.IsNullOrWhiteSpace(s.Selector)) errors.Add($"{at}.steps[{k}] {s.Action}: cần selector.");
+                    if (s.Action is "fill" or "select" && s.Value is null) errors.Add($"{at}.steps[{k}] {s.Action}: cần value.");
+                    if (s.Action == "expectText" && string.IsNullOrWhiteSpace(s.Text)) errors.Add($"{at}.steps[{k}] expectText: cần text.");
+                    if (string.IsNullOrWhiteSpace(s.Name)) errors.Add($"{at}.steps[{k}]: cần name mô tả bước.");
+                }
+                break;
+            case "http":
+                if (t.Method is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE")) errors.Add($"{at}: method phải là GET|POST|PUT|PATCH|DELETE.");
+                if (!AppPath(t.Path)) errors.Add($"{at}: path phải là đường dẫn trong app, bắt đầu bằng /.");
+                if (t.ExpectStatus is not (>= 100 and <= 599)) errors.Add($"{at}: expectStatus phải trong 100-599.");
+                if (!string.IsNullOrWhiteSpace(t.Body))
+                {
+                    if (t.Body.Length > 20_000) errors.Add($"{at}: body tối đa 20000 ký tự.");
+                    else try { System.Text.Json.JsonDocument.Parse(t.Body).Dispose(); } catch (System.Text.Json.JsonException) { errors.Add($"{at}: body phải là chuỗi JSON hợp lệ."); }
+                }
+                break;
+            case "command":
+                if (string.IsNullOrWhiteSpace(t.Command) || t.Command.Length > 500 || t.Command.Contains('\n')) errors.Add($"{at}: command cần một dòng, tối đa 500 ký tự.");
+                break;
         }
         return errors;
+    }
+
+    /// <summary>
+    /// After the last correction: the plan without the written tests that still break a rule and without scenario ids that do
+    /// not exist; a criterion left with nothing says so in its note. Null when the plan itself is still wrong.
+    /// </summary>
+    public PlannerAnswer? Salvage(PlannerAnswer a)
+    {
+        var tests = a.Generated.Where((t, i) => TestErrors(t, i).Count == 0).Take(MaxTests).ToList();
+        var plan = a.Plan.Select(p =>
+        {
+            var ids = p.ScenarioIds.Where(id => Guid.TryParse(id, out var g) && Scenarios.Contains(g)).ToList();
+            var note = ids.Count == 0 && !tests.Any(t => t.Code == p.Code) && string.IsNullOrWhiteSpace(p.Note) ? "Test tự viết cho tiêu chí này không hợp lệ nên đã bỏ; chưa có cách kiểm chứng." : p.Note;
+            return p with { ScenarioIds = ids, Note = note };
+        }).ToList();
+        if (tests.Count == a.Generated.Count && plan.SequenceEqual(a.Plan, EqualityComparer<PlanAnswer>.Create((x, y) => x!.ScenarioIds.SequenceEqual(y!.ScenarioIds) && x.Note == y.Note))) return null;
+        var rest = new PlannerAnswer(plan, tests);
+        return Check(rest).Count == 0 ? rest : null;
     }
 
     private static bool AppPath(string? p) => p is { Length: > 0 and <= 500 } && p.StartsWith('/') && !p.StartsWith("//") && !p.Contains("://");

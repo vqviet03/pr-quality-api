@@ -212,17 +212,20 @@ public static class AgentRunnerContracts
     /// Runs an agent whose answer must follow the contract <typeparamref name="T"/>: the schema goes to the provider and into the
     /// prompt; the answer is checked against it and against <paramref name="validate"/> (the app's own rules: files exist, edits
     /// apply, every requirement has a verdict…). A rejected answer goes back to the AI with the exact reasons, up to
-    /// AI:MaxRepairs times (default 4, so five attempts); after that <see cref="AiOutputException"/> is thrown and nothing is used.
+    /// AI:MaxRepairs times (default 4, so five attempts). After the last one, <paramref name="salvage"/> may keep the valid part (a review
+    /// without its one bad finding); otherwise <see cref="AiOutputException"/> is thrown and nothing is used.
     /// </summary>
     public static async Task<StructuredResult<T>> RunStructuredAsync<T>(this AgentRunner runner, Guid orgId, Guid? repoId, AgentRole role, string system, string user,
-        object? context, IEnumerable<string> sources, CancellationToken ct, AgentCallOptions? options = null, Func<T, IReadOnlyList<string>>? validate = null, int? maxRepairs = null)
+        object? context, IEnumerable<string> sources, CancellationToken ct, AgentCallOptions? options = null, Func<T, IReadOnlyList<string>>? validate = null, int? maxRepairs = null,
+        Func<T, T?>? salvage = null)
         where T : class =>
         await runner.RunStructuredAsync<T>(orgId, repoId, role, system, user, context, sources, ct, options,
-            validate is null ? null : v => Task.FromResult(validate(v)), maxRepairs);
+            validate is null ? null : v => Task.FromResult(validate(v)), maxRepairs, salvage);
 
     /// <inheritdoc cref="RunStructuredAsync{T}(AgentRunner, Guid, Guid?, AgentRole, string, string, object?, IEnumerable{string}, CancellationToken, AgentCallOptions?, Func{T, IReadOnlyList{string}}?, int?)"/>
     public static async Task<StructuredResult<T>> RunStructuredAsync<T>(this AgentRunner runner, Guid orgId, Guid? repoId, AgentRole role, string system, string user,
-        object? context, IEnumerable<string> sources, CancellationToken ct, AgentCallOptions? options, Func<T, Task<IReadOnlyList<string>>>? validate, int? maxRepairs = null)
+        object? context, IEnumerable<string> sources, CancellationToken ct, AgentCallOptions? options, Func<T, Task<IReadOnlyList<string>>>? validate, int? maxRepairs = null,
+        Func<T, T?>? salvage = null)
         where T : class
     {
         var schema = AiSchema.For<T>();
@@ -231,20 +234,77 @@ public static class AgentRunnerContracts
         var ids = new List<Guid>();
         var prompt = user;
         IReadOnlyList<string> errors = [];
+        var history = new List<(int Attempt, IReadOnlyList<string> Errors)>();
+        // What the agent read with its tools, kept across attempts: a correction gets the same code again instead of starting blind
+        // (it used to re-answer from the prompt alone, without the files it had opened).
+        var reads = new Dictionary<string, string>();
+        var call = options ?? new AgentCallOptions();
+        if (call.OnTool is { } onTool)
+            call = call with
+            {
+                OnTool = async (name, input, toolCt) =>
+                {
+                    var result = await onTool(name, input, toolCt);
+                    if (!result.StartsWith("Error:", StringComparison.OrdinalIgnoreCase)) reads[$"{name} {input.GetRawText()}"] = result;
+                    return result;
+                },
+            };
         for (var attempt = 1; attempt <= repairs + 1; attempt++)
         {
             var res = await runner.RunAsync(orgId, repoId, role, fullSystem, prompt, context is IRepairableContext rc ? rc.ForAttempt(attempt, errors) : context, sources, ct,
-                options: (options ?? new AgentCallOptions()) with { OutputSchema = schema });
+                options: call with { OutputSchema = schema });
             ids.Add(res.RunId);
             errors = Read<T>(res.Text, schema, null, out var value);
             if (errors.Count == 0 && validate is not null) errors = await validate(value!);
             if (errors.Count == 0) return new StructuredResult<T>(value!, res, attempt, ids);
+            // Out of corrections: when only some items of a list are wrong, the rest is used without them (the trace says what was left out).
+            if (attempt > repairs && value is not null && salvage?.Invoke(value) is { } kept && (validate is null || (await validate(kept)).Count == 0))
+            {
+                await runner.RecordSalvagedAsync(res.RunId, errors, ct);
+                return new StructuredResult<T>(kept, res, attempt, ids);
+            }
             await runner.RecordRejectedAsync(res.RunId, errors, attempt <= repairs, ct);
-            var previous = res.Text.Length > 6000 ? res.Text[..6000] + "…" : res.Text;
-            prompt = user + "\n\n---\nYour previous answer was rejected by the application for these reasons:\n" + string.Join("\n", errors.Take(20).Select(e => "- " + e)) +
-                "\n\nYour previous answer was:\n" + previous + "\n\nAnswer again with the complete, corrected JSON object only, following the schema and every rule above.";
+            history.Add((attempt, errors));
+            prompt = RepairPrompt(user, history, res.Text, reads);
         }
         throw new AiOutputException(role.Name, errors, repairs + 1);
+    }
+
+    /// <summary>Most of a previous answer the correction prompt carries, and most of the code read before that it re-sends.</summary>
+    public const int MaxPreviousAnswer = 40_000, MaxRereadCode = 60_000;
+
+    /// <summary>
+    /// The prompt of a correction: the task again, what was wrong in every attempt so far (not only the last, so the AI does not
+    /// bring back a mistake it already fixed), its whole previous answer, and the code it read with its tools.
+    /// </summary>
+    public static string RepairPrompt(string user, IReadOnlyList<(int Attempt, IReadOnlyList<string> Errors)> history, string previous, IReadOnlyDictionary<string, string> reads)
+    {
+        var b = new System.Text.StringBuilder(user);
+        if (reads.Count > 0)
+        {
+            b.Append("\n\n---\nWhat you read with your tools in the previous attempts (the same files and results; read more only if you need something else):\n");
+            var used = 0;
+            foreach (var (call, result) in reads)
+            {
+                var room = MaxRereadCode - used;
+                if (room <= 200) { b.Append("\n(more reads left out for length)\n"); break; }
+                var text = result.Length > room ? result[..room] + "…" : result;
+                b.Append("\n### ").Append(call.Length > 300 ? call[..300] + "…" : call).Append('\n').Append(text).Append('\n');
+                used += text.Length;
+            }
+        }
+        b.Append("\n\n---\nYour answers were rejected by the application.");
+        foreach (var (attempt, errors) in history)
+        {
+            b.Append($"\nAttempt {attempt}:\n");
+            foreach (var e in errors.Take(20)) b.Append("- ").Append(e).Append('\n');
+            if (errors.Count > 20) b.Append($"- … and {errors.Count - 20} more\n");
+        }
+        b.Append("\nFix every one of these, and do not bring back a mistake an earlier attempt already had.");
+        var shown = previous.Length > MaxPreviousAnswer ? previous[..MaxPreviousAnswer] + "…" : previous;
+        b.Append("\n\nYour previous answer was:\n").Append(shown);
+        b.Append("\n\nAnswer again with the complete, corrected JSON object only, following the schema and every rule above.");
+        return b.ToString();
     }
 
     /// <summary>
@@ -260,7 +320,7 @@ public static class AgentRunnerContracts
         var errors = details is null ? ["Thiếu dòng phân cách và phần JSON chi tiết sau câu trả lời."] : Read(details, schema, validate, out value);
         if (errors.Count == 0) return value!;
         if (runner.MaxRepairs <= 0) throw new AiOutputException(role.Name, errors, 1);
-        var shown = prose.Length > 6000 ? prose[..6000] + "…" : prose;
+        var shown = prose.Length > MaxPreviousAnswer ? prose[..MaxPreviousAnswer] + "…" : prose;
         var repair = user + "\n\n---\nYou already answered the developer with:\n" + shown +
             "\n\nThe details you wrote after it were rejected by the application for these reasons:\n" + string.Join("\n", errors.Take(20).Select(e => "- " + e)) +
             "\n\nYour details were:\n" + (details ?? "(none)") + "\n\nGive only the corrected details for that answer.";
