@@ -225,7 +225,8 @@ public sealed class PlannerRules
                 case "playwright":
                     if (!AppPath(t.Route)) errors.Add($"{at}: route phải là đường dẫn trong app, bắt đầu bằng / (không phải URL đầy đủ).");
                     if (t.Viewport is not { Count: 2 } vp || vp.Any(v => v is < 240 or > 2560)) errors.Add($"{at}: viewport phải là [rộng, cao] trong 240-2560.");
-                    if (t.Role is { } role && !rc.BrowserRoles.ContainsKey(role)) errors.Add($"{at}: role \"{role}\" không có (dùng null hoặc {string.Join(", ", rc.BrowserRoles.Keys)}).");
+                    // Without sign-in roles every test runs signed out: a role named anyway is ignored, not a reason to redo the whole plan.
+                    if (rc.BrowserRoles.Count > 0 && t.Role is { } role && !rc.BrowserRoles.ContainsKey(role)) errors.Add($"{at}: role \"{role}\" không có (dùng null hoặc {string.Join(", ", rc.BrowserRoles.Keys)}).");
                     if (t.Steps.Count > 20) errors.Add($"{at}: tối đa 20 bước.");
                     for (var k = 0; k < t.Steps.Count; k++)
                     {

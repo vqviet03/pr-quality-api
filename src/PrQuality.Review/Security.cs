@@ -216,6 +216,7 @@ public sealed class SecurityAnswerRules
             var f = a.Findings[i];
             var at = $"findings[{i}] \"{(f.Title.Length > 50 ? f.Title[..50] + "…" : f.Title)}\"";
             if (string.IsNullOrWhiteSpace(f.Title) || string.IsNullOrWhiteSpace(f.Summary)) errors.Add($"{at}: title và summary không được trống.");
+            else if (f.Title.Length > 160) errors.Add($"{at}: title tối đa 160 ký tự (đang {f.Title.Length}); đưa chi tiết vào summary.");
             if (!ids.Contains(f.Category)) errors.Add($"{at}: category \"{f.Category}\" phải là mã mục trong checklist.");
             if (!System.Text.RegularExpressions.Regex.IsMatch(f.Cwe ?? "", @"^CWE-\d+$")) errors.Add($"{at}: cwe phải có dạng CWE-<số>.");
             if (string.IsNullOrWhiteSpace(f.Attack)) errors.Add($"{at}: attack (tác động, ranh giới tin cậy bị ảnh hưởng) không được trống.");
