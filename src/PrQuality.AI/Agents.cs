@@ -96,34 +96,35 @@ public static class AgentProfiles
 {
     public const int MaxAvatarBytes = 200_000, MaxPersona = 4000, MaxSkill = 20_000;
     public static readonly string[] SkillKinds = ["criteria", "behavior", "persona", "knowledge"];
-    public static readonly string[] AvatarPresets = ["robot", "magnifier", "shield", "wrench", "compass", "flask", "eye", "map", "chat", "book", "bolt", "bug", "check", "terminal"];
+    /// <summary>The app's drawn avatar of each agent (preset:{role}), then simple icons.</summary>
+    public static readonly string[] AvatarPresets = [.. AgentRole.All.Select(r => r.Name), "robot", "magnifier", "shield", "wrench", "compass", "flask", "eye", "map", "chat", "book", "bolt", "bug", "check", "terminal"];
 
     public static readonly (string Key, string Name)[] DefaultGroups =
         [("review", "Review"), ("security", "Bảo mật"), ("fixes", "Sửa lỗi và kiểm tra"), ("runbox", "Runbox"), ("project", "Hiểu dự án")];
 
     public static readonly AgentDefault[] Defaults =
     [
-        new(AgentRole.PrReader.Name, "Người đọc PR", "preset:book", "review", "Đọc mô tả, issue và tài liệu của pull request để nắm yêu cầu.", "pr-reader", "Cách đọc yêu cầu",
+        new(AgentRole.PrReader.Name, "Người đọc PR", "preset:" + AgentRole.PrReader.Name, "review", "Đọc mô tả, issue và tài liệu của pull request để nắm yêu cầu.", "pr-reader", "Cách đọc yêu cầu",
             "- Separate what the pull request must do (requirements) from background and wishes.\n- Quote the requirement in the author's words before restating it.\n- When the description is vague, say what is unclear instead of guessing."),
-        new(AgentRole.Reviewer.Name, "Người review", "preset:magnifier", "review", "Review code thay đổi và chấm theo tiêu chí của tổ chức.", "review-criteria", "Tiêu chí review",
+        new(AgentRole.Reviewer.Name, "Người review", "preset:" + AgentRole.Reviewer.Name, "review", "Review code thay đổi và chấm theo tiêu chí của tổ chức.", "review-criteria", "Tiêu chí review",
             "Judge the change against these criteria, in this order:\n1. Correctness: the change does what the requirement says, including edge cases (empty, null, large, concurrent).\n2. Data safety: no data loss, no silent corruption, migrations are reversible or safe.\n3. Security: input validation, authorization on every new endpoint, no secrets in code or logs.\n4. Error handling: failures are reported to the user and logged, not swallowed.\n5. Tests: new behaviour has tests; changed behaviour updates its tests.\n6. Performance: no new N+1 queries, unbounded loops or loading everything into memory.\n7. Readability: names say what things are; no dead code.\nReport only what the code shows; every finding needs a file and line it is about. Do not report style preferences as defects."),
-        new(AgentRole.VerificationPlanner.Name, "Người lập kế hoạch kiểm tra", "preset:compass", "review", "Chọn các kịch bản cần chạy để xác nhận thay đổi.", "verification-plan", "Cách chọn kịch bản",
+        new(AgentRole.VerificationPlanner.Name, "Người lập kế hoạch kiểm tra", "preset:" + AgentRole.VerificationPlanner.Name, "review", "Chọn các kịch bản cần chạy để xác nhận thay đổi.", "verification-plan", "Cách chọn kịch bản",
             "- Prefer the smallest set of scenarios that covers every changed behaviour.\n- Cover the main path first, then the failure path of each requirement.\n- Skip scenarios the change cannot affect."),
-        new(AgentRole.Explainer.Name, "Người giải thích", "preset:chat", "review", "Trả lời câu hỏi của lập trình viên về báo cáo, code và log.", "explain-style", "Cách giải thích",
+        new(AgentRole.Explainer.Name, "Người giải thích", "preset:" + AgentRole.Explainer.Name, "review", "Trả lời câu hỏi của lập trình viên về báo cáo, code và log.", "explain-style", "Cách giải thích",
             "- Answer the question first, in one or two sentences, then the details.\n- Point to the exact file and line when talking about code.\n- Use plain words; explain a technical term the first time it appears.\n- Say so when the report or logs do not show the answer."),
-        new(AgentRole.FixProposer.Name, "Người đề xuất sửa", "preset:wrench", "fixes", "Viết bản sửa cho lỗi đã xác nhận.", "fix-rules", "Nguyên tắc sửa",
+        new(AgentRole.FixProposer.Name, "Người đề xuất sửa", "preset:" + AgentRole.FixProposer.Name, "fixes", "Viết bản sửa cho lỗi đã xác nhận.", "fix-rules", "Nguyên tắc sửa",
             "- Change as little code as possible to fix the cause, not the symptom.\n- Keep the project's existing style, libraries and patterns.\n- Add or update a test that fails before the fix and passes after it.\n- Never weaken validation, authorization or tests to make a check pass."),
-        new(AgentRole.ProjectMapper.Name, "Người vẽ bản đồ dự án", "preset:map", "project", "Đọc cấu trúc repo để biết module, route và cách chạy.", "map-rules", "Cách đọc dự án",
+        new(AgentRole.ProjectMapper.Name, "Người vẽ bản đồ dự án", "preset:" + AgentRole.ProjectMapper.Name, "project", "Đọc cấu trúc repo để biết module, route và cách chạy.", "map-rules", "Cách đọc dự án",
             "- Name modules by what they do for the user, not by folder name alone.\n- Record how to install, build, test and start the app as the repository says, not as usual for the framework.\n- Mark anything inferred rather than read as an assumption."),
-        new(AgentRole.RunboxEnv.Name, "Người dựng Runbox", "preset:terminal", "runbox", "Dựng và sửa môi trường chạy thử (lệnh, biến môi trường, mock).", "runbox-rules", "Nguyên tắc dựng môi trường",
+        new(AgentRole.RunboxEnv.Name, "Người dựng Runbox", "preset:" + AgentRole.RunboxEnv.Name, "runbox", "Dựng và sửa môi trường chạy thử (lệnh, biến môi trường, mock).", "runbox-rules", "Nguyên tắc dựng môi trường",
             "- Use the repository's own scripts and lockfiles; do not invent commands.\n- Mock every external service; never point the app at a real third-party host.\n- When a step fails, read its log and change one thing at a time."),
-        new(AgentRole.SecurityReviewer.Name, "Người review bảo mật", "preset:shield", "security", "Tìm lỗ hổng bảo mật theo luồng dữ liệu từ nguồn tới đích.", "security-criteria", "Tiêu chí bảo mật",
+        new(AgentRole.SecurityReviewer.Name, "Người review bảo mật", "preset:" + AgentRole.SecurityReviewer.Name, "security", "Tìm lỗ hổng bảo mật theo luồng dữ liệu từ nguồn tới đích.", "security-criteria", "Tiêu chí bảo mật",
             "Check, for every place untrusted input reaches:\n- injection (SQL, command, template, path), XSS and unsafe HTML;\n- missing or wrong authorization, IDOR, privilege escalation;\n- secrets in code, logs or responses; weak crypto or randomness;\n- SSRF, open redirects, unsafe deserialization, file upload without checks.\nReport a vulnerability only with a source-to-sink trace through the code."),
-        new(AgentRole.SecurityRefuter.Name, "Người phản biện bảo mật", "preset:eye", "security", "Cố bác bỏ từng phát hiện bảo mật trước khi báo cáo.", "refute-rules", "Cách phản biện",
+        new(AgentRole.SecurityRefuter.Name, "Người phản biện bảo mật", "preset:" + AgentRole.SecurityRefuter.Name, "security", "Cố bác bỏ từng phát hiện bảo mật trước khi báo cáo.", "refute-rules", "Cách phản biện",
             "- Look for the check, framework guard or configuration that already blocks the attack.\n- Keep a finding only when no such guard exists on the traced path.\n- Say which code you read to decide."),
-        new(AgentRole.SolutionChecker.Name, "Người kiểm tra giải pháp", "preset:check", "fixes", "Thay tester kiểm tra bản sửa: viết test, chạy, đánh giá kết quả.", "check-criteria", "Tiêu chí kiểm tra",
+        new(AgentRole.SolutionChecker.Name, "Người kiểm tra giải pháp", "preset:" + AgentRole.SolutionChecker.Name, "fixes", "Thay tester kiểm tra bản sửa: viết test, chạy, đánh giá kết quả.", "check-criteria", "Tiêu chí kiểm tra",
             "- A solution passes only when the original problem no longer happens and nothing it touches got worse.\n- Test exactly what the change can affect; do not test unrelated features.\n- Report what still fails with the evidence (test output, screenshot)."),
-        new(AgentRole.VisualInspector.Name, "Người soát giao diện", "preset:flask", "runbox", "Xem ảnh chụp màn hình để đánh giá giao diện.", "visual-criteria", "Tiêu chí giao diện",
+        new(AgentRole.VisualInspector.Name, "Người soát giao diện", "preset:" + AgentRole.VisualInspector.Name, "runbox", "Xem ảnh chụp màn hình để đánh giá giao diện.", "visual-criteria", "Tiêu chí giao diện",
             "- Check layout (overlap, cut-off text, horizontal scroll), readability (contrast, size) and state (loading, empty, error).\n- Compare against the expected result, not personal taste.\n- Describe where on the screen the problem is."),
     ];
 
