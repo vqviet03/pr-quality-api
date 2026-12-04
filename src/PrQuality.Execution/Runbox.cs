@@ -641,6 +641,9 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         }
         if (!outcome.Ok) throw new RunboxBootFailed(outcome.Diagnosis?.Summary is { Length: > 0 } s ? s : outcome.Last.Message, outcome.Diagnosis?.Kind == "infrastructure",
             outcome.Last.Step, st.Trial is null ? outcome.Last.LogTail : null);
+        // The demo frame opens on the data that reproduced the finding.
+        if (ExecutionEndpoints.DemoOf(session) is { Mocks.Count: > 0 } demo)
+            await RunboxEnvEndpoints.ApplyMocksAsync(runner, st, demo.Mocks!.ToDictionary(m => m.Key, m => (string?)m.Value));
         await SetStatus(sessionId, "Ready");
         await events.AppendAsync(sessionId, Channels.Env, "env.ready", new { message = outcome.Last.UsedCache ? "Readiness đạt · dùng lại thư viện đã cài" : "Readiness đạt", readinessPath = st.Config.ReadinessPath });
         if (session.DataMode != "configured" && Json.Deserialize(session.GuideJson, new RunboxGuide()).Status == "pending") _ = Task.Run(() => GuideAsync(sessionId));

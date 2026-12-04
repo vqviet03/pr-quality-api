@@ -264,7 +264,16 @@ public static class ExecutionEndpoints
         s.CreatedAt, s.ExpiresAt, s.LastSeq, s.DataMode, remainingSeconds = s.Status == "Ended" ? 0 : idleLeft ?? Math.Max(0, (int)(s.ExpiresAt - clock.UtcNow).TotalSeconds),
         tools = Json.Deserialize(s.ToolsJson, Array.Empty<string>()), settings = Json.Deserialize(s.SettingsJson, new RunboxSettings()),
         previewBase = previewBase ?? $"/v1/runbox/{s.Id}/preview/",
+        demo = DemoOf(s),
     };
+
+    internal static RunboxDemo? DemoOf(RunboxSession s) => s.DemoJson is null or "{}" ? null : Json.Deserialize<RunboxDemo?>(s.DemoJson, null) is { Route: { Length: > 0 } } d ? d : null;
+
+    /// <summary>The path of a preview request inside the app, without query or trailing slash ("/" for the root).</summary>
+    internal static string AppPath(string? path) { var p = "/" + (path ?? "").Split('?', '#')[0].Trim('/'); return p; }
+
+    /// <summary>Route lock: a page outside the demo's screen is not opened in the demo frame.</summary>
+    internal static bool InScope(RunboxDemo demo, string? path) => AppPath(path) == AppPath(demo.Route);
 
     private static void MapRunbox(RouteGroupBuilder g)
     {
@@ -311,13 +320,17 @@ public static class ExecutionEndpoints
             if (await db.Sessions.CountAsync(s => s.OwnerUserId == user.UserId && s.Status != "Ended" && s.Status != "Failed") >= limit)
                 throw new AppException(429, "runbox_limit", $"Mỗi người dùng được mở tối đa {limit} phiên Runbox cùng lúc. Dừng phiên cũ trước.");
             var rc = Json.Deserialize(profile?.ConfigJson, new RuntimeConfig());
+            // Open where the finding's test reproduced it: its screen, steps and mock scenarios, scoped to that part.
+            var test = finding.DemoRunId is { } demoRun && await db.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == demoRun) is { } run
+                ? Json.Deserialize(run.GeneratedJson, new List<GeneratedScenario>()).FirstOrDefault(g => g.Id == finding.DemoScenarioId && g.Kind == "playwright") : null;
+            var demo = RunboxDemo.From(finding, test, rc, seed is not null);
             var now = clock.UtcNow;
             var s = new RunboxSession
             {
                 Id = Guid.NewGuid(), Code = $"RB-{Random.Shared.Next(100, 999)}{Random.Shared.Next(0, 9)}", OrgId = a.Repo.OrgId, OwnerUserId = user.UserId, RepoId = repoId, DataMode = mode,
                 PrId = pr.Id, PrNumber = pr.Number, CommitSha = seed?.BaseSha ?? pr.HeadSha, FindingId = finding.Id, FindingCode = finding.Code, SolutionId = seed?.SolutionId, SolutionLabel = seed?.Label, DraftVersion = seed?.Version,
                 ToolsJson = mode == "configured" ? "[\"web\"]" : profile?.ToolsJson ?? "[\"web\",\"terminal\",\"http\"]", CreatedAt = now, ExpiresAt = now + RunboxOptions.Of(config).Idle, LastHeartbeat = now, RunnerId = runner.Id,
-                SettingsJson = Json.Serialize(new RunboxSettings { Route = rc.DefaultRoute, Viewport = rc.Viewports.FirstOrDefault() ?? [1280, 800] }),
+                SettingsJson = Json.Serialize(new RunboxSettings { Route = demo.Route, Viewport = demo.Viewport }), DemoJson = Json.Serialize(demo),
             };
             db.Sessions.Add(s);
             await db.SaveChangesAsync();
@@ -411,6 +424,22 @@ public static class ExecutionEndpoints
             var s = await Owned(db, user, auth, id, allowEnded: true);
             live.Left(s.Id, string.IsNullOrEmpty(viewer) ? null : viewer, clock.UtcNow);
             return Ok(new { ok = true });
+        });
+
+        // Trước / Sau: run the code without the solution's draft, or with it again (hot reload or restart as for any change).
+        g.MapPost("/{id:guid}/demo/side", async (Guid id, DemoSideRequest req, ExecutionDbContext db, ICurrentUser user, RepoAuthorizer auth, RunboxEngine engine, IEnumerable<IDraftSource> drafts) =>
+        {
+            var s = await Owned(db, user, auth, id);
+            if (req.Side is not ("before" or "after")) throw AppException.BadRequest("demo_side", "Chọn Trước hoặc Sau.");
+            if (DemoOf(s) is not { Side: { } current } demo || s.SolutionId is not { } sid)
+                throw AppException.Conflict("demo_side", "Chỉ phiên của một giải pháp mới chuyển được Trước / Sau.");
+            if (current == req.Side) return Ok(new { side = current, mode = "none" });
+            var seed = await drafts.First().GetAsync(sid, s.DraftVersion, default) ?? throw AppException.NotFoundOrForbidden("giải pháp");
+            var (version, mode) = await engine.ChangeFilesAsync(id, seed.Changes, req.Side == "before", req.Side == "before" ? $"Trước khi sửa · {seed.Label}" : $"Sau khi sửa · {seed.Label}");
+            var fresh = await db.Sessions.FirstAsync(x => x.Id == id);
+            fresh.DemoJson = Json.Serialize(demo with { Side = req.Side });
+            await db.SaveChangesAsync();
+            return Ok(new { side = req.Side, mode, version });
         });
 
         g.MapPost("/{id:guid}/stop", async (Guid id, ExecutionDbContext db, ICurrentUser user, RunboxEngine engine, IAuditSink audit, RepoAuthorizer auth) =>
@@ -624,6 +653,9 @@ public static class ExecutionEndpoints
         }
         var st = live.Sessions.GetValueOrDefault(id);
         if (st is null || s.Status is "Starting" || !st.AppStarted) return Results.Content(PreviewNotReady(s.Status), "text/html; charset=utf-8", statusCode: 503);
+        var demo = DemoOf(s);
+        if (demo is not null && HttpMethods.IsGet(http.Request.Method) && http.Request.Headers["Sec-Fetch-Dest"] == "document" && !InScope(demo, path))
+            return Results.Redirect(previewBase + demo.Route.TrimStart('/'));
         var target = (path ?? "") + http.Request.QueryString;
         using var req = new HttpRequestMessage(new HttpMethod(http.Request.Method), new Uri(target, UriKind.Relative));
         foreach (var name in PreviewRequestHeaders)
@@ -654,6 +686,9 @@ public static class ExecutionEndpoints
                 var html = Encoding.UTF8.GetString(bytes);
                 var bridge = (PreviewDocument.BrowserBridge + (s.DataMode == "configured" ? "" : ConsoleBridge) + StepBridge)
                     .Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase));
+                if (demo is not null)
+                    bridge += PreviewDocument.ScopeBridge.Replace("PREVIEW_BASE", System.Text.Json.JsonSerializer.Serialize(previewBase))
+                        .Replace("DEMO_SCOPE", System.Text.Json.JsonSerializer.Serialize(new { route = AppPath(demo.Route), focus = demo.Focus }));
                 html = PreviewDocument.Scope(html, previewBase, path ?? "", bridge);
                 bytes = Encoding.UTF8.GetBytes(html);
             }
@@ -844,6 +879,7 @@ public sealed record TerminalRequest(string Command);
 public sealed record HttpToolRequest(string Method, string Path, Dictionary<string, string>? Query, Dictionary<string, string>? Headers, string? Body);
 public sealed record RerunRequest(string? Target);
 public sealed record ScreenshotRequest(string? Route, int[]? Viewport);
+public sealed record DemoSideRequest(string? Side);
 public sealed record RunnerVmRequest(int? IdleMinutes, int? MaxSessions = null, int? MaxRetries = null);
 
 public static class ExecutionRegistration

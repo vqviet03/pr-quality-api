@@ -122,4 +122,83 @@ internal static partial class PreviewDocument
           }
         })();
         """;
+
+    /// <summary>
+    /// The scoped demo frame inside the preview. Route lock: links and history changes that leave the demo's screen are
+    /// blocked (the parent page is told). Component view: only the element of the finding stays visible, re-found when the app
+    /// re-renders it; the parent switches between that and the whole locked screen, and hears whether the element was found.
+    /// </summary>
+    internal const string ScopeBridge = """
+        (() => {
+          const base = PREVIEW_BASE;
+          const demo = DEMO_SCOPE;
+          const tell = (message) => { try { parent.postMessage({ prqScope: message }, '*'); } catch {} };
+          const appPath = (value) => {
+            try {
+              const url = new URL(String(value), location.href);
+              if (url.origin !== location.origin) return null;
+              let path = url.pathname;
+              const root = new URL(base, location.href).pathname;
+              if (path.startsWith(root)) path = '/' + path.slice(root.length);
+              return '/' + path.replace(/^\/+|\/+$/g, '');
+            } catch { return null; }
+          };
+          const allowed = (value) => { const p = appPath(value); return p === null || p === demo.route; };
+          for (const name of ['pushState', 'replaceState']) {
+            const update = history[name];
+            history[name] = function (state, title, url) {
+              if (url != null && !allowed(url)) { tell({ blocked: appPath(url) }); return; }
+              return update.call(this, state, title, url);
+            };
+          }
+          addEventListener('click', (event) => {
+            const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+            if (link && !allowed(link.href)) { event.preventDefault(); event.stopPropagation(); tell({ blocked: appPath(link.href) }); }
+          }, true);
+          addEventListener('submit', (event) => {
+            const form = event.target;
+            if (form instanceof HTMLFormElement && form.method.toLowerCase() === 'get' && !allowed(form.action)) { event.preventDefault(); tell({ blocked: appPath(form.action) }); }
+          }, true);
+
+          let mode = 'component';
+          let found = false;
+          const style = document.createElement('style');
+          style.textContent = 'html.prq-iso body *{visibility:hidden!important}html.prq-iso .prq-demo-focus,html.prq-iso .prq-demo-focus *{visibility:visible!important}' +
+            'html.prq-iso .prq-demo-focus{outline:3px solid #d32f2f!important;outline-offset:6px;border-radius:4px}';
+          const mark = () => {
+            if (!demo.focus) return false;
+            let element = null;
+            try { element = document.querySelector(demo.focus); } catch { return false; }
+            if (!element) return false;
+            if (!element.classList.contains('prq-demo-focus')) {
+              document.querySelectorAll('.prq-demo-focus').forEach(e => e.classList.remove('prq-demo-focus'));
+              element.classList.add('prq-demo-focus');
+              if (mode === 'component') element.scrollIntoView({ block: 'center', inline: 'center' });
+            }
+            return true;
+          };
+          const apply = () => {
+            found = mark();
+            document.documentElement.classList.toggle('prq-iso', mode === 'component' && found);
+          };
+          const start = () => {
+            (document.head || document.documentElement).appendChild(style);
+            const began = Date.now();
+            const tick = setInterval(() => {
+              const was = found;
+              apply();
+              if (found && !was) tell({ view: mode, found: true });
+              if (!found && Date.now() - began > 8000 && !was) { clearInterval(tick); tell({ view: 'route', found: false }); setInterval(apply, 1000); }
+            }, 300);
+            if (!demo.focus) { clearInterval(tick); tell({ view: 'route', found: false }); }
+          };
+          addEventListener('message', (event) => {
+            if (event.source !== parent || !event.data || !event.data.prqScopeView) return;
+            mode = event.data.prqScopeView === 'route' ? 'route' : 'component';
+            apply();
+            tell({ view: mode, found });
+          });
+          if (document.readyState === 'loading') addEventListener('DOMContentLoaded', start); else start();
+        })();
+        """;
 }

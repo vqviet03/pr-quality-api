@@ -195,12 +195,7 @@ public static class RunboxEnvEndpoints
             var s = await Owned(db, user, auth, id);
             var target = Json.Deserialize(s.GuideJson, new RunboxGuide()).Targets.FirstOrDefault(t => t.Id == targetId) ?? throw AppException.NotFoundOrForbidden("mục cần xem");
             var st = Live(live, id);
-            if (target.Mocks.Count > 0)
-            {
-                var mocks = await ReadMocksAsync(runner, st);
-                foreach (var m in mocks) if (target.Mocks.TryGetValue(m.Id, out var sc)) m.Active = sc is not null && m.Scenarios.Any(x => x.Name == sc) ? sc : null;
-                await runner.WriteFilesAsync(st.Workspace, [(RunboxBooter.MocksFile, Json.Serialize(mocks))], default);
-            }
+            if (target.Mocks.Count > 0) await ApplyMocksAsync(runner, st, target.Mocks);
             var settings = Json.Deserialize(s.SettingsJson, new RunboxSettings());
             settings.Route = target.Route;
             if (target.Viewport is { Length: 2 } vp) settings.Viewport = vp;
@@ -247,6 +242,14 @@ public static class RunboxEnvEndpoints
             await events.AppendAsync(id, Channels.Activity, "mock.scenario", new { mockId, m.Name, scenario = req.Scenario });
             return Ok(new { mockId, active = m.Active });
         });
+    }
+
+    /// <summary>Switches the running app's mocks to the given scenarios (null: the mock's default).</summary>
+    public static async Task ApplyMocksAsync(IRunner runner, RunboxLive.State st, IReadOnlyDictionary<string, string?> scenarios)
+    {
+        var mocks = await ReadMocksAsync(runner, st);
+        foreach (var m in mocks) if (scenarios.TryGetValue(m.Id, out var sc)) m.Active = sc is not null && m.Scenarios.Any(x => x.Name == sc) ? sc : null;
+        await runner.WriteFilesAsync(st.Workspace, [(RunboxBooter.MocksFile, Json.Serialize(mocks))], default);
     }
 
     private static async Task<List<MockDef>> ReadMocksAsync(IRunner runner, RunboxLive.State st)

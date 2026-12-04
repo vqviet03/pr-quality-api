@@ -723,11 +723,43 @@ public sealed class RunLogSink(Microsoft.Extensions.DependencyInjection.IService
 /// A finding Runbox may open for: Runbox only shows a bug that running the app reproduced on screen (a failed run with a
 /// screenshot), or a solution of such a bug. Everything else is explained without running the whole project.
 /// </summary>
-public sealed record FindingSeed(Guid Id, string Code, string Title, Guid PrId, Guid RepoId, bool UiReproduced);
+/// <param name="DemoRunId">The run whose test reproduced the finding on screen, and that test (<see cref="GeneratedScenario"/>): Runbox opens where it did.</param>
+public sealed record FindingSeed(Guid Id, string Code, string Title, Guid PrId, Guid RepoId, bool UiReproduced, Guid? DemoRunId = null, Guid? DemoScenarioId = null);
 
 public interface IFindingSource
 {
     Task<FindingSeed?> GetAsync(Guid findingId, CancellationToken ct);
     /// <summary>Ids of the pull request's findings reproduced on screen.</summary>
     Task<List<Guid>> UiReproducedAsync(Guid prId, CancellationToken ct);
+}
+
+/// <summary>
+/// The scoped demo frame of a Runbox session: the screen where the finding's test reproduced it (route, viewport, steps,
+/// mock scenarios), the element to isolate (component view) and, for a solution, which side of the fix is running.
+/// Navigation outside <see cref="Route"/> is blocked (route lock); without an element the whole locked screen is shown.
+/// </summary>
+public sealed record RunboxDemo(string Route, int[] Viewport, System.Text.Json.JsonElement? Steps, string? Focus, Dictionary<string, string>? Mocks,
+    string Title, string? Scenario, string? Side = null)
+{
+    public static RunboxDemo From(FindingSeed finding, GeneratedScenario? test, RuntimeConfig rc, bool solution)
+    {
+        var cfg = Json.Deserialize(test?.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
+        string? Text(string name) => cfg.TryGetValue(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+        var route = Text("route") is { Length: > 0 } r && r.StartsWith('/') ? r : rc.DefaultRoute;
+        var viewport = cfg.TryGetValue("viewport", out var vp) && vp.ValueKind == System.Text.Json.JsonValueKind.Array && vp.GetArrayLength() == 2
+            ? vp.EnumerateArray().Select(x => x.GetInt32()).ToArray() : rc.Viewports.FirstOrDefault() ?? [1280, 800];
+        System.Text.Json.JsonElement? steps = cfg.TryGetValue("steps", out var st) && st.ValueKind == System.Text.Json.JsonValueKind.Array ? st.Clone() : null;
+        // The part to isolate: what the test waited for, else the element its last check looked at.
+        var selectors = steps?.EnumerateArray().Where(x => x.TryGetProperty("selector", out var sel) && sel.ValueKind == System.Text.Json.JsonValueKind.String).ToList() ?? [];
+        var focus = Text("readySelector")
+            ?? selectors.LastOrDefault(x => x.GetProperty("action").GetString()?.StartsWith("expect", StringComparison.Ordinal) == true).TryGetSelector()
+            ?? selectors.LastOrDefault().TryGetSelector();
+        return new RunboxDemo(route, viewport, steps, focus is { Length: > 0 and <= 240 } ? focus : null, test?.Mocks, $"{finding.Code} · {finding.Title}", test?.Name.Replace("[AI] ", ""), solution ? "after" : null);
+    }
+}
+
+internal static class DemoJson
+{
+    public static string? TryGetSelector(this System.Text.Json.JsonElement e) =>
+        e.ValueKind == System.Text.Json.JsonValueKind.Object && e.TryGetProperty("selector", out var s) && s.ValueKind == System.Text.Json.JsonValueKind.String ? s.GetString() : null;
 }

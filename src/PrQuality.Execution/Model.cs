@@ -110,6 +110,8 @@ public sealed class RunboxSession
     /// <summary>The reproduced UI finding this session shows (directly or through one of its solutions).</summary>
     public Guid? FindingId { get; set; }
     public string? FindingCode { get; set; }
+    /// <summary><see cref="RunboxDemo"/> of the session ("{}" when none).</summary>
+    public string DemoJson { get; set; } = "{}";
     public int? DraftVersion { get; set; }
     public int WorkspaceVersion { get; set; } = 1;
     public string Status { get; set; } = "Starting"; // Starting Ready Restarting Failed Ended
