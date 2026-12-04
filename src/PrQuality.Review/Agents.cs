@@ -241,6 +241,7 @@ public sealed class ExplainerFixture : IFixtureResponder
     /// <summary>Background answers ask for prose, then the marker and JSON details, so the prose can stream.</summary>
     public string Respond(ModelRequest r)
     {
+        if (r.Context is DiagramContext dc) return Diagram(dc);
         var o = Explain((ExplainContext)r.Context!);
         // Asked for an illustration, it adds a small self-contained visual, as a model may.
         if (((ExplainContext)r.Context!).Question.Contains("minh họa", StringComparison.OrdinalIgnoreCase))
@@ -270,5 +271,21 @@ public sealed class ExplainerFixture : IFixtureResponder
         if (hits.Count == 0) return new ExplainOutput("Chưa tìm thấy thông tin liên quan trong dữ liệu bạn có quyền xem. Hãy hỏi cụ thể hơn (tên file, route, PR).", "hypothesis", [], false);
         var text = string.Join(" ", hits.Select(h => $"{h.k.Title}: {h.k.Text}."));
         return new ExplainOutput(text, hits.All(h => h.k.Sources.Count > 0) ? "conclusion" : "hypothesis", hits.SelectMany(h => h.k.Sources).Take(6).ToList(), false);
+    }
+
+    /// <summary>A small flow through the flagged line (and, for a solution, the same flow with the fix).</summary>
+    private static string Diagram(DiagramContext c)
+    {
+        var at = c.Path is null ? null : c.Path;
+        DiagramAnswer Flow(bool fixedPath) => new("flow", fixedPath ? "Luồng sau khi sửa" : "Luồng gây lỗi", $"Đường đi qua {c.Path ?? "đoạn mã"} của {c.Subject}.",
+            [
+                new("input", "Dữ liệu vào", "data", null, null, null, "Yêu cầu hoặc giá trị đi vào đoạn mã.", false),
+                new("code", fixedPath ? "Đoạn mã đã sửa" : "Đoạn mã bị lỗi", "step", at, at is null ? null : c.Line ?? 1, null, fixedPath ? "Bản sửa xử lý trường hợp này." : "Lỗi xảy ra tại đây.", true),
+                new("result", fixedPath ? "Kết quả đúng" : "Kết quả sai", "state", null, null, null, null, !fixedPath),
+            ],
+            [new("input", "code", null, false), new("code", "result", fixedPath ? "đã sửa" : "lỗi", true)], null);
+        return c.Solution
+            ? Json.Serialize(new SolutionDiagramAnswer($"Bản sửa thay đổi đoạn mã của {c.Subject}.", Flow(false), Flow(true), ["Sửa đoạn mã gây lỗi."]))
+            : Json.Serialize(new FindingDiagramAnswer($"{c.Subject}: lỗi nằm ở đoạn mã được đánh dấu.", Flow(false)));
     }
 }

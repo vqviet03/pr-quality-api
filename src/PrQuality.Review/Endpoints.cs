@@ -95,6 +95,7 @@ public static class ReviewEndpoints
 
     public static void MapReview(this IEndpointRouteBuilder app)
     {
+        app.MapDiagrams();
         var g = app.MapGroup("/v1");
 
         g.MapGet("/pulls", async (Guid? repoId, string? q, string? state, string? author, string? severity, string? review, string? sort, string? dir, int? page, int? pageSize, string? tracking,
@@ -600,6 +601,8 @@ public static class ReviewRegistration
         s.AddScoped<DuplicateFinder>();
         s.AddScoped<ReviewContextBuilder>();
         s.AddScoped<IJobHandler, AgentAnswerHandler>();
+        s.AddScoped<IJobHandler, DiagramHandler>();
+        s.AddScoped<ExplanationService>();
         s.AddScoped<IFixtureResponder, PrReaderFixture>();
         s.AddScoped<IFixtureResponder, ReviewerFixture>();
         s.AddScoped<IFixtureResponder, PlannerFixture>();

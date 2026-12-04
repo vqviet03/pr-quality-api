@@ -420,6 +420,22 @@ public static class FixesEndpoints
         var g = app.MapGroup("/v1");
         g.MapSolutionChecks();
 
+        // How the solution fixes the finding: a before/after diagram per draft version, generated on first view.
+        async Task<object> Diagram(Guid id, int? version, bool redo, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ExplanationService svc, CancellationToken ct)
+        {
+            var (s, _, pr, a) = await Load(id, db, review, projects, auth, redo ? RepoAction.Operate : RepoAction.Read);
+            var v = version ?? s.CurrentVersion;
+            if (v < 1 || !await db.Drafts.AnyAsync(d => d.SolutionId == id && d.Version == v, ct))
+                return new { data = new { status = "none", version = v } };
+            var brief = $"{s.Title}\nCause: {s.Cause}\nSteps:\n{string.Join("\n", Json.Deserialize(s.StepsJson, new List<string>()).Select(x => "- " + x))}";
+            var x = await svc.EnsureAsync(a.Repo.OrgId, s.RepoId, pr.Id, "solution", s.Id, v, brief, redo, ct);
+            return new { data = ExplanationService.Dto(x) };
+        }
+        g.MapGet("/solutions/{id:guid}/diagram", (Guid id, int? version, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ExplanationService svc, CancellationToken ct) =>
+            Diagram(id, version, false, db, review, projects, auth, svc, ct));
+        g.MapPost("/solutions/{id:guid}/diagram", (Guid id, int? version, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ExplanationService svc, CancellationToken ct) =>
+            Diagram(id, version, true, db, review, projects, auth, svc, ct));
+
         g.MapGet("/findings/{id:guid}/solutions", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, AccessDbContext access, RepoAuthorizer auth, FixService svc) =>
         {
             var f = await review.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
