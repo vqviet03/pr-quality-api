@@ -141,12 +141,24 @@ public sealed class AiDbContext(DbContextOptions<AiDbContext> o) : ModuleDbConte
     public DbSet<AgentRun> AgentRuns => Set<AgentRun>();
     public DbSet<AgentStep> AgentSteps => Set<AgentStep>();
     public DbSet<AiSettings> Settings => Set<AiSettings>();
+    public DbSet<AgentProfile> Agents => Set<AgentProfile>();
+    public DbSet<AgentGroup> AgentGroups => Set<AgentGroup>();
+    public DbSet<Skill> Skills => Set<Skill>();
+    public DbSet<SkillVersion> SkillVersions => Set<SkillVersion>();
+    public DbSet<AgentSkill> AgentSkills => Set<AgentSkill>();
+    public DbSet<ProjectSkillOff> ProjectSkillsOff => Set<ProjectSkillOff>();
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<AiProvider>(e => { e.ToTable("providers"); e.HasIndex(x => new { x.OrgId, x.Name }).IsUnique(); });
         b.Entity<AgentRun>(e => { e.ToTable("agent_runs"); e.HasIndex(x => new { x.OrgId, x.CreatedAt }); e.HasIndex(x => new { x.OrgId, x.Subject }); e.Property(x => x.CostUsd).HasPrecision(12, 6); });
         b.Entity<AgentStep>(e => { e.ToTable("agent_steps"); e.HasIndex(x => new { x.RunId, x.Seq }); e.Property(x => x.Detail).HasMaxLength(2000); });
         b.Entity<AiSettings>(e => { e.ToTable("settings"); e.HasKey(x => x.OrgId); });
+        b.Entity<AgentProfile>(e => { e.ToTable("agents"); e.HasKey(x => new { x.OrgId, x.Role }); e.Property(x => x.Avatar).HasMaxLength(AgentProfiles.MaxAvatarBytes * 2); e.Property(x => x.Persona).HasMaxLength(AgentProfiles.MaxPersona); });
+        b.Entity<AgentGroup>(e => { e.ToTable("agent_groups"); e.HasIndex(x => x.OrgId); });
+        b.Entity<Skill>(e => { e.ToTable("skills"); e.HasIndex(x => new { x.OrgId, x.RepoId }); });
+        b.Entity<SkillVersion>(e => { e.ToTable("skill_versions"); e.HasKey(x => new { x.SkillId, x.Version }); });
+        b.Entity<AgentSkill>(e => { e.ToTable("agent_skills"); e.HasIndex(x => new { x.OrgId, x.Role, x.SkillId, x.RepoId }).IsUnique(); });
+        b.Entity<ProjectSkillOff>(e => { e.ToTable("project_skills_off"); e.HasKey(x => new { x.RepoId, x.Role, x.SkillId }); });
         b.Entity<AiProvider>().Property(x => x.InputPricePerMTok).HasPrecision(10, 4);
         b.Entity<AiProvider>().Property(x => x.OutputPricePerMTok).HasPrecision(10, 4);
         base.OnModelCreating(b);
@@ -447,16 +459,25 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
         var eligible = configs.Where(p => role.DataClasses.All(Json.Deserialize(p.DataClassesJson, Array.Empty<string>()).Contains)).ToList();
         if (eligible.Count == 0)
             throw AppException.Conflict("no_eligible_provider", $"Không có nhà cung cấp AI nào được phép nhận dữ liệu cho vai trò {role.Name}.");
+        // The agent's profile: its persona and skills follow the core instructions; its chosen provider goes first, with its model.
+        await AgentProfiles.EnsureAsync(db, orgId, clock.UtcNow, ct);
+        var (extra, profile, skillVersions) = await AgentProfiles.ComposeAsync(db, orgId, repoId, role.Name, ct);
+        if (profile is { Enabled: false })
+            throw AppException.Conflict("agent_disabled", $"Agent \"{profile.Name}\" đang tắt. Người quản lý có thể bật lại trong trang Agent.");
+        system += extra;
+        if (profile?.ProviderId is { } chosen && eligible.FirstOrDefault(p => p.Id == chosen) is { } first)
+            eligible = [first, .. eligible.Where(p => p.Id != chosen)];
 
         string? previous = null;
         foreach (var cfg in eligible)
         {
-            var model = Json.Deserialize(cfg.TaskModelsJson, new Dictionary<string, string>()).GetValueOrDefault(role.Name, cfg.DefaultModel);
+            var model = cfg.Id == profile?.ProviderId && !string.IsNullOrWhiteSpace(profile.Model) ? profile.Model : cfg.DefaultModel;
             var run = new AgentRun
             {
                 Id = Guid.NewGuid(), OrgId = orgId, RepoId = repoId, Role = role.Name, PromptVersion = role.PromptVersion,
                 ProviderName = cfg.Name, Model = model, FallbackFrom = previous, CreatedAt = clock.UtcNow,
-                PolicyJson = Json.Serialize(new { role.DataClasses, role.Tools, role.MaxTokens, role.MaxToolCalls, TimeoutSec = role.Timeout.TotalSeconds }),
+                PolicyJson = Json.Serialize(new { role.DataClasses, role.Tools, role.MaxTokens, role.MaxToolCalls, TimeoutSec = role.Timeout.TotalSeconds,
+                    skills = skillVersions.Select(x => new { id = x.Id, version = x.Version }) }),
                 SourcesJson = Json.Serialize(sources), Subject = AgentSubject.Current,
             };
             db.AgentRuns.Add(run);

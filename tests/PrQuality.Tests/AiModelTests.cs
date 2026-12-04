@@ -28,11 +28,16 @@ public sealed class AiModelTests(ApiFactory f) : IClassFixture<ApiFactory>
         // The fixture provider answers questions with a task model whose price the staff overrode.
         var fixture = providers.GetProperty("providers").EnumerateArray().First(p => p.GetProperty("kind").GetString() == "fixture");
         var id = fixture.GetProperty("id").GetString();
-        var bad = await owner.PutAsJsonAsync($"/v1/admin/providers/{id}", Body(fixture, new { explainer = "" }, null));
+        var bad = await owner.PutAsJsonAsync($"/v1/admin/providers/{id}", Body(fixture, "", null));
         Assert.Equal("invalid_model", await bad.ErrorCode());
-        var put = await owner.PutAsJsonAsync($"/v1/admin/providers/{id}", Body(fixture, new { explainer = "claude-sonnet-5-5" },
+        var put = await owner.PutAsJsonAsync($"/v1/admin/providers/{id}", Body(fixture, fixture.GetProperty("defaultModel").GetString()!,
             new Dictionary<string, object> { ["claude-sonnet-5-5"] = new { input = 1m, output = 2m, cacheRead = 0.1m } }));
         Assert.True(put.IsSuccessStatusCode, await put.Content.ReadAsStringAsync());
+        // The model is chosen per agent: the explainer uses Sonnet on the fixture provider.
+        var agents = await owner.GetData("/v1/admin/agents");
+        var explainer = agents.GetProperty("agents").EnumerateArray().First(a => a.GetProperty("role").GetString() == "explainer");
+        var choose = await owner.PutAsJsonAsync("/v1/admin/agents/explainer", AgentTests.Body(explainer, providerId: Guid.Parse(id!), model: "claude-sonnet-5-5"));
+        Assert.True(choose.IsSuccessStatusCode, await choose.Content.ReadAsStringAsync());
 
         var (asker, _) = await Flows.Reviewed(f);
         var sent = await (await asker.PostAsJsonAsync("/v1/ask", new { text = "Nhóm câu hỏi được tạo ở đâu?" })).Data();
@@ -50,10 +55,10 @@ public sealed class AiModelTests(ApiFactory f) : IClassFixture<ApiFactory>
         Assert.Contains("before", audit.GetRawText());
     }
 
-    private static object Body(JsonElement p, object taskModels, Dictionary<string, object>? prices) => new
+    private static object Body(JsonElement p, string defaultModel, Dictionary<string, object>? prices) => new
     {
-        name = p.GetProperty("name").GetString(), kind = p.GetProperty("kind").GetString(), defaultModel = p.GetProperty("defaultModel").GetString(),
-        taskModels, dataClasses = p.GetProperty("dataClasses").EnumerateArray().Select(x => x.GetString()).ToArray(),
+        name = p.GetProperty("name").GetString(), kind = p.GetProperty("kind").GetString(), defaultModel,
+        dataClasses = p.GetProperty("dataClasses").EnumerateArray().Select(x => x.GetString()).ToArray(),
         priority = p.GetProperty("priority").GetInt32(), enabled = true, apiKeySecretRef = (string?)null,
         inputPricePerMTok = 0m, outputPricePerMTok = 0m, modelPrices = prices,
     };
