@@ -470,6 +470,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         var rules = new ReviewRules
         {
             Criteria = reqs.Select(r => r.Code).ToList(), Files = known, Open = open.Select(o => o.Code).ToList(), InScope = changes.Includes,
+            Content = path => prFiles.FirstOrDefault(f => f.Path == path)?.Content,
         };
         var result = await agents.RunStructuredAsync<ReviewAnswer>(repo.OrgId, repo.Id, AgentRole.Reviewer,
             "Review the diff against each criterion at this exact commit. Cite path:line for every claim. In previous, fixed means the code that caused the earlier finding is gone or corrected at this commit; give the current path and line of a still_open one. " +
@@ -483,7 +484,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
                 // Files the reviewer opened itself count as shown.
                 foreach (var read in tools.Reads) known.TryAdd(read.Split('@')[0].Split(':')[0], 0);
                 return rules.Check(a);
-            });
+            }, salvage: rules.Salvage);
         var res = result.Last;
         if (tools.Reads.Count > 0 && await ai.AgentRuns.FirstOrDefaultAsync(x => x.Id == res.RunId, ct) is { } agentRun)
         {
@@ -491,7 +492,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             agentRun.SourcesJson = Json.Serialize(Json.Deserialize(agentRun.SourcesJson, new List<string>()).Concat(tools.Reads));
             await ai.SaveChangesAsync(ct);
         }
-        var output = result.Value.ToOutput();
+        var output = rules.Locate(result.Value).ToOutput();
         foreach (var v in output.Verdicts)
         {
             var r = reqs.FirstOrDefault(x => x.Code == v.Code);
@@ -757,7 +758,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()) { Generate = generate, DefaultRoute = rc.DefaultRoute, Findings = toReproduce.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = generate },
             [$"scenarios:{repo.Id}"], ct,
             tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls),
-            a => plannerRules.Check(a));
+            a => plannerRules.Check(a), salvage: plannerRules.Salvage);
         var res = planned.Last;
         if (tools is not null) await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         var output = planned.Value.ToOutput();

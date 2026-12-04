@@ -160,7 +160,7 @@ public sealed class FixProposerFixture : IFixtureResponder
     {
         var ctx = (FixAgentContext)r.Context!;
         var contract = r.OutputSchema?["properties"]?["decision"] is not null;
-        var corrected = r.User.Contains("Your previous answer was rejected", StringComparison.Ordinal);
+        var corrected = r.User.Contains("Your answers were rejected", StringComparison.Ordinal);
         // Test hooks: an answer the app cannot use (until it is asked to correct it), and a finding that needs no change.
         if (contract && !corrected && ctx.Instruction.Contains("[sai-mẫu]", StringComparison.Ordinal))
             return "Tôi sẽ sửa bằng cách bỏ log debug { mode: \"FILTER\" } trong file.";

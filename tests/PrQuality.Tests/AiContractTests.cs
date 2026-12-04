@@ -42,6 +42,20 @@ public sealed class AiContractTests
     }
 
     [Fact]
+    public void A_correction_carries_every_earlier_error_the_whole_answer_and_the_code_already_read()
+    {
+        var answer = "{\"title\":\"" + new string('x', 9000) + "\"}";
+        var reads = new Dictionary<string, string> { ["read_file {\"path\":\"src/a.ts\"}"] = "export const a = 1;" };
+        var prompt = AgentRunnerContracts.RepairPrompt("Task", [(1, ["$.decision: thiếu"]), (2, ["$.title: quá dài"])], answer, reads);
+        Assert.StartsWith("Task", prompt);
+        Assert.Contains("Attempt 1:\n- $.decision: thiếu", prompt);
+        Assert.Contains("Attempt 2:\n- $.title: quá dài", prompt);
+        Assert.Contains(answer, prompt);                       // no longer cut at 6000 characters
+        Assert.Contains("src/a.ts", prompt);
+        Assert.Contains("export const a = 1;", prompt);
+    }
+
+    [Fact]
     public async Task A_fix_answer_is_checked_against_the_real_file_and_its_problems_are_named()
     {
         var file = "const a = 1;\nconsole.log('x');\nconst b = 2;\nconsole.log('x');\n";
