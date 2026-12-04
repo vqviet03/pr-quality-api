@@ -435,8 +435,8 @@ public sealed record AgentResult(string Text, Guid RunId, string Provider, strin
 /// </summary>
 public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> providers, IUsageMeter usage, IClock clock, ILogger<AgentRunner> log, IConfiguration config)
 {
-    /// <summary>How many times an answer that breaks its contract is sent back to the AI to be corrected (AI:MaxRepairs, default 2).</summary>
-    public int MaxRepairs => Math.Clamp(config.GetValue("AI:MaxRepairs", 2), 0, 5);
+    /// <summary>How many times an answer that breaks its contract is sent back to the AI to be corrected (AI:MaxRepairs, default 4: five attempts in all).</summary>
+    public int MaxRepairs => Math.Clamp(config.GetValue("AI:MaxRepairs", 4), 0, 5);
 
     /// <summary>Notes on the call's trace that the app rejected its answer, and why (shown in "What the agents did").</summary>
     public async Task RecordRejectedAsync(Guid runId, IReadOnlyList<string> errors, bool retrying, CancellationToken ct)
