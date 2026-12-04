@@ -35,7 +35,7 @@ systemctl enable docker >/dev/null 2>&1
 systemctl restart docker
 iptables -C DOCKER-USER -d 169.254.169.254 -j DROP 2>/dev/null || iptables -I DOCKER-USER -d 169.254.169.254 -j DROP
 
-# 2 GB swap: 4 GB of memory is enough for one app, but npm install and a dev server's first compile peak above it.
+# 2 GB swap: a margin for npm install and a dev server's first compile running in several workspaces at once.
 if ! swapon --show | grep -q .; then
   [ -f /swapfile ] || { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null; }
   swapon /swapfile
@@ -43,7 +43,7 @@ if ! swapon --show | grep -q .; then
 fi
 
 mkdir -p "$DATA"
-# Keep the 10 GB disk usable: drop old images and, when it is over 85% full, the dependency caches.
+# Keep the disk usable: drop old images and, when it is over 85% full, the dependency caches.
 disk_pressure() { [ "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -gt 85 ]; }
 clear_cache() {
   log "disk over 85%: clearing caches"
@@ -57,7 +57,7 @@ if disk_pressure; then clear_cache; fi
 # allows it with this capability); NET_ADMIN brings loopback up inside it. Commands of repository code drop both: they run
 # as an unprivileged per-workspace uid.
 STAGE=container-start
-RUN_CONFIG=netns-3
+RUN_CONFIG=netns-4
 CURRENT="$(docker inspect -f '{{.Config.Image}} {{index .Config.Labels "prq-runner-config"}}' prq-runner 2>/dev/null || true)"
 if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
   old_resolver=$(docker inspect -f '{{.ResolvConfPath}}' prq-runner 2>/dev/null || true)
@@ -104,7 +104,7 @@ if [ "$CURRENT" != "$IMAGE $RUN_CONFIG" ]; then
     -p "$IP:8080:8080" \
     -e Runner__Sandbox=linux \
     -e Runner__Service__Token="$TOKEN" -e Runner__Id="vm:$NAME" \
-    -e Runner__CacheMaxMb=1500 -e Runner__CacheEntries=3 \
+    -e Runner__CacheMaxMb=6000 -e Runner__CacheEntries=6 \
     -v "$DATA:/tmp/prq-runner" \
     --log-opt max-size=20m --log-opt max-file=2 \
     "$IMAGE" >/dev/null

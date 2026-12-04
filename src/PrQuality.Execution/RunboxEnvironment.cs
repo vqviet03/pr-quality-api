@@ -795,7 +795,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                     null, by, sessionDraft ? null : "ready", last.LogTail, null, ct);
                 return new(true, rc, last, diagnosis);
             }
-            if (last.LogTail.Contains("ENOSPC", StringComparison.OrdinalIgnoreCase) && diskGrowths < 2 &&
+            if (last.LogTail.Contains("ENOSPC", StringComparison.OrdinalIgnoreCase) && diskGrowths < 3 &&
                 runner is HybridRunner hybrid && await hybrid.GrowAsync(ws, files, ct))
             {
                 diskGrowths++;

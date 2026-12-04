@@ -10,11 +10,12 @@ public sealed class ComputeVmProfileTests
 {
     [Theory]
     [InlineData("10", false, false, false, true)]
-    [InlineData("20", false, false, false, false)]
+    [InlineData("40", false, false, false, true)]
+    [InlineData("200", false, false, false, false)]
     [InlineData("10", true, false, false, false)]
     [InlineData("10", false, true, false, false)]
     [InlineData("10", false, false, true, false)]
-    public void Requires_a_private_vm_with_a_retained_10_gb_disk(string size, bool autoDelete, bool publicIp, bool serviceAccount, bool allowed)
+    public void Requires_a_private_vm_with_a_retained_disk_of_at_most_100_gb(string size, bool autoDelete, bool publicIp, bool serviceAccount, bool allowed)
     {
         var properties = JsonNode.Parse("""{"disks":[{"boot":true,"initializeParams":{}}],"networkInterfaces":[{}]}""")!;
         properties["disks"]![0]!["initializeParams"]!["diskSizeGb"] = size;
@@ -82,12 +83,12 @@ public sealed class ComputeVmProfileTests
     }
 
     [Fact]
-    public async Task Creates_a_VM_once_reuses_its_disk_and_caps_resize_at_20_GB()
+    public async Task Creates_a_VM_once_reuses_its_disk_and_caps_resize_at_the_limit()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Runner:Vm:Project"] = "project", ["Runner:Vm:Zone"] = "zone",
-            ["Runner:Vm:Instance"] = "prq-vm", ["Runner:Vm:Template"] = "runner",
+            ["Runner:Vm:Instance"] = "prq-vm", ["Runner:Vm:Template"] = "runner", ["Runner:Vm:MaxDiskGb"] = "40",
         }).Build();
         var api = new FakeCompute();
         using var vm = new ComputeVm(config, api);
@@ -102,7 +103,7 @@ public sealed class ComputeVmProfileTests
         Assert.True(await vm.GrowAsync(default));
         await vm.StartAsync(default);
         Assert.False(await vm.GrowAsync(default));
-        Assert.Equal([15, 20], api.Resizes);
+        Assert.Equal([30, 40], api.Resizes);
         Assert.Equal(1, api.Creates);
     }
 
