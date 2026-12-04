@@ -56,14 +56,48 @@ jobs:
           PRQ_RUNNER_VERIFY_BOOT=1 IMAGE="$REGION-docker.pkg.dev/$PROJECT/prq/runner:$RELEASE" \
             bash deploy/runner-vm/provision.sh "$RUNNER_TEMP/runner-vm.env"
 
-  test:
+  tested:
+    # Tests already passed for this exact source tree (on its pull request), or the push only changes documentation:
+    # the deploy does not run them again. Manual runs always test.
     if: ${{ !inputs.inspect_runner_boot && !inputs.recover_runner_release }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 2 }
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          skip=false
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-tree-$tree&per_page=1" --jq '[.artifacts[]|select(.expired|not)]|length')
+            if [ "$found" != 0 ]; then
+              echo "Tree $tree already passed every test on its pull request."; skip=true
+            elif git rev-parse -q --verify HEAD^ >/dev/null && ! git diff --name-only HEAD^ HEAD | grep -qvE '^docs/|\.md$'; then
+              echo "Only documentation changed."; skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: tested
+    if: ${{ needs.tested.outputs.skip != 'true' }}
     uses: ./.github/workflows/ci.yml
 
   deploy:
-    needs: test
+    needs: [tested, test]
     # Enable once the Google Cloud resources and secrets exist: repository variable DEPLOY_ENABLED=true (docs/deploy-vm.md).
-    if: vars.DEPLOY_ENABLED == 'true'
+    # Runs after the tests passed, or when they were skipped because this tree already passed them.
+    if: >-
+      ${{ always() && vars.DEPLOY_ENABLED == 'true' && needs.tested.result == 'success' &&
+      (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.tested.outputs.skip == 'true')) }}
     runs-on: ubuntu-latest
     # No GitHub environment: environments are not available for private repositories on GitHub Free. Secrets are
     # repository secrets, and Google Cloud only trusts this workflow on main (Workload Identity attribute condition).

@@ -2,6 +2,8 @@ name: api
 # Pull requests; on main the deploy workflow calls this before deploying.
 on:
   pull_request:
+    # Documentation alone needs no test run (the deploy also skips tests for such a push).
+    paths-ignore: ['docs/**', '**/*.md']
   workflow_call:
 jobs:
   test:
@@ -12,15 +14,21 @@ jobs:
       matrix:
         # single: one database, schema per module (local/dev). split: one database per module group, as on Neon.
         # local: workspaces run in the API process's machine. remote: through the runner service, as on Cloud Run.
-        # Each configuration runs as 3 shards in parallel (whole test classes, balanced by scripts/test-shard.sh).
+        # Each configuration runs as 6 shards in parallel (whole test classes, balanced by CI time in tests/test-times.txt).
         include:
           - { db_layout: single, runner: local, shard: 1 }
           - { db_layout: single, runner: local, shard: 2 }
           - { db_layout: single, runner: local, shard: 3 }
+          - { db_layout: single, runner: local, shard: 4 }
+          - { db_layout: single, runner: local, shard: 5 }
+          - { db_layout: single, runner: local, shard: 6 }
           - { db_layout: split, runner: remote, shard: 1 }
           - { db_layout: split, runner: remote, shard: 2 }
           - { db_layout: split, runner: remote, shard: 3 }
-    name: test (${{ matrix.db_layout }} database, ${{ matrix.runner }} runner, ${{ matrix.shard }}/3)
+          - { db_layout: split, runner: remote, shard: 4 }
+          - { db_layout: split, runner: remote, shard: 5 }
+          - { db_layout: split, runner: remote, shard: 6 }
+    name: test (${{ matrix.db_layout }} database, ${{ matrix.runner }} runner, ${{ matrix.shard }}/6)
     env:
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
       PRQ_TEST_DB_LAYOUT: ${{ matrix.db_layout }}
@@ -43,7 +51,7 @@ jobs:
       - name: Tests of this shard
         id: shard
         run: |
-          filter=$(scripts/test-shard.sh ${{ matrix.shard }} 3)
+          filter=$(scripts/test-shard.sh ${{ matrix.shard }} 6)
           echo "filter=$filter" >> "$GITHUB_OUTPUT"
           echo "$filter" | tr '|' '\n'
       # Tests run as root so the Linux runner sandbox (unshare + setpriv + prlimit) is exercised.
@@ -106,3 +114,20 @@ jobs:
           done
           cat "$RUNNER_TEMP/pg-smoke.log"
           exit 1
+
+  tested:
+    # Records that this exact source tree passed every test, so the deploy of the same tree (a squash merge of an up-to-date
+    # branch) does not run them again. The artifact name carries the tree hash of what was checked out and tested.
+    needs: [test, images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - id: tree
+        run: echo "hash=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ github.sha }}" > tested.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-tree-${{ steps.tree.outputs.hash }}
+          path: tested.txt
+          retention-days: 7
