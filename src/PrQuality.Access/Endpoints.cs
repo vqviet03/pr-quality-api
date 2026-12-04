@@ -218,11 +218,27 @@ public static class AccessEndpoints
         MapAdmin(g.MapGroup("/admin"));
     }
 
+    /// <summary>Keys of the organization's roles: built-in ones and those its managers made.</summary>
+    private static async Task<List<string>> RoleKeysAsync(AccessDbContext db, Guid orgId) =>
+        [.. Roles.All, .. await db.OrgRoles.AsNoTracking().Where(r => r.OrgId == orgId).OrderBy(r => r.CreatedAt).Select(r => r.Key).ToListAsync()];
+
+    private static async Task RequireRoleAsync(AccessDbContext db, Guid orgId, string role)
+    {
+        if (!(await RoleKeysAsync(db, orgId)).Contains(role)) throw AppException.BadRequest("invalid_role", "Vai trò không hợp lệ.");
+    }
+
+    private static string CleanRoleName(string? name)
+    {
+        var n = name?.Trim() ?? "";
+        if (n.Length is 0 or > 80) throw AppException.BadRequest("invalid_name", "Tên trống hoặc quá dài (tối đa 80 ký tự).");
+        return n;
+    }
+
     private static void MapAdmin(RouteGroupBuilder a)
     {
         a.MapGet("/organization", async (AccessDbContext db, ICurrentUser user, AccessPolicy policy) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
+            await policy.RequireAsync(Permissions.MembersView);
             var org = await db.Orgs.AsNoTracking().FirstAsync(o => o.Id == user.OrgId);
             var members = await db.Memberships.AsNoTracking().Where(m => m.OrgId == user.OrgId)
                 .Join(db.Users, m => m.UserId, u => u.Id, (m, u) => new { userId = u.Id, u.DisplayName, u.Email, m.Role, m.JoinedAt }).ToListAsync();
@@ -230,12 +246,14 @@ public static class AccessEndpoints
             var identities = await db.Identities.AsNoTracking().Where(i => ids.Contains(i.UserId)).Select(i => new { i.UserId, i.Login, i.GitServerId }).ToListAsync();
             var managers = await db.ManagerAccounts.AsNoTracking().Where(x => ids.Contains(x.UserId)).Select(x => new { x.UserId, x.Username, x.Disabled }).ToListAsync();
             var invites = await db.Invitations.AsNoTracking().Where(i => i.OrgId == user.OrgId && i.AcceptedAt == null).Select(i => new { i.Id, i.Invitee, i.Role, i.ExpiresAt }).ToListAsync();
+            var custom = await db.OrgRoles.AsNoTracking().Where(r => r.OrgId == user.OrgId).OrderBy(r => r.CreatedAt).ToListAsync();
             return Ok(new
             {
                 org.Id, org.Name, org.Slug, org.MaxConcurrentJobs, org.DefaultRole,
+                roles = Roles.All.Select(r => new { key = r, name = (string?)null, builtin = true }).Concat(custom.Select(r => new { key = r.Key, name = (string?)r.Name, builtin = false })),
                 members = members.Select(m => new
                 {
-                    m.userId, m.DisplayName, m.Email, m.Role, m.JoinedAt,
+                    m.userId, m.DisplayName, m.Email, m.Role, m.JoinedAt, me = m.userId == user.UserId,
                     gitLogins = identities.Where(i => i.UserId == m.userId).Select(i => i.Login),
                     manager = managers.FirstOrDefault(x => x.UserId == m.userId),
                 }),
@@ -245,8 +263,10 @@ public static class AccessEndpoints
 
         a.MapPost("/invitations", async (InviteRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IClock clock, IAuditSink audit, IConfiguration config) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
-            if (!Roles.All.Contains(req.Role) || req.Role == Roles.Owner) throw AppException.BadRequest("invalid_role", "Vai trò không hợp lệ.");
+            await policy.RequireAsync(Permissions.MembersInvite);
+            await RequireRoleAsync(db, user.OrgId, req.Role);
+            if (req.Role == Roles.Owner) throw AppException.BadRequest("invalid_role", "Không mời được với vai trò chủ sở hữu.");
+            await policy.RequireOutranksAsync(user.OrgId, req.Role);
             var token = Hashing.NewToken();
             db.Invitations.Add(new Invitation { Id = Guid.NewGuid(), OrgId = user.OrgId, TokenHash = Hashing.Sha256Hex(token), Role = req.Role, Invitee = req.Invitee.Trim(), InvitedBy = user.UserId, ExpiresAt = clock.UtcNow.AddDays(7) });
             await db.SaveChangesAsync();
@@ -256,11 +276,14 @@ public static class AccessEndpoints
 
         a.MapPatch("/organization", async (OrgSettingsRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
+            await policy.RequireAsync(Permissions.OrgSettings);
             var org = await db.Orgs.FirstAsync(o => o.Id == user.OrgId);
             if (req.DefaultRole is { } role)
             {
-                if (role == Roles.Owner || !Permissions.Defaults.ContainsKey(role)) throw AppException.BadRequest("invalid_role", "Vai trò mặc định không hợp lệ.");
+                await RequireRoleAsync(db, user.OrgId, role);
+                if (role == Roles.Owner) throw AppException.BadRequest("invalid_role", "Vai trò mặc định không hợp lệ.");
+                // Everyone who signs in gets it: only a role within the caller's own permissions.
+                await policy.RequireOutranksAsync(user.OrgId, role);
                 org.DefaultRole = role;
             }
             await db.SaveChangesAsync();
@@ -268,11 +291,17 @@ public static class AccessEndpoints
             return Ok(new { org.DefaultRole });
         });
 
+        // Gives a member another role. Nobody changes their own role, and the old and new roles must hold nothing the caller lacks;
+        // making or unmaking an owner is the owner's own (reserved) permission.
         a.MapPatch("/members/{userId:guid}", async (Guid userId, RoleChangeRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
+            await policy.RequireAsync(Permissions.RolesAssign);
+            if (userId == user.UserId) throw AppException.Forbidden("self_role", "Không được tự đổi vai trò của chính mình.");
             var m = await db.Memberships.FirstOrDefaultAsync(x => x.OrgId == user.OrgId && x.UserId == userId) ?? throw AppException.NotFoundOrForbidden("thành viên");
-            if (!Roles.All.Contains(req.Role)) throw AppException.BadRequest("invalid_role", "Vai trò không hợp lệ.");
+            await RequireRoleAsync(db, user.OrgId, req.Role);
+            if (m.Role == Roles.Owner || req.Role == Roles.Owner) await policy.RequireAsync(Permissions.OwnerTransfer);
+            await policy.RequireOutranksAsync(user.OrgId, m.Role);
+            await policy.RequireOutranksAsync(user.OrgId, req.Role);
             if (m.Role == Roles.Owner && req.Role != Roles.Owner && await db.Memberships.CountAsync(x => x.OrgId == user.OrgId && x.Role == Roles.Owner) == 1)
                 throw AppException.Conflict("last_owner", "Tổ chức cần ít nhất một chủ sở hữu.");
             var old = m.Role; m.Role = req.Role;
@@ -283,9 +312,11 @@ public static class AccessEndpoints
 
         a.MapDelete("/members/{userId:guid}", async (Guid userId, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit, IClock clock) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
+            await policy.RequireAsync(Permissions.MembersRemove);
+            if (userId == user.UserId) throw AppException.Forbidden("self_remove", "Không tự gỡ chính mình khỏi tổ chức được.");
             var m = await db.Memberships.FirstOrDefaultAsync(x => x.OrgId == user.OrgId && x.UserId == userId) ?? throw AppException.NotFoundOrForbidden("thành viên");
             if (m.Role == Roles.Owner) throw AppException.Conflict("owner_protected", "Chuyển quyền chủ sở hữu trước khi gỡ.");
+            await policy.RequireOutranksAsync(user.OrgId, m.Role);
             db.Memberships.Remove(m);
             foreach (var s in db.Sessions.Where(s => s.UserId == userId && s.OrgId == user.OrgId && s.RevokedAt == null)) s.RevokedAt = clock.UtcNow;
             await db.SaveChangesAsync();
@@ -293,45 +324,127 @@ public static class AccessEndpoints
             return Ok(new { ok = true });
         });
 
+        // The permission catalog (grouped) and every role with its permissions. Reserved permissions are listed as the owner's only.
         a.MapGet("/roles", async (AccessDbContext db, ICurrentUser user, AccessPolicy policy) =>
         {
-            await policy.RequireAsync(Permissions.RolesManage);
+            await policy.RequireAsync(Permissions.RolesView);
             var rows = await db.RolePermissions.AsNoTracking().Where(r => r.OrgId == user.OrgId).ToListAsync();
-            return Ok(new { roles = Roles.All, permissions = Permissions.All, matrix = Roles.All.ToDictionary(r => r, r => rows.Where(x => x.Role == r).Select(x => x.Permission)) });
+            var custom = await db.OrgRoles.AsNoTracking().Where(r => r.OrgId == user.OrgId).OrderBy(r => r.CreatedAt).ToListAsync();
+            var counts = await db.Memberships.AsNoTracking().Where(m => m.OrgId == user.OrgId).GroupBy(m => m.Role).Select(g => new { g.Key, n = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.n);
+            var grantable = Permissions.Grantable.ToHashSet();
+            var mine = await policy.PermissionsAsync();
+            var myRole = user.Roles.FirstOrDefault();
+            object Role(string key, string? name, string? description, bool builtin) => new
+            {
+                key, name, description, builtin, members = counts.GetValueOrDefault(key),
+                locked = key == Roles.Owner, mine = key == myRole,
+                permissions = key == Roles.Owner ? Permissions.All : rows.Where(x => x.Role == key && grantable.Contains(x.Permission)).Select(x => x.Permission).ToArray(),
+            };
+            return Ok(new
+            {
+                catalog = Permissions.Everything.Select(p => new { p.Key, p.Group, p.Reserved }),
+                roles = Roles.All.Select(r => Role(r, null, null, true)).Concat(custom.Select(r => Role(r.Key, r.Name, r.Description, false))),
+                mine,
+                can = new
+                {
+                    create = mine.Contains(Permissions.RolesCreate), edit = mine.Contains(Permissions.RolesEdit),
+                    delete = mine.Contains(Permissions.RolesDelete), assign = mine.Contains(Permissions.RolesAssign),
+                },
+            });
         });
 
-        a.MapPut("/roles/{role}", async (string role, RolePermissionsRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
+        a.MapPost("/roles", async (OrgRoleRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IClock clock, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.RolesManage);
-            if (!Roles.All.Contains(role) || role == Roles.Owner) throw AppException.BadRequest("invalid_role", "Không thể sửa vai trò này.");
-            var invalid = req.Permissions.Except(Permissions.All).ToList();
-            if (invalid.Count > 0) throw AppException.BadRequest("invalid_permission", "Quyền không hợp lệ.", invalid);
-            db.RolePermissions.RemoveRange(db.RolePermissions.Where(r => r.OrgId == user.OrgId && r.Role == role));
-            db.RolePermissions.AddRange(req.Permissions.Distinct().Select(p => new RolePermission { OrgId = user.OrgId, Role = role, Permission = p }));
+            await policy.RequireAsync(Permissions.RolesCreate);
+            var perms = (req.Permissions ?? []).Distinct().ToArray();
+            var unknown = perms.Except(Permissions.All).ToList();
+            if (unknown.Count > 0) throw AppException.BadRequest("invalid_permission", "Quyền không hợp lệ.", unknown);
+            await policy.RequireCanGrantAsync(perms);
+            var name = CleanRoleName(req.Name);
+            if (await db.OrgRoles.AnyAsync(r => r.OrgId == user.OrgId && r.Name == name)) throw AppException.Conflict("name_taken", "Đã có vai trò cùng tên.");
+            var role = new OrgRole { OrgId = user.OrgId, Key = "r_" + Guid.NewGuid().ToString("N")[..10], Name = name, Description = req.Description?.Trim(), CreatedAt = clock.UtcNow };
+            db.OrgRoles.Add(role);
+            db.RolePermissions.AddRange(perms.Select(p => new RolePermission { OrgId = user.OrgId, Role = role.Key, Permission = p }));
             await db.SaveChangesAsync();
-            await audit.WriteAsync("role.updated", "role", role, new { req.Permissions });
+            await audit.WriteAsync("role.created", "role", role.Key, new { role.Name, permissions = perms });
+            return Ok(new { role.Key });
+        });
+
+        // Changes a role's permissions (and the name of one the managers made). Every permission added or taken away must be the
+        // caller's own; nobody edits their own role or the owner's.
+        a.MapPut("/roles/{role}", async (string role, OrgRoleRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
+        {
+            await policy.RequireAsync(Permissions.RolesEdit);
+            await RequireRoleAsync(db, user.OrgId, role);
+            if (role == Roles.Owner) throw AppException.Forbidden("owner_locked", "Quyền của chủ sở hữu cố định, không sửa được.");
+            if (user.Roles.FirstOrDefault() == role) throw AppException.Forbidden("self_role", "Không được sửa vai trò của chính mình.");
+            var custom = await db.OrgRoles.FirstOrDefaultAsync(r => r.OrgId == user.OrgId && r.Key == role);
+            if (req.Name is not null && custom is not null)
+            {
+                var name = CleanRoleName(req.Name);
+                if (await db.OrgRoles.AnyAsync(r => r.OrgId == user.OrgId && r.Name == name && r.Key != role)) throw AppException.Conflict("name_taken", "Đã có vai trò cùng tên.");
+                custom.Name = name;
+            }
+            if (custom is not null && req.Description is not null) custom.Description = req.Description.Trim();
+            var before = (await db.RolePermissions.Where(r => r.OrgId == user.OrgId && r.Role == role).Select(r => r.Permission).ToListAsync()).ToHashSet();
+            if (req.Permissions is not null)
+            {
+                var after = req.Permissions.Distinct().ToHashSet();
+                var unknown = after.Except(Permissions.All).ToList();
+                if (unknown.Count > 0) throw AppException.BadRequest("invalid_permission", "Quyền không hợp lệ.", unknown);
+                await policy.RequireCanGrantAsync(after.Except(before).Concat(before.Except(after).Where(p => !Permissions.IsReserved(p))));
+                db.RolePermissions.RemoveRange(db.RolePermissions.Where(r => r.OrgId == user.OrgId && r.Role == role));
+                db.RolePermissions.AddRange(after.Select(p => new RolePermission { OrgId = user.OrgId, Role = role, Permission = p }));
+                await db.SaveChangesAsync();
+                await audit.WriteAsync("role.updated", "role", role, new { added = after.Except(before), removed = before.Except(after), name = custom?.Name });
+            }
+            else
+            {
+                await db.SaveChangesAsync();
+                await audit.WriteAsync("role.updated", "role", role, new { name = custom?.Name });
+            }
+            return Ok(new { ok = true });
+        });
+
+        a.MapDelete("/roles/{role}", async (string role, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit) =>
+        {
+            await policy.RequireAsync(Permissions.RolesDelete);
+            if (Roles.IsBuiltin(role)) throw AppException.Conflict("builtin_role", "Không xóa được vai trò có sẵn; có thể sửa quyền của nó.");
+            var custom = await db.OrgRoles.FirstOrDefaultAsync(r => r.OrgId == user.OrgId && r.Key == role) ?? throw AppException.NotFoundOrForbidden("vai trò");
+            if (user.Roles.FirstOrDefault() == role) throw AppException.Forbidden("self_role", "Không được xóa vai trò của chính mình.");
+            await policy.RequireOutranksAsync(user.OrgId, role);
+            if (await db.Memberships.AnyAsync(m => m.OrgId == user.OrgId && m.Role == role) || await db.Invitations.AnyAsync(i => i.OrgId == user.OrgId && i.Role == role && i.AcceptedAt == null))
+                throw AppException.Conflict("role_in_use", "Vai trò đang có người dùng hoặc lời mời; đổi vai trò cho họ trước.");
+            if ((await db.Orgs.FirstAsync(o => o.Id == user.OrgId)).DefaultRole == role) throw AppException.Conflict("role_in_use", "Đây là vai trò mặc định của tổ chức.");
+            db.RolePermissions.RemoveRange(db.RolePermissions.Where(r => r.OrgId == user.OrgId && r.Role == role));
+            db.OrgRoles.Remove(custom);
+            await db.SaveChangesAsync();
+            await audit.WriteAsync("role.deleted", "role", role, new { custom.Name });
             return Ok(new { ok = true });
         });
 
         a.MapPost("/manager-accounts", async (ManagerAccountRequest req, AccessDbContext db, ICurrentUser user, AccessPolicy policy, ManagerPasswords pw, IClock clock, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
+            await policy.RequireAsync(Permissions.ManagerAccounts);
             if (req.Password.Length < 12) throw AppException.BadRequest("weak_password", "Mật khẩu cần ít nhất 12 ký tự.");
             var username = req.Username.Trim().ToLower();
             if (await db.ManagerAccounts.AnyAsync(x => x.Username == username)) throw AppException.Conflict("username_taken", "Tên tài khoản đã tồn tại.");
+            var role = string.IsNullOrEmpty(req.Role) ? Roles.Admin : req.Role;
+            await RequireRoleAsync(db, user.OrgId, role);
             var u = new User { Id = Guid.NewGuid(), DisplayName = req.DisplayName, Email = req.Email, CreatedAt = clock.UtcNow };
             var acc = new ManagerAccount { Id = Guid.NewGuid(), UserId = u.Id, Username = username, CreatedAt = clock.UtcNow };
             acc.PasswordHash = pw.Hash(acc, req.Password);
             db.Users.Add(u); db.ManagerAccounts.Add(acc);
-            db.Memberships.Add(new Membership { OrgId = user.OrgId, UserId = u.Id, Role = Roles.All.Contains(req.Role) ? req.Role : Roles.Admin, JoinedAt = clock.UtcNow });
+            db.Memberships.Add(new Membership { OrgId = user.OrgId, UserId = u.Id, Role = role, JoinedAt = clock.UtcNow });
             await db.SaveChangesAsync();
-            await audit.WriteAsync("manager_account.created", "user", u.Id.ToString(), new { username });
+            await audit.WriteAsync("manager_account.created", "user", u.Id.ToString(), new { username, role });
             return Ok(new { userId = u.Id });
         });
 
         a.MapPost("/manager-accounts/{userId:guid}/disable", async (Guid userId, AccessDbContext db, ICurrentUser user, AccessPolicy policy, IAuditSink audit, IClock clock) =>
         {
-            await policy.RequireAsync(Permissions.MembersManage);
+            await policy.RequireAsync(Permissions.ManagerAccounts);
+            if (userId == user.UserId) throw AppException.Forbidden("self_disable", "Không tự khoá tài khoản của chính mình được.");
             if (!await db.Memberships.AnyAsync(m => m.OrgId == user.OrgId && m.UserId == userId)) throw AppException.NotFoundOrForbidden("tài khoản");
             var acc = await db.ManagerAccounts.FirstOrDefaultAsync(x => x.UserId == userId) ?? throw AppException.NotFoundOrForbidden("tài khoản");
             acc.Disabled = true;
@@ -353,7 +466,7 @@ public sealed record UserSettingsRequest(string? TimeZone, string? Theme, string
 public sealed record SwitchOrgRequest(Guid OrgId);
 public sealed record InviteRequest(string Invitee, string Role);
 public sealed record RoleChangeRequest(string Role);
-public sealed record RolePermissionsRequest(string[] Permissions);
+public sealed record OrgRoleRequest(string? Name, string? Description, string[]? Permissions);
 public sealed record ManagerAccountRequest(string Username, string Password, string DisplayName, string? Email, string Role);
 
 public sealed record OrgSettingsRequest(string? DefaultRole);

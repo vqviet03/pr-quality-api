@@ -208,9 +208,40 @@ public sealed class AccessPolicy(AccessDbContext db, ICurrentUser user)
     {
         if (_cache is not null) return _cache;
         if (!user.IsAuthenticated || user.OrgId == Guid.Empty) return _cache = [];
-        var role = user.Roles.FirstOrDefault() ?? "";
-        var rows = await db.RolePermissions.AsNoTracking().Where(r => r.OrgId == user.OrgId && r.Role == role).Select(r => r.Permission).ToListAsync(ct);
-        return _cache = rows.ToHashSet();
+        return _cache = await RolePermissionsAsync(user.OrgId, user.Roles.FirstOrDefault() ?? "", ct);
+    }
+
+    /// <summary>What a role may do: the owner everything (reserved included); any other role its stored, non-reserved permissions.</summary>
+    public async Task<HashSet<string>> RolePermissionsAsync(Guid orgId, string role, CancellationToken ct = default)
+    {
+        if (role == Roles.Owner) return [.. Permissions.All];
+        var rows = await db.RolePermissions.AsNoTracking().Where(r => r.OrgId == orgId && r.Role == role).Select(r => r.Permission).ToListAsync(ct);
+        var grantable = Permissions.Grantable.ToHashSet();
+        return rows.Where(grantable.Contains).ToHashSet();
+    }
+
+    /// <summary>
+    /// Nobody gives or takes away what they do not have: every permission in <paramref name="keys"/> must be the caller's own,
+    /// and reserved permissions are never given.
+    /// </summary>
+    public async Task RequireCanGrantAsync(IEnumerable<string> keys, CancellationToken ct = default)
+    {
+        var mine = await PermissionsAsync(ct);
+        var reserved = keys.Where(Permissions.IsReserved).Distinct().ToList();
+        if (reserved.Count > 0) throw AppException.Forbidden("reserved_permission", "Quyền gốc chỉ chủ sở hữu có, không cấp được cho vai trò khác.", reserved);
+        var missing = keys.Where(k => !mine.Contains(k)).Distinct().ToList();
+        if (missing.Count > 0) throw AppException.Forbidden("grant_exceeds_own", "Bạn chỉ cấp hoặc gỡ được những quyền mà chính bạn đang có.", missing);
+    }
+
+    /// <summary>The caller may act on someone of <paramref name="role"/> only when that role has nothing the caller lacks.</summary>
+    public async Task RequireOutranksAsync(Guid orgId, string role, CancellationToken ct = default)
+    {
+        if (role == Roles.Owner && !(user.Roles.FirstOrDefault() == Roles.Owner))
+            throw AppException.Forbidden("owner_protected", "Chỉ chủ sở hữu mới thao tác được với chủ sở hữu.");
+        var theirs = await RolePermissionsAsync(orgId, role, ct);
+        var mine = await PermissionsAsync(ct);
+        if (theirs.Any(p => !mine.Contains(p)))
+            throw AppException.Forbidden("grant_exceeds_own", "Vai trò này có quyền bạn không có; bạn không thao tác được với nó.");
     }
 
     public async Task<bool> HasAsync(string permission, CancellationToken ct = default) => (await PermissionsAsync(ct)).Contains(permission);
@@ -230,8 +261,8 @@ public sealed class AccessPolicy(AccessDbContext db, ICurrentUser user)
 
     public static async Task SeedRoleMatrixAsync(AccessDbContext db, Guid orgId)
     {
-        foreach (var (role, perms) in Permissions.Defaults)
-            foreach (var p in perms)
+        foreach (var role in Roles.All.Where(r => r != Roles.Owner))
+            foreach (var p in Permissions.DefaultsFor(role))
                 if (!await db.RolePermissions.AnyAsync(r => r.OrgId == orgId && r.Role == role && r.Permission == p))
                     db.RolePermissions.Add(new RolePermission { OrgId = orgId, Role = role, Permission = p });
         await db.SaveChangesAsync();

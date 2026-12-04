@@ -126,7 +126,7 @@ public static class RunboxEnvEndpoints
         // Set up (or redo) the environment with the agent: analyse the repository, then a trial run in a scratch workspace.
         g.MapPost("/setup", async (Guid repoId, EnvSetupRequest? req, RepoAuthorizer auth, RunboxEnvironments envs, ExecutionDbContext db, ProjectsDbContext projects, JobQueue jobs, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
         {
-            var a = await auth.RequireAsync(repoId, RepoAction.Configure);
+            var a = await auth.RequireAsync(repoId, RepoAction.RunboxEnv);
             // Analyse a pull request's head when asked (its new API calls get mocks too); otherwise the default branch.
             string? sha = null;
             if (req?.PrId is { } prId)
@@ -144,7 +144,7 @@ public static class RunboxEnvEndpoints
         // Edit the profile by hand (commands, environment, mocks); the next session uses it.
         g.MapPut("", async (Guid repoId, EnvProfileRequest req, RepoAuthorizer auth, RunboxEnvironments envs, ProjectsDbContext projects, ICurrentUser user, IAuditSink audit, IConfiguration config, CancellationToken ct) =>
         {
-            var a = await auth.RequireAsync(repoId, RepoAction.Configure);
+            var a = await auth.RequireAsync(repoId, RepoAction.RunboxEnv);
             await envs.GetAsync(a.Repo, ct);
             RuntimeConfig rc;
             try { rc = RunboxProfiles.FromJson(req.Profile, new RuntimeConfig()); }

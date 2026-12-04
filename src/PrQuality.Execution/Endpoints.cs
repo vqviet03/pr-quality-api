@@ -54,7 +54,7 @@ public static class ExecutionEndpoints
         runs.MapPost("", async (StartRunRequest req, RepoAuthorizer auth, ProjectsDbContext projects, RunService svc, ICurrentUser user, IAuditSink audit, IConfiguration config) =>
         {
             var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
-            var a = await auth.RequireAsync(pr.RepoId, RepoAction.Operate);
+            var a = await auth.RequireAsync(pr.RepoId, RepoAction.RunTests);
             var mode = await RunModeAsync(req.DataMode, req.Confirm, pr.RepoId, auth, config);
             var valid = await projects.Scenarios.Where(s => s.RepoId == pr.RepoId && s.Enabled && req.ScenarioIds.Contains(s.Id)).Select(s => s.Id).ToListAsync();
             if (valid.Count == 0) throw AppException.BadRequest("no_scenarios", "Chọn ít nhất một kịch bản đã cấu hình.");
@@ -83,7 +83,7 @@ public static class ExecutionEndpoints
         {
             var r = await db.Runs.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(r, user);
-            var a = await auth.RequireAsync(r.RepoId, RepoAction.Operate);
+            var a = await auth.RequireAsync(r.RepoId, RepoAction.RunTests);
             var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null && MockCoverage.ConfiguredAllowed(config) ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth, config);
             var pr = r.PrId is null ? null : await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == r.PrId);
             var generated = Json.Deserialize(r.GeneratedJson, new List<GeneratedScenario>());
@@ -100,8 +100,8 @@ public static class ExecutionEndpoints
         {
             var run = await db.Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(run, user);
-            await auth.RequireAsync(run.RepoId, RepoAction.Operate, ct);
-            await auth.RequireAsync(run.RepoId, RepoAction.Configure, ct);
+            await auth.RequireAsync(run.RepoId, RepoAction.RunTests, ct);
+            await auth.RequireAsync(run.RepoId, RepoAction.RunboxEnv, ct);
             if (run.PrivateOwnerId is null || run.Status != "WaitingInput")
                 throw AppException.Conflict("runbox_not_waiting", "Lượt chạy này hiện không chờ cấu hình cá nhân.");
             await inputs.SaveAsync(new(run.OrgId, run.RepoId, user.UserId), Json.Deserialize(run.InputsJson, new List<RunboxInput>()), req.Values ?? [], req.ExpiresAt, ct);
@@ -113,7 +113,7 @@ public static class ExecutionEndpoints
         {
             var run = await db.Runs.FirstOrDefaultAsync(r => r.Id == id, ct) ?? throw AppException.NotFoundOrForbidden("lượt chạy");
             RequireRunOwner(run, user);
-            await auth.RequireAsync(run.RepoId, RepoAction.Operate, ct);
+            await auth.RequireAsync(run.RepoId, RepoAction.RunTests, ct);
             if (req.Choice is not (RetryDecision.WaitRetry or RetryDecision.RetryNow or RetryDecision.Stop))
                 throw AppException.BadRequest("invalid_choice", "Lựa chọn không hợp lệ.");
             if (run.Status != "WaitingDecision" || Json.Deserialize<RetryDecision?>(run.DecisionJson, null) is not { Choice: null } decision)
@@ -180,7 +180,7 @@ public static class ExecutionEndpoints
         });
         app.MapPut("/v1/admin/runner-vm", async (RunnerVmRequest req, IServiceProvider sp, ExecutionDbContext db, Access.AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Access.Permissions.OrgAdmin);
+            await policy.RequireAsync(Access.Permissions.OpsRunnerEdit);
             if (sp.GetService<HybridRunner>() is null) throw AppException.Conflict("runner_vm_disabled", "Máy chạy thử chưa được bật cho hệ thống này.");
             if (req.IdleMinutes is < 0 or > HybridRunner.MaxIdleMinutes)
                 throw AppException.BadRequest("invalid_idle_minutes", $"Thời gian chờ tắt phải từ 0 đến {HybridRunner.MaxIdleMinutes} phút.");
@@ -250,7 +250,7 @@ public static class ExecutionEndpoints
         if (mode == "configured" && !MockCoverage.ConfiguredAllowed(config)) throw AppException.Conflict("runner_mock_only", MockOnlyMessage);
         if (mode != "configured" || !confirm)
             throw AppException.BadRequest("runbox_data_mode", "Xác nhận dùng cấu hình cá nhân với mã nguồn của commit này.");
-        await auth.RequireAsync(repoId, RepoAction.Configure);
+        await auth.RequireAsync(repoId, RepoAction.RunboxEnv);
         return true;
     }
 
@@ -302,7 +302,7 @@ public static class ExecutionEndpoints
             var pr = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == req.PrId) ?? throw AppException.NotFoundOrForbidden("pull request");
             var repoId = pr.RepoId;
             var a = await auth.RequireAsync(repoId, RepoAction.Operate);
-            if (mode == "configured") await auth.RequireAsync(repoId, RepoAction.Configure);
+            if (mode == "configured") await auth.RequireAsync(repoId, RepoAction.RunboxEnv);
             DraftSeed? seed = null;
             if (req.SolutionId is { } sid)
             {
@@ -383,7 +383,7 @@ public static class ExecutionEndpoints
         {
             var s = await Owned(db, user, auth, id);
             if (s.OwnerUserId != user.UserId || s.DataMode != "configured") throw AppException.NotFoundOrForbidden("phiên Runbox");
-            await auth.RequireAsync(s.RepoId, RepoAction.Configure);
+            await auth.RequireAsync(s.RepoId, RepoAction.RunboxEnv);
             await engine.SupplyAsync(id, req.Values ?? [], req.ExpiresAt);
             return Ok(new { status = "Restarting" });
         });

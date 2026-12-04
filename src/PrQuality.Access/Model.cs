@@ -126,32 +126,14 @@ public sealed class OAuthState
     public DateTimeOffset ExpiresAt { get; set; }
 }
 
-public static class Roles
+/// <summary>A role of the organization made by its managers (built-in roles live in <see cref="Roles"/>).</summary>
+public sealed class OrgRole
 {
-    public const string Owner = "owner", Admin = "admin", ProjectAdmin = "project_admin", Approver = "approver", Member = "member", Operator = "operator", Viewer = "viewer";
-    public static readonly string[] All = [Owner, Admin, ProjectAdmin, Approver, Member, Operator, Viewer];
-}
-
-public static class Permissions
-{
-    public const string OrgAdmin = "org.admin", MembersManage = "members.manage", RolesManage = "roles.manage", GitServers = "git.servers",
-        ProjectConnect = "project.connect", ProjectSettings = "project.settings", ReviewTrigger = "review.trigger",
-        FixScope = "fix.approve_scope", FixPublish = "fix.approve_publish", RunboxOpen = "runbox.open",
-        ProvidersManage = "providers.manage", UsageView = "usage.view", AuditView = "audit.view", RetentionManage = "retention.manage", OpsHealth = "ops.health",
-        SecretsManage = "secrets.manage", CostsManage = "costs.manage";
-    public static readonly string[] All = [OrgAdmin, MembersManage, RolesManage, GitServers, ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, ProvidersManage, UsageView, AuditView, RetentionManage, OpsHealth, SecretsManage, CostsManage];
-
-    public static readonly Dictionary<string, string[]> Defaults = new()
-    {
-        [Roles.Owner] = All,
-        [Roles.Admin] = All,
-        [Roles.ProjectAdmin] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen, UsageView],
-        [Roles.Approver] = [ReviewTrigger, FixScope, FixPublish, RunboxOpen],
-        // Repository actions are decided by the user's live Git permission (read/write/admin); the app role only narrows them.
-        [Roles.Member] = [ProjectConnect, ProjectSettings, ReviewTrigger, FixScope, FixPublish, RunboxOpen],
-        [Roles.Operator] = [OpsHealth, AuditView, UsageView],
-        [Roles.Viewer] = [],
-    };
+    public Guid OrgId { get; set; }
+    public string Key { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string? Description { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
 }
 
 public sealed class AccessDbContext(DbContextOptions<AccessDbContext> o) : ModuleDbContext(o)
@@ -164,6 +146,7 @@ public sealed class AccessDbContext(DbContextOptions<AccessDbContext> o) : Modul
     public DbSet<ManagerAccount> ManagerAccounts => Set<ManagerAccount>();
     public DbSet<Membership> Memberships => Set<Membership>();
     public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
+    public DbSet<OrgRole> OrgRoles => Set<OrgRole>();
     public DbSet<Invitation> Invitations => Set<Invitation>();
     public DbSet<Session> Sessions => Set<Session>();
     public DbSet<OAuthState> OAuthStates => Set<OAuthState>();
@@ -177,6 +160,7 @@ public sealed class AccessDbContext(DbContextOptions<AccessDbContext> o) : Modul
         b.Entity<ManagerAccount>(e => { e.ToTable("manager_accounts"); e.HasIndex(x => x.Username).IsUnique(); });
         b.Entity<Membership>(e => { e.ToTable("memberships"); e.HasKey(x => new { x.OrgId, x.UserId }); });
         b.Entity<RolePermission>(e => { e.ToTable("role_permissions"); e.HasKey(x => new { x.OrgId, x.Role, x.Permission }); });
+        b.Entity<OrgRole>(e => { e.ToTable("org_roles"); e.HasKey(x => new { x.OrgId, x.Key }); });
         b.Entity<Invitation>(e => { e.ToTable("invitations"); e.HasIndex(x => x.TokenHash).IsUnique(); });
         b.Entity<Session>(e => { e.ToTable("sessions"); e.HasIndex(x => x.TokenHash).IsUnique(); });
         b.Entity<OAuthState>(e => { e.ToTable("oauth_states"); e.HasKey(x => x.State); e.Property(x => x.ReturnUrl).HasMaxLength(2000); });

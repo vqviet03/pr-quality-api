@@ -68,6 +68,20 @@ public sealed class RuntimeProfile
 }
 
 /// <summary>A role in one repository: a named set of <see cref="RepoActions"/>. Built-in roles can be edited but not deleted.</summary>
+/// <summary>
+/// The organization's template of a built-in repository role (or "custom": what custom roles may hold). Set by the owner:
+/// new repositories start from it, and locked actions stay as the template says in every repository.
+/// </summary>
+public sealed class ProjectRoleTemplate
+{
+    public Guid OrgId { get; set; }
+    /// <summary>viewer | developer | approver | admin | custom</summary>
+    public string Builtin { get; set; } = "";
+    public string ActionsJson { get; set; } = "[]";
+    public string LockedJson { get; set; } = "[]";
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 public sealed class RepoRole
 {
     public Guid Id { get; set; }
@@ -209,6 +223,7 @@ public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : M
     public DbSet<Code.CodeSymbol> CodeSymbols => Set<Code.CodeSymbol>();
     public DbSet<Code.CodeRef> CodeRefs => Set<Code.CodeRef>();
     public DbSet<RepoRole> RepoRoles => Set<RepoRole>();
+    public DbSet<ProjectRoleTemplate> ProjectRoleTemplates => Set<ProjectRoleTemplate>();
     public DbSet<RepoGroup> RepoGroups => Set<RepoGroup>();
     public DbSet<RepoRoleAssignment> RoleAssignments => Set<RepoRoleAssignment>();
 
@@ -219,6 +234,7 @@ public sealed class ProjectsDbContext(DbContextOptions<ProjectsDbContext> o) : M
         b.Entity<CheckScenario>(e => e.ToTable("check_scenarios"));
         b.Entity<RuntimeProfile>(e => e.ToTable("runtime_profiles"));
         b.Entity<RepoRole>(e => { e.ToTable("repo_roles"); e.HasIndex(x => new { x.RepoId, x.Name }).IsUnique(); });
+        b.Entity<ProjectRoleTemplate>(e => { e.ToTable("project_role_templates"); e.HasKey(x => new { x.OrgId, x.Builtin }); });
         b.Entity<RepoGroup>(e => { e.ToTable("repo_groups"); e.HasIndex(x => new { x.RepoId, x.Name }).IsUnique(); });
         b.Entity<RepoRoleAssignment>(e => { e.ToTable("repo_role_assignments"); e.HasIndex(x => new { x.RepoId, x.SubjectKind, x.SubjectId, x.RoleId }).IsUnique(); });
         b.Entity<PullRequest>(e => { e.ToTable("pull_requests"); e.HasIndex(x => new { x.RepoId, x.Number }).IsUnique(); e.HasIndex(x => new { x.OrgId, x.UpdatedAt }); });

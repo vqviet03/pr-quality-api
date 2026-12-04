@@ -17,7 +17,7 @@ public sealed class AppException(int status, string code, string message, object
         new(404, "not_found_or_forbidden", $"Không thể mở {kind}. Mục này không tồn tại hoặc bạn không còn quyền truy cập.");
     public static AppException BadRequest(string code, string message, object? details = null) => new(400, code, message, details);
     public static AppException Conflict(string code, string message, object? details = null) => new(409, code, message, details);
-    public static AppException Forbidden(string code, string message) => new(403, code, message);
+    public static AppException Forbidden(string code, string message, object? details = null) => new(403, code, message, details);
     public static AppException Unauthorized() => new(401, "unauthenticated", "Phiên đăng nhập đã hết hạn hoặc chưa đăng nhập.");
 }
 

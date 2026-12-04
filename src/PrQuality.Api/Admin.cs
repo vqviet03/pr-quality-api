@@ -67,7 +67,7 @@ public static class AdminEndpoints
 
         a.MapGet("/providers", async (AiDbContext db, AccessPolicy policy, ICurrentUser user) =>
         {
-            await policy.RequireAsync(Permissions.ProvidersManage);
+            await policy.RequireAsync(Permissions.AiProvidersView);
             var list = await db.Providers.AsNoTracking().Where(p => p.OrgId == user.OrgId).OrderBy(p => p.Priority).ToListAsync();
             var recent = await db.AgentRuns.AsNoTracking().Where(r => r.OrgId == user.OrgId).OrderByDescending(r => r.CreatedAt).Take(200).ToListAsync();
             return Ok(new
@@ -87,7 +87,7 @@ public static class AdminEndpoints
         // Models with list prices, one-click presets and this organization's monthly token use per role (for the cost estimate).
         a.MapGet("/ai/catalog", async (AiDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock) =>
         {
-            await policy.RequireAsync(Permissions.ProvidersManage);
+            await policy.RequireAsync(Permissions.AiProvidersView);
             var since = clock.UtcNow.AddDays(-30);
             var runs = await db.AgentRuns.AsNoTracking().Where(r => r.OrgId == user.OrgId && r.CreatedAt >= since && r.Status == "Succeeded")
                 .GroupBy(r => r.Role)
@@ -113,14 +113,14 @@ public static class AdminEndpoints
 
         a.MapGet("/ai/settings", async (AiDbContext db, AccessPolicy policy, ICurrentUser user) =>
         {
-            await policy.RequireAsync(Permissions.ProvidersManage);
+            await policy.RequireAsync(Permissions.AiProvidersView);
             var s = await db.Settings.AsNoTracking().FirstOrDefaultAsync(x => x.OrgId == user.OrgId) ?? new AiSettings { OrgId = user.OrgId };
             return Ok(new { s.ReviewContextTokens, s.ReviewToolCalls, defaults = new { AiSettings.Defaults.ReviewContextTokens, AiSettings.Defaults.ReviewToolCalls } });
         });
 
         a.MapPut("/ai/settings", async (AiSettingsRequest req, AiDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.ProvidersManage);
+            await policy.RequireAsync(Permissions.AiSettingsEdit);
             if (req.ReviewContextTokens is < 0 or > 200_000 || req.ReviewToolCalls is < 0 or > 12)
                 throw AppException.BadRequest("invalid_settings", "Ngữ cảnh review từ 0 đến 200.000 token; số lần đọc thêm từ 0 đến 12.");
             var s = await db.Settings.FirstOrDefaultAsync(x => x.OrgId == user.OrgId);
@@ -134,7 +134,7 @@ public static class AdminEndpoints
 
         a.MapPut("/providers/{id:guid}", async (Guid id, ProviderRequest req, AiDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.ProvidersManage);
+            await policy.RequireAsync(Permissions.AiProvidersEdit);
             var p = id == Guid.Empty ? null : await db.Providers.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId);
             if (p is null) { p = new AiProvider { Id = Guid.NewGuid(), OrgId = user.OrgId }; db.Providers.Add(p); }
             if (req.Kind is not ("anthropic" or "gemini" or "fixture")) throw AppException.BadRequest("invalid_kind", "Loại nhà cung cấp không hỗ trợ.");
@@ -184,7 +184,7 @@ public static class AdminEndpoints
 
         a.MapPut("/quotas", async (QuotaRequest[] req, UsageDbContext db, AccessPolicy policy, ICurrentUser user, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.ProvidersManage);
+            await policy.RequireAsync(Permissions.AiQuotasEdit);
             if (req.Any(q => q.Kind is not ("ai_tokens" or "ai_cost_usd" or "runner_seconds" or "map_index") || q.Limit < 0)) throw AppException.BadRequest("invalid_quota", "Hạn mức không hợp lệ.");
             db.Quotas.RemoveRange(db.Quotas.Where(q => q.OrgId == user.OrgId));
             db.Quotas.AddRange(req.Select(q => new Quota { Id = Guid.NewGuid(), OrgId = user.OrgId, RepoId = q.RepoId, Kind = q.Kind, Limit = q.Limit }));
@@ -263,7 +263,7 @@ public static class AdminEndpoints
 
         a.MapPost("/jobs/{id:guid}/retry", async (Guid id, JobsDbContext jobs, AccessPolicy policy, ICurrentUser user, IClock clock, Notifier notifier, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.OpsHealth);
+            await policy.RequireAsync(Permissions.OpsJobsRetry);
             var n = await jobs.Jobs.Where(j => j.Id == id && j.OrgId == user.OrgId && j.Status == JobStatus.Failed)
                 .ExecuteUpdateAsync(s => s.SetProperty(j => j.Status, JobStatus.Queued).SetProperty(j => j.RunAfter, clock.UtcNow).SetProperty(j => j.Attempt, 0));
             if (n == 0) throw AppException.Conflict("not_failed", "Chỉ thử lại được job đã thất bại.");

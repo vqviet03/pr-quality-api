@@ -254,7 +254,7 @@ public static class ProjectsEndpoints
     {
         a.MapGet("", async (AccessDbContext db, AccessPolicy policy) =>
         {
-            await policy.RequireAsync(Permissions.GitServers);
+            await policy.RequireAsync(Permissions.GitServersView);
             return Ok((await db.GitServers.AsNoTracking().OrderBy(s => s.Name).ToListAsync()).Select(s => new
             {
                 server = AccessEndpoints.ServerDto(s), s.ApiUrl, s.OAuthClientId,
@@ -264,7 +264,7 @@ public static class ProjectsEndpoints
 
         a.MapPost("", async (GitServerRequest req, AccessDbContext db, AccessPolicy policy, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.GitServers);
+            await policy.RequireAsync(Permissions.GitServersCreate);
             if (!Uri.TryCreate(req.WebUrl, UriKind.Absolute, out var web) || web.Scheme != "https" && !web.IsLoopback)
                 throw AppException.BadRequest("invalid_url", "Địa chỉ máy chủ phải là HTTPS.");
             var s = new GitServer
@@ -282,7 +282,7 @@ public static class ProjectsEndpoints
 
         a.MapPatch("/{id:guid}", async (Guid id, GitServerRequest req, AccessDbContext db, AccessPolicy policy, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.GitServers);
+            await policy.RequireAsync(Permissions.GitServersEdit);
             var s = await db.GitServers.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("máy chủ");
             s.Name = req.Name; s.OAuthClientId = req.OAuthClientId; s.OAuthClientSecretRef = req.OAuthClientSecretRef;
             s.WebhookSecretRef = req.WebhookSecretRef; s.AppTokenSecretRef = req.AppTokenSecretRef; s.Enabled = req.Enabled ?? s.Enabled; s.AutoJoin = req.AutoJoin ?? s.AutoJoin;
@@ -294,7 +294,7 @@ public static class ProjectsEndpoints
         // Checks login, API, webhook, review and inline comments before the server is offered to users.
         a.MapPost("/{id:guid}/probe", async (Guid id, AccessDbContext db, AccessPolicy policy, IEnumerable<IGitHost> hosts, IClock clock, IAuditSink audit) =>
         {
-            await policy.RequireAsync(Permissions.GitServers);
+            await policy.RequireAsync(Permissions.GitServersEdit);
             var s = await db.GitServers.FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("máy chủ");
             try
             {
