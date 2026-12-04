@@ -44,6 +44,49 @@ public static class AiSchema
         _ => false,
     };
 
+    /// <summary>Most values an enum from the task's data may list; a longer list stays a plain string checked by the app's rules.</summary>
+    public const int MaxEnum = 100;
+
+    /// <summary>
+    /// The schema with enums taken from the task's data: a path such as "verdicts.code" or "generated.mocks.mockId" (through
+    /// arrays and nullable values) may only take the listed values: the criteria codes, the scenario ids, the mocks of this run.
+    /// An empty or too long list leaves the field as it is.
+    /// </summary>
+    public static JsonObject Restrict(JsonObject schema, IReadOnlyDictionary<string, IReadOnlyCollection<string>>? enums)
+    {
+        if (enums is null || enums.Count == 0) return schema;
+        var copy = (JsonObject)schema.DeepClone();
+        foreach (var (path, values) in enums)
+        {
+            var distinct = values.Where(v => !string.IsNullOrEmpty(v)).Distinct().ToList();
+            if (distinct.Count == 0 || distinct.Count > MaxEnum) continue;
+            foreach (var leaf in Find(copy, path.Split('.')))
+                if (leaf["type"]?.GetValue<string>() == "string") leaf["enum"] = new JsonArray(distinct.Select(v => (JsonNode)JsonValue.Create(v)!).ToArray());
+        }
+        return copy;
+    }
+
+    private static IEnumerable<JsonObject> Find(JsonObject node, ArraySegment<string> path)
+    {
+        if (node["anyOf"] is JsonArray any) { foreach (var o in any.OfType<JsonObject>()) foreach (var x in Find(o, path)) yield return x; yield break; }
+        if (node["type"]?.GetValue<string>() == "array" && node["items"] is JsonObject items) { foreach (var x in Find(items, path)) yield return x; yield break; }
+        if (path.Count == 0) { yield return node; yield break; }
+        if (node["properties"]?[path[0]] is JsonObject next) foreach (var x in Find(next, path[1..])) yield return x;
+    }
+
+    /// <summary>The schema without enums (the same shape whatever the task's data).</summary>
+    public static JsonNode Shape(JsonNode node)
+    {
+        var copy = node.DeepClone();
+        void Strip(JsonNode? n)
+        {
+            if (n is JsonObject o) { o.Remove("enum"); o.Remove("description"); foreach (var kv in o.ToList()) Strip(kv.Value); }
+            else if (n is JsonArray a) foreach (var x in a) Strip(x);
+        }
+        Strip(copy);
+        return copy;
+    }
+
     public static JsonObject For<T>() => (JsonObject)Cache.GetOrAdd(typeof(T), t => Build(t, false)).DeepClone();
     public static JsonObject For(Type t) => (JsonObject)Cache.GetOrAdd(t, x => Build(x, false)).DeepClone();
 
@@ -228,7 +271,7 @@ public static class AgentRunnerContracts
         Func<T, T?>? salvage = null)
         where T : class
     {
-        var schema = AiSchema.For<T>();
+        var schema = AiSchema.Restrict(AiSchema.For<T>(), options?.Enums);
         var fullSystem = system + "\n\n" + AiSchema.Instruction(schema);
         var repairs = Math.Clamp(maxRepairs ?? runner.MaxRepairs, 0, 5);
         var ids = new List<Guid>();

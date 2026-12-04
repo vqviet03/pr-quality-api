@@ -199,7 +199,8 @@ public sealed record AgentTool(string Name, string Description, IReadOnlyDiction
 /// <summary>Extra options for one agent call: a cacheable prompt prefix and tools with a call limit.</summary>
 public sealed record AgentCallOptions(string? CachedPrefix = null, IReadOnlyList<AgentTool>? Tools = null,
     Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0, IReadOnlyList<ModelImage>? Images = null,
-    System.Text.Json.Nodes.JsonObject? OutputSchema = null, string? Activity = null);
+    System.Text.Json.Nodes.JsonObject? OutputSchema = null, string? Activity = null,
+    IReadOnlyDictionary<string, IReadOnlyCollection<string>>? Enums = null);
 public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
 {
     public int ToolCalls { get; init; }
@@ -290,11 +291,12 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
                 var allowTools = r.Tools.Count > 0 && r.OnTool is not null && calls < r.MaxToolCalls;
                 Message response;
                 try { response = await client.Messages.Create(BuildParams(r, messages, allowTools), ct); }
-                catch (Anthropic.Exceptions.AnthropicBadRequestException ex) when (r.OutputSchema is not null && !NoSchema.ContainsKey(r.Model)
+                catch (Anthropic.Exceptions.AnthropicBadRequestException ex) when (r.OutputSchema is not null && !NoSchema.ContainsKey(SchemaKey(r))
                     && System.Text.RegularExpressions.Regex.IsMatch(ex.Message, "output_config|format|schema", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 {
-                    // The model does not take this schema: ask without it; the app still checks the answer against the contract.
-                    NoSchema[r.Model] = true;
+                    // The model does not take this schema: ask without it (this schema only; the others keep theirs); the app still
+                    // checks the answer against the contract.
+                    NoSchema[SchemaKey(r)] = true;
                     response = await client.Messages.Create(BuildParams(r, messages, allowTools), ct);
                 }
                 input += response.Usage.InputTokens; output += response.Usage.OutputTokens;
@@ -350,8 +352,11 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
     /// top-level automatic caching caches the rest of the conversation, so each tool-call turn re-reads the earlier turns from
     /// the cache instead of paying full input price for them.
     /// </summary>
-    /// <summary>Models that refused the schema (400): asked again without it, the app still checks the answer.</summary>
+    /// <summary>Schemas a model refused (400), per model and schema: asked again without it, the app still checks the answer.</summary>
     public static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> NoSchema = new();
+
+    /// <summary>One schema on one model. Enums from the task's data make schemas differ per call, so the key is the shape without them.</summary>
+    public static string SchemaKey(ModelRequest r) => r.Model + "|" + (r.OutputSchema is { } s ? Hashing.Sha256Hex(AiSchema.Shape(s).ToJsonString())[..16] : "");
 
     public static MessageCreateParams BuildParams(ModelRequest r, List<MessageParam> messages, bool allowTools)
     {
@@ -367,7 +372,7 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
             {
                 Effort = r.Role.LightReasoning ? Effort.Low : Effort.Medium,
                 // Structured outputs: the answer must follow the contract's JSON Schema.
-                Format = r.OutputSchema is { } schema && !AiSchema.IsOpen(schema) && !NoSchema.ContainsKey(r.Model)
+                Format = r.OutputSchema is { } schema && !AiSchema.IsOpen(schema) && !NoSchema.ContainsKey(SchemaKey(r))
                     ? new JsonOutputFormat { Schema = schema.ToDictionary(kv => kv.Key, kv => System.Text.Json.JsonSerializer.SerializeToElement(kv.Value)) }
                     : null,
             },

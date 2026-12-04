@@ -478,7 +478,13 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             ReviewRules.Format + "\n" + ChangeScope + (settings.ReviewToolCalls > 0 ? RepoTools.Hint(settings.ReviewToolCalls) : ""),
             prompt, new ReviewerContext(reqs.Select(r => (r.Code, r.Text)).ToList(), files) { Previous = open },
             files.Select(f => $"{f.Path}@{run.HeadSha[..7]}").Concat(context.Select(c => $"{c.Path}:{c.Start}-{c.End}@{c.Sha[..Math.Min(7, c.Sha.Length)]}")), ct,
-            new AgentCallOptions(prefix, settings.ReviewToolCalls > 0 ? ReviewTools.Definitions : null, tools.RunAsync, settings.ReviewToolCalls),
+            new AgentCallOptions(prefix, settings.ReviewToolCalls > 0 ? ReviewTools.Definitions : null, tools.RunAsync, settings.ReviewToolCalls)
+            {
+                Enums = new Dictionary<string, IReadOnlyCollection<string>>
+                {
+                    ["verdicts.code"] = rules.Criteria, ["findings.requirementCode"] = rules.Criteria, ["previous.code"] = rules.Open,
+                },
+            },
             a =>
             {
                 // Files the reviewer opened itself count as shown.
@@ -757,7 +763,8 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             $"Criteria (plan the unverified ones):\n{string.Join("\n", reqs.Select(r => $"{r.Code} [{r.Status}]: {r.Text}"))}\nScenarios:\n{string.Join("\n", scenarios.Select(s => $"{s.Id} {s.Kind} {s.Name} tags={s.CriteriaTagsJson}"))}",
             new PlannerContext(reqs.Select(r => (r.Code, r.Text, r.Status)).ToList(), scenarios.Select(s => new PlannerScenario(s.Id, s.Name, s.Kind, Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>()))).ToList()) { Generate = generate, DefaultRoute = rc.DefaultRoute, Findings = toReproduce.Select(f => (f.Code, f.Title, f.FilePath)).ToList(), Pages = generate },
             [$"scenarios:{repo.Id}"], ct,
-            tools is null ? null : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls),
+            (tools is null ? new AgentCallOptions() : new AgentCallOptions(await code.SummaryAsync(repo, ct), Projects.Code.RepoTools.Definitions, tools.RunAsync, toolCalls)) with
+            { Enums = plannerRules.Enums() },
             a => plannerRules.Check(a), salvage: plannerRules.Salvage);
         var res = planned.Last;
         if (tools is not null) await code.RecordReadsAsync(res.RunId, tools.Reads, ct);

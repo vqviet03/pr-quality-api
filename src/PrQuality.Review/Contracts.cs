@@ -247,6 +247,18 @@ public sealed class PlannerRules
         "{\"action\":\"expectText\",\"selector\":null,\"value\":null,\"text\":\"Nhóm mới\",\"pattern\":null,\"level\":null,\"ms\":null,\"name\":\"Thấy nhóm mới\"}]," +
         "\"method\":null,\"path\":null,\"body\":null,\"expectStatus\":null,\"command\":null,\"stdin\":null,\"expectOutput\":null,\"mocks\":[],\"readySelector\":\"main\",\"visualPurpose\":\"Nhóm mới hiện trong danh sách\"}.";
 
+    /// <summary>The enums of the plan's schema, from this run's data (criteria, codes, scenarios, roles, mocks).</summary>
+    public Dictionary<string, IReadOnlyCollection<string>> Enums()
+    {
+        var rc = Runtime ?? new RuntimeConfig();
+        return new()
+        {
+            ["plan.code"] = Criteria, ["generated.code"] = TestCodes, ["plan.scenarioIds"] = Scenarios.Select(s => s.ToString()).ToList(),
+            ["generated.role"] = rc.BrowserRoles.Keys.ToList(), ["generated.mocks.mockId"] = rc.Mocks.Select(m => m.Id).ToList(),
+            ["generated.mocks.scenario"] = rc.Mocks.SelectMany(m => m.Scenarios.Select(s => s.Name)).Distinct().ToList(),
+        };
+    }
+
     private static readonly string[] NeedSelector = ["click", "fill", "select", "expectHidden", "expectVisibleInViewport"];
 
     public List<string> Check(PlannerAnswer a)
