@@ -504,6 +504,7 @@ public static class AgentContracts
         [AgentRole.RunboxEnv.Name] = [C<PrQuality.Execution.EnvProposalAnswer>(), C<PrQuality.Execution.EnvCause>(), C<PrQuality.Execution.EnvPatchAnswer>(), C<PrQuality.Execution.GuideAnswer>(), C<PrQuality.Execution.RetryAdvice>()],
         [AgentRole.SecurityReviewer.Name] = [C<PrQuality.Review.SecurityAnswer>()],
         [AgentRole.SecurityRefuter.Name] = [C<PrQuality.Review.RefuterAnswer>()],
+        [AgentRole.FindingRefuter.Name] = [C<PrQuality.Review.RefuterAnswer>()],
         [AgentRole.SolutionChecker.Name] = [C<PrQuality.Fixes.CheckPlan>(), C<PrQuality.Fixes.CheckJudgement>(), C<PrQuality.Fixes.LatentReview>()],
         [AgentRole.VisualInspector.Name] = [C<PrQuality.Execution.VisualAnswer>()],
     };

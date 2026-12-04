@@ -33,6 +33,8 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     /// <summary>Threat model, security checklist and source-to-sink traces, for pull requests and repository scans.</summary>
     public static readonly AgentRole SecurityReviewer = new("security_reviewer", "security/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_diff"], 12000, 30, TimeSpan.FromMinutes(8));
     /// <summary>Tries to disprove each security finding by reading the code before it is reported.</summary>
+    /// <summary>Tries to disprove every other finding (logic, requirements, quality) by reading the code before it is reported.</summary>
+    public static readonly AgentRole FindingRefuter = new("finding_refuter", "finding-refuter/v1", [DataClass.Source], ["read_source"], 4000, 10, TimeSpan.FromMinutes(4));
     public static readonly AgentRole SecurityRefuter = new("security_refuter", "security-refuter/v1", [DataClass.Source], ["read_source"], 4000, 15, TimeSpan.FromMinutes(5));
     /// <summary>
     /// Checks a solution in place of a tester: works out what the change can affect, writes tests for exactly that, judges the
@@ -40,7 +42,7 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     /// </summary>
     public static readonly AgentRole SolutionChecker = new("solution_checker", "checker/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_logs", "view_screenshots"], 6000, 8, TimeSpan.FromMinutes(3));
     public static readonly AgentRole VisualInspector = new("visual_inspector", "visual-inspector/v1", [DataClass.Screenshots, DataClass.PrText, DataClass.Logs], [], 1800, 0, TimeSpan.FromMinutes(1));
-    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter, SolutionChecker, VisualInspector];
+    public static IEnumerable<AgentRole> All => [PrReader, Reviewer, VerificationPlanner, Explainer, FixProposer, ProjectMapper, RunboxEnv, SecurityReviewer, SecurityRefuter, FindingRefuter, SolutionChecker, VisualInspector];
 }
 
 public sealed class AiProvider

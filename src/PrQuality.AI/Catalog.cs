@@ -81,6 +81,7 @@ public static class ModelCatalog
         [AgentRole.RunboxEnv.Name] = new(1_500_000, 200_000),
         [AgentRole.SecurityReviewer.Name] = new(5_000_000, 800_000),
         [AgentRole.SecurityRefuter.Name] = new(1_500_000, 150_000),
+        [AgentRole.FindingRefuter.Name] = new(1_500_000, 150_000),
     };
 
     /// <summary>Price of <paramref name="model"/> for a provider: its override, else the catalog, else the provider's fallback price.</summary>
