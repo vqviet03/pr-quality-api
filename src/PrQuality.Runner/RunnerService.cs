@@ -63,7 +63,7 @@ public static class RunnerService
             catch (ArgumentException ex) when (!http.Response.HasStarted) { return Own(Results.Json(new { error = "bad_request", message = ex.Message }, statusCode: 400)); }
         });
 
-        g.MapGet("/capabilities", (LocalSandboxRunner runner) => Results.Json(new { isolation = runner.Isolation, workspaceFileMetadata = true }));
+        g.MapGet("/capabilities", (LocalSandboxRunner runner) => Results.Json(new { isolation = runner.Isolation, workspaceFileMetadata = true, agentCommands = runner.Isolated }));
 
         g.MapGet("/disk", (LocalSandboxRunner runner) => Results.Json(runner.DiskCapacity(), Json));
 

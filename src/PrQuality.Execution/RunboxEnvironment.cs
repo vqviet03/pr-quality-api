@@ -660,8 +660,11 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         catch (Exception ex) when (ex is AiOutputException or TransientAiException or AppException) { return null; }
     }
 
-    public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct, bool configured = false)
+    public async Task<EnvDiagnosis> DiagnoseAsync(Guid orgId, Guid repoId, EnvDoctorContext ctx, CancellationToken ct, bool configured = false, RunboxWorkspaceTools? tools = null, bool commands = false)
     {
+        AgentCallOptions Options(string activity) => tools is null ? new AgentCallOptions(Activity: activity)
+            : new AgentCallOptions(Activity: activity, Tools: tools.Definitions, OnTool: tools.HandleAsync, MaxToolCalls: RunboxWorkspaceTools.MaxCalls);
+        var hint = tools is null ? "" : RunboxWorkspaceTools.Hint(commands);
         var user = new StringBuilder($"Profile:\n{Json.Serialize(RunboxProfiles.Public(ctx.Profile))}\nFailed step: {ctx.Failure.Step} — {ctx.Failure.Message}\nLast output:\n{ctx.Failure.LogTail}\n");
         if (ctx.Hints is { Count: > 0 } hints)
             user.Append("Known fixes you may use as the patch, only if the output shows they fit:\n")
@@ -670,8 +673,8 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         var setting = configured
             ? " This trial uses operator-provided test settings. Leave mocks null or empty. If a required setting is missing, return its name only in missingVariables, never a value."
             : " This run uses synthetic data only: missingVariables is null.";
-        var cause = (await agents.RunStructuredAsync<EnvCause>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt + setting, user.ToString(), ctx, ctx.Files.Keys, ct,
-            new AgentCallOptions(Activity: "diagnose_environment"), validate: c => EnvRules.Cause(c, configured))).Value;
+        var cause = (await agents.RunStructuredAsync<EnvCause>(orgId, repoId, AgentRole.RunboxEnv, DoctorPrompt + setting + hint, user.ToString(), ctx, ctx.Files.Keys, ct,
+            Options("diagnose_environment"), validate: c => EnvRules.Cause(c, configured))).Value;
         var diagnosis = new EnvDiagnosis
         {
             Kind = cause.Kind, Summary = cause.Summary, Explanation = cause.Explanation, File = cause.File, Line = cause.Line, Suggestion = cause.Suggestion,
@@ -679,9 +682,9 @@ public sealed class RunboxEnvAgent(AgentRunner agents, IConfiguration config)
         };
         if (cause.Kind != "environment" || diagnosis.MissingVariables is { Count: > 0 }) return diagnosis;
         // The fix, asked on its own with the cause settled: a wrong patch is corrected without reopening the diagnosis.
-        var patch = await agents.RunStructuredAsync<EnvPatchAnswer>(orgId, repoId, AgentRole.RunboxEnv, PatchPrompt + setting,
+        var patch = await agents.RunStructuredAsync<EnvPatchAnswer>(orgId, repoId, AgentRole.RunboxEnv, PatchPrompt + setting + hint,
             user + $"\nCause (already decided): {cause.Summary}\n{cause.Explanation}\n", ctx, ctx.Files.Keys, ct,
-            new AgentCallOptions(Activity: "patch_environment"), validate: a => EnvRules.Patch(a, ctx.Profile));
+            Options("patch_environment"), validate: a => EnvRules.Patch(a, ctx.Profile));
         diagnosis.Patch = patch.Value.Patch.ToJson();
         return diagnosis;
     }
@@ -937,10 +940,29 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
         EnvDiagnosis? diagnosis = null;
         var diskGrowths = 0;
         var tried = new HashSet<string> { Json.Serialize(RunboxProfiles.Public(rc)) };
+        RuntimeConfig ForBoot(RuntimeConfig r) => trial is not null ? trial.ForBoot(r) : allowSharedSecrets ? WithSecrets(repo.Id, r) : r;
+        // Test secrets never reach the model or a log in clear: every tool result and output line has them masked.
+        var secretValues = ForBoot(rc).ResolvedSecrets.Values.Where(v => v.Length >= 4).Distinct().OrderByDescending(v => v.Length).ToList();
+        string Redact(string text)
+        {
+            if (trial is not null) text = trial.Redact(text);
+            foreach (var v in secretValues) text = text.Replace(v, "[ẩn]", StringComparison.Ordinal);
+            return text;
+        }
+        var output = new AppOutput();
+        Task Output(string source, string stream, string line)
+        {
+            output.Add(source, Redact(line));
+            return onOutput(source, stream, line);
+        }
+        var commands = await runner.IsolatedAsync(ws, ct);
+        (RuntimeConfig Config, BootResult Boot)? started = null;
         for (var attempt = 0; attempt <= maxRepairs; attempt++)
         {
-            var runtime = trial is not null ? trial.ForBoot(rc) : allowSharedSecrets ? WithSecrets(repo.Id, rc) : rc;
-            last = await booter.BootAsync(ws, runtime, onOutput, ct, repo.Id, trial is null ? null : trial.Redact);
+            // A profile the agent already brought up in its workspace is not started a second time.
+            if (started is { } proven && Json.Serialize(RunboxProfiles.Public(proven.Config)) == Json.Serialize(RunboxProfiles.Public(rc))) last = proven.Boot;
+            else last = await booter.BootAsync(ws, ForBoot(rc), Output, ct, repo.Id, trial is null ? null : trial.Redact);
+            started = null;
             if (!last.Ok && (trial is not null || !allowSharedSecrets) && RunboxTrial.MissingIn(last.LogTail) is { Count: > 0 } fields)
                 return new(false, rc, last, new EnvDiagnosis { Kind = "environment", Summary = "Cần bổ sung cấu hình thử nghiệm.", MissingVariables = fields });
             if (!last.Ok && last.ReadinessRejectedCredentials && trial?.AuthInputs is { Count: > 0 } credentials)
@@ -975,14 +997,17 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 await onEvent("env.unresolved", new { message, step = last.Step });
                 return new(false, rc, last, diagnosis);
             }
-            await onEvent("env.diagnosing", new { message = $"Tôi đang phân tích lỗi khởi động (lần {attempt + 1}/{maxRepairs + 1})", step = last.Step, error = last.Message });
+            // People see one plain line; the attempts, the commands the agent ran and its findings are in the agent trace and the
+            // environment history, which managers read.
+            await onEvent("env.diagnosing", new { message = "Tôi đang kiểm tra môi trường chạy thử.", step = last.Step });
+            var tools = new RunboxWorkspaceTools(runner, booter, ws, rc, ForBoot, commands, Redact, output, files, repo.Id);
             try
             {
-                var visibleFailure = trial is null ? last : last with { LogTail = "" };
+                var visibleFailure = trial is null ? last with { LogTail = Redact(last.LogTail) } : last with { LogTail = "" };
                 diagnosis = await agent.DiagnoseAsync(repo.OrgId, repo.Id,
                     new EnvDoctorContext(RunboxProfiles.Public(rc).With(c => c.BrowserRoles = []), visibleFailure, RunboxEnvironments.DoctorFiles(files, rc, visibleFailure.LogTail),
                         Hints(rc, last, files, tried)),
-                    ct, configured: trial is not null);
+                    ct, configured: trial is not null, tools: tools, commands: commands);
             }
             catch (Exception ex) when (ex is TransientAiException or AppException)
             {
@@ -994,6 +1019,13 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 // Nothing of an answer that breaks the rules is used: the start stays failed, with the reasons visible.
                 diagnosis = new EnvDiagnosis { Kind = "unknown", Summary = $"AI chẩn đoán không đúng mẫu sau {ex.Attempts} lần: {string.Join("; ", ex.Errors.Take(3))}" };
             }
+            finally
+            {
+                // What the agent changed to try things is put back; the fix lives in the profile.
+                try { await tools.RestoreAsync(ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "Could not restore files in {Ws} after the agent's commands", ws); }
+            }
+            started = tools.Started;
             if (trial is not null && diagnosis.Kind == "environment" &&
                 diagnosis.MissingVariables?.Where(RunboxTrial.ValidName).Distinct().ToList() is { Count: > 0 } requested)
             {
@@ -1029,7 +1061,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             }
             rc = next;
             if (trial is null) await envs.RecordAsync(repo.Id, "doctor", true, last.Step, diagnosis.Summary, diagnosis.Patch, by, null, last.LogTail, null, ct);
-            await onEvent("env.repaired", new { message = $"{diagnosis.Summary} Tôi chạy lại với cách sửa này (lần {attempt + 2}/{maxRepairs + 1}).", diagnosis.Explanation, patch = diagnosis.Patch });
+            await onEvent("env.repaired", new { message = "Tôi đã điều chỉnh môi trường chạy thử và đang khởi động lại." });
         }
         return new(false, rc, last, diagnosis);
     }

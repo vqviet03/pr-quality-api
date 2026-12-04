@@ -209,6 +209,19 @@ public sealed class RemoteRunner : IRunner, IDisposable
         }, CancellationToken.None);
     }
 
+    /// <summary>What the runner reports in its capabilities: workspaces apart, other workspaces' processes hidden.</summary>
+    public async Task<bool> IsolatedAsync(string workspace, CancellationToken ct)
+    {
+        try
+        {
+            using var capability = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, U("capabilities")), ct, retry: true);
+            if (!capability.IsSuccessStatusCode) return false;
+            var body = await capability.Content.ReadFromJsonAsync<System.Text.Json.Nodes.JsonObject>(ct);
+            return body?["isolation"]?.GetValue<string>() == "linux" && body["agentCommands"]?.GetValue<bool>() == true;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException or InvalidOperationException) { return false; }
+    }
+
     public async Task WaitHealthyAsync(CancellationToken ct)
     {
         // Docker may briefly serve the previous container while the VM boot script pulls the replacement.

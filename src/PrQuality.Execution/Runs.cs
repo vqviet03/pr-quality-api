@@ -506,7 +506,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             {
                 // Same start as Runbox: mocks, cached dependency install, build, start, readiness from the repository's environment profile.
                 var boot = await envRunner.RunAsync(repo, ws, rc, files, null,
-                    (type, payload) => Log(run.Id, "system", "info", type, Json.Serialize(payload), CancellationToken.None),
+                    (type, payload) => Log(run.Id, "system", "info", type, EventText(payload), CancellationToken.None),
                     (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None),
                     maxRepairs: await advisor.MaxRetriesAsync(ct), ct, sessionDraft: true, trial: trial, allowSharedSecrets: false);
                 if (!boot.Ok && boot.Diagnosis?.MissingVariables is { Count: > 0 } missing)
@@ -696,6 +696,13 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         run.InputsJson = Json.Serialize(trial.Missing());
         await db.SaveChangesAsync(ctx.CancellationToken);
         return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(20), "waiting_personal_inputs");
+    }
+
+    /// <summary>An environment event as a log line: its message for people, not the raw payload.</summary>
+    internal static string EventText(object payload)
+    {
+        var node = System.Text.Json.JsonSerializer.SerializeToNode(payload, Json.Options) as System.Text.Json.Nodes.JsonObject;
+        return node?["message"]?.ToString() is { Length: > 0 } message ? message : Json.Serialize(payload);
     }
 
     private Task Log(Guid runId, string source, string level, string scenario, string text, CancellationToken ct) => logs.WriteAsync(runId, source, level, scenario, text);

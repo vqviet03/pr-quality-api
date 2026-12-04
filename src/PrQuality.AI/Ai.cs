@@ -29,7 +29,8 @@ public sealed record AgentRole(string Name, string PromptVersion, string[] DataC
     public static readonly AgentRole FixProposer = new("fix_proposer", "fixer/v1", [DataClass.Source, DataClass.Logs, DataClass.Chat], ["read_source", "write_workspace", "run_tests"], 8000, 20, TimeSpan.FromMinutes(5));
     public static readonly AgentRole ProjectMapper = new("project_mapper", "mapper/v1", [DataClass.Source], ["read_tree", "read_source"], 6000, 30, TimeSpan.FromMinutes(5));
     /// <summary>Sets up and repairs Runbox environments (commands, environment, mocks) and lists the places to check for a pull request.</summary>
-    public static readonly AgentRole RunboxEnv = new("runbox_env", "runbox-env/v1", [DataClass.Source, DataClass.Logs, DataClass.PrText], ["read_source", "read_logs", "write_profile"], 8000, 6, TimeSpan.FromMinutes(5));
+    // Its workspace is its test machine: it may run commands, call the app and start it again, which takes time and calls.
+    public static readonly AgentRole RunboxEnv = new("runbox_env", "runbox-env/v1", [DataClass.Source, DataClass.Logs, DataClass.PrText], ["read_source", "read_logs", "write_profile", "run_in_workspace"], 8000, 30, TimeSpan.FromMinutes(20));
     /// <summary>Threat model, security checklist and source-to-sink traces, for pull requests and repository scans.</summary>
     public static readonly AgentRole SecurityReviewer = new("security_reviewer", "security/v1", [DataClass.PrText, DataClass.Source, DataClass.Logs], ["read_source", "read_diff"], 12000, 30, TimeSpan.FromMinutes(8));
     /// <summary>Tries to disprove each security finding by reading the code before it is reported.</summary>
