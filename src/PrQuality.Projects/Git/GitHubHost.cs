@@ -64,6 +64,30 @@ public sealed class GitHubHost(IHttpClientFactory http, GitIdentityTokens identi
         return perm;
     }
 
+    public async Task<Dictionary<string, string>?> ListCollaboratorsAsync(GitServer s, GitIdentity viewer, GitRepoRef r, CancellationToken ct)
+    {
+        var token = await identityTokens.GetAsync(s, viewer, ct);
+        if (token is null) return null;
+        var result = new Dictionary<string, string>();
+        for (var page = 1; page <= 20; page++)
+        {
+            JsonNode? node;
+            try { node = await Send(Req(HttpMethod.Get, s, $"repos/{r.FullName}/collaborators?affiliation=all&per_page=100&page={page}", token), ct, allow404: true); }
+            catch (AppException) { return null; } // the viewer may not list collaborators
+            if (node is not JsonArray arr) return page == 1 ? null : result;
+            foreach (var x in arr)
+            {
+                var id = x?["id"]?.ToString(); var p = x?["permissions"];
+                if (id is null || p is null) continue;
+                bool B(string k) => p[k]?.GetValue<bool>() == true;
+                var perm = B("admin") ? "admin" : B("maintain") || B("push") ? "write" : B("pull") ? "read" : null;
+                if (perm is not null) result[id] = perm;
+            }
+            if (arr.Count < 100) break;
+        }
+        return result;
+    }
+
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTimeOffset At, HashSet<string> Repos)> Related = new();
 
     /// <summary>Repositories the user owns, collaborates on, or reaches through an organization or team (cached for 5 minutes).</summary>

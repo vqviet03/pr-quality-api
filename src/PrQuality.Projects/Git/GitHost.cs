@@ -45,6 +45,9 @@ public interface IGitHost
     Task<GitCapabilities> ProbeAsync(GitServer server, CancellationToken ct);
     /// <summary>Current permission of the user (by their own token) on the repo: admin|write|read|null.</summary>
     Task<string?> GetPermissionAsync(GitServer server, GitIdentity identity, GitRepoRef repo, CancellationToken ct);
+    /// <summary>People with access to the repository (Git user id → admin|write|read), read with the token of <paramref name="viewer"/>;
+    /// null when the server does not tell (no token, not allowed to list them).</summary>
+    Task<Dictionary<string, string>?> ListCollaboratorsAsync(GitServer server, GitIdentity viewer, GitRepoRef repo, CancellationToken ct);
     Task<List<GitRepoSummary>> ListUserReposAsync(GitServer server, GitIdentity identity, CancellationToken ct);
     Task<List<GitPullInfo>> ListOpenPullsAsync(GitServer server, GitRepoRef repo, CancellationToken ct);
     /// <summary>Every pull request (open, closed and merged), most recently updated first, at most <paramref name="max"/>.</summary>
