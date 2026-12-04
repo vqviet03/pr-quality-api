@@ -5,20 +5,20 @@ using PrQuality.Shared;
 
 namespace PrQuality.Projects;
 
-public enum RepoAction { Read, Operate, EditCode, Publish, Configure, Comment, AiChat, AiEdit, Accept, ManageRoles, Trigger, Findings, Check, RunTests, RunboxEnv }
+public enum RepoAction { Read, Operate, EditCode, Publish, Configure, Comment, AiChat, AiEdit, Accept, ManageRoles, Trigger, Findings, Check, RunTests, RunboxEnv, AiSkills }
 
 /// <summary>What someone may do in one repository. Repository admins give these through roles; nobody exceeds their Git permission.</summary>
 public static class RepoActions
 {
     public const string Read = "read", Comment = "comment", AiChat = "ai_chat", Trigger = "trigger", Findings = "findings", RunTests = "run_tests",
         Runbox = "runbox", RunboxEnv = "runbox_env", AiEdit = "ai_edit", EditCode = "edit_code", Check = "check", Accept = "accept", Publish = "publish",
-        Configure = "configure", ManageRoles = "manage_roles";
-    public static readonly string[] All = [Read, Comment, AiChat, Trigger, Findings, RunTests, Runbox, RunboxEnv, AiEdit, EditCode, Check, Accept, Publish, Configure, ManageRoles];
+        Configure = "configure", ManageRoles = "manage_roles", AiSkills = "ai_skills";
+    public static readonly string[] All = [Read, Comment, AiChat, Trigger, Findings, RunTests, Runbox, RunboxEnv, AiEdit, EditCode, Check, Accept, Publish, AiSkills, Configure, ManageRoles];
     /// <summary>Groups of the actions, for the role editors.</summary>
     public static readonly (string Group, string[] Actions)[] Groups =
     [
         ("view", [Read, Comment, AiChat]), ("review", [Trigger, Findings, RunTests]), ("runbox", [Runbox, RunboxEnv]),
-        ("fixes", [AiEdit, EditCode, Check, Accept, Publish]), ("settings", [Configure, ManageRoles]),
+        ("fixes", [AiEdit, EditCode, Check, Accept, Publish]), ("ai", [AiSkills]), ("settings", [Configure, ManageRoles]),
     ];
     /// <summary>Actions other modules add (e.g. project skills for AI agents), with their group.</summary>
     private static readonly List<(string Group, string Action, string Level)> Extra = [];
@@ -31,7 +31,7 @@ public static class RepoActions
     /// <summary>Allowed with Git read access only: following and discussing.</summary>
     public static readonly string[] ReadLevel = [Read, Comment, AiChat];
     /// <summary>Need Git admin on the repository.</summary>
-    public static string[] AdminLevel { get { lock (Extra) return [Configure, ManageRoles, RunboxEnv, .. Extra.Where(x => x.Level == "admin").Select(x => x.Action)]; } }
+    public static string[] AdminLevel { get { lock (Extra) return [Configure, ManageRoles, RunboxEnv, AiSkills, .. Extra.Where(x => x.Level == "admin").Select(x => x.Action)]; } }
 
     /// <summary>The most a Git permission allows, whatever role is assigned.</summary>
     public static HashSet<string> Ceiling(string? git) => git switch
@@ -70,7 +70,7 @@ public sealed record RepoAccess(Repository Repo, GitServer Server, GitIdentity? 
             if (CanWriteGit && AppPermissions.Contains(Permissions.ReviewTrigger)) result.Add(RepoActions.Trigger);
             if (CanWriteGit && AppPermissions.Contains(Permissions.FixScope)) result.Add(RepoActions.EditCode);
             if (CanWriteGit && AppPermissions.Contains(Permissions.FixPublish)) result.Add(RepoActions.Publish);
-            if (GitPermission == "admin" && AppPermissions.Contains(Permissions.ProjectSettings)) { result.Add(RepoActions.Configure); result.Add(RepoActions.RunboxEnv); }
+            if (GitPermission == "admin" && AppPermissions.Contains(Permissions.ProjectSettings)) { result.Add(RepoActions.Configure); result.Add(RepoActions.RunboxEnv); result.Add(RepoActions.AiSkills); }
             if (Defaults is not null) foreach (var x in Defaults(GitPermission)) result.Add(x);
         }
         // Git admins of the repository always manage its roles (nobody can lock them out).
@@ -143,6 +143,7 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
             RepoAction.Check => RepoActions.Check,
             RepoAction.RunTests => RepoActions.RunTests,
             RepoAction.RunboxEnv => RepoActions.RunboxEnv,
+            RepoAction.AiSkills => RepoActions.AiSkills,
             _ => "x",
         };
         if (needed is not null && !a.Actions().Contains(needed))
@@ -161,6 +162,7 @@ public sealed class RepoAuthorizer(ProjectsDbContext db, AccessDbContext access,
                 RepoAction.Check => "Cần quyền kiểm tra giải pháp trong repository này.",
                 RepoAction.RunTests => "Cần quyền chạy kiểm thử trong repository này.",
                 RepoAction.RunboxEnv => "Cần quyền cấu hình môi trường Runbox trong repository này.",
+                RepoAction.AiSkills => "Cần quyền quản lý skill AI của dự án này.",
                 _ => "Cần quyền ghi Git và quyền mở Runbox.",
             });
         return a;
