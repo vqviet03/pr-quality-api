@@ -288,7 +288,11 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             // TCP apps and the mock server can use 127.0.0.1 inside the sandbox. Nothing outside is reachable.
             // Its own mount namespace too, with a /proc that shows only this workspace's processes (hidepid): a command never sees
             // what other workspaces run, their arguments or their files.
-            if (isolateNet) foreach (var a in new[] { "-n", "-m", "--propagation", "private", "bash", "-c", "ip link set lo up && " + (PrivateProcAvailable.Value ? PrivateProc + " && " : "") + "exec \"$@\"", "_" }) psi.ArgumentList.Add(a);
+            // Where the host does not allow it (e.g. a container under Docker's default AppArmor profile), commands run as before
+            // and agents get no commands of their own (Isolated is false).
+            if (isolateNet) foreach (var a in (PrivateProcAvailable.Value
+                ? new[] { "-n", "-m", "--propagation", "private", "bash", "-c", "ip link set lo up && " + PrivateProc + " && exec \"$@\"", "_" }
+                : new[] { "-n", "bash", "-c", "ip link set lo up && exec \"$@\"", "_" })) psi.ArgumentList.Add(a);
             // No address-space limit: V8 and WebAssembly (fetch, esbuild, SWC) reserve far more virtual memory than they use.
             // Memory is bounded by the container; CPU time by the limit below (generous for installs and hour-long dev servers).
             var cpu = startApp ? Math.Max(rc.CpuSeconds, 7200) : Math.Max(rc.CpuSeconds, rc.CommandTimeoutSeconds * 2);
