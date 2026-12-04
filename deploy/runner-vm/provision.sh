@@ -73,7 +73,7 @@ print(vm["machineType"].rsplit("/", 1)[-1], vm.get("scheduling", {}).get("provis
         instance set-scheduling "$NAME" --provisioning-model SPOT --instance-termination-action STOP \
           --maintenance-policy TERMINATE --no-restart-on-failure >/dev/null
       else
-        instance set-scheduling "$NAME" --provisioning-model STANDARD --clear-instance-termination-action \
+        instance set-scheduling "$NAME" --provisioning-model STANDARD --no-preemptible --clear-instance-termination-action \
           --maintenance-policy MIGRATE --restart-on-failure >/dev/null
       fi
     fi
