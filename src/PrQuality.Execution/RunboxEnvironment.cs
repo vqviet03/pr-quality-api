@@ -85,15 +85,16 @@ public sealed record EnvPatchAnswer(ProfilePatchAnswer Patch);
 public sealed record NameValueAnswer(string Name, string Value);
 public sealed record LocalStackAnswer([property: System.ComponentModel.DataAnnotations.AllowedValues("none", "sqlite", "postgres")] string Database,
     string? MigrateCommand, string? SeedCommand, string? BackendCommand);
-public sealed record MockScenarioAnswer(string Name, string Description, int Status, string Body);
-public sealed record MockAnswer(string Id, string Name, string Target,
-    [property: System.ComponentModel.DataAnnotations.AllowedValues("GET", "POST", "PUT", "PATCH", "DELETE")] string Method, string Path, string Description,
-    List<string> UsedBy, int Status, List<NameValueAnswer> Headers, string Body, int DelayMs, List<MockScenarioAnswer> Scenarios);
+// Optional settings are nullable: null keeps the app's default (an empty string or a 0 would not).
+public sealed record MockScenarioAnswer(string Name, string Description, int? Status, string Body);
+public sealed record MockAnswer(string Id, string Name, string? Target,
+    [property: System.ComponentModel.DataAnnotations.AllowedValues("GET", "POST", "PUT", "PATCH", "DELETE")] string? Method, string Path, string Description,
+    List<string> UsedBy, int? Status, List<NameValueAnswer> Headers, string Body, int? DelayMs, List<MockScenarioAnswer> Scenarios);
 
 public sealed record ProfileAnswer(string? Runtime, string? WorkDir, string? InstallCommand, string? BuildCommand, string StartCommand,
-    [property: System.ComponentModel.DataAnnotations.AllowedValues("tcp", "socket")] string Listen, string ReadinessPath, int ReadinessTimeoutSeconds, string DefaultRoute,
+    [property: System.ComponentModel.DataAnnotations.AllowedValues("tcp", "socket")] string? Listen, string? ReadinessPath, int? ReadinessTimeoutSeconds, string? DefaultRoute,
     List<string> Routes, List<string> HotReloadGlobs, List<string> CacheKeyFiles, List<string> CachePaths, List<NameValueAnswer> Env, LocalStackAnswer? LocalStack,
-    List<MockAnswer> Mocks, string? Notes, [property: System.ComponentModel.DataAnnotations.AllowedValues("default", "vm")] string RunnerKind)
+    List<MockAnswer> Mocks, string? Notes, [property: System.ComponentModel.DataAnnotations.AllowedValues("default", "vm")] string? RunnerKind)
 {
     public JsonObject ToJson() => ProfileJson.Of(this);
 }
@@ -113,12 +114,23 @@ public static class ProfileJson
     public static JsonObject Of(object answer)
     {
         var o = JsonSerializer.SerializeToNode(answer, answer.GetType(), Json.Options)!.AsObject();
-        foreach (var key in o.Where(kv => kv.Value is null).Select(kv => kv.Key).ToList()) o.Remove(key);
+        DropNulls(o);
         if (o["env"] is JsonArray env) o["env"] = Pairs(env);
         if (o["mocks"] is JsonArray mocks)
             foreach (var m in mocks.OfType<JsonObject>())
                 if (m["headers"] is JsonArray h) m["headers"] = Pairs(h);
         return o;
+    }
+
+    /// <summary>Null fields are left out at every level, so the profile's defaults apply.</summary>
+    private static void DropNulls(JsonNode? n)
+    {
+        if (n is JsonObject o)
+        {
+            foreach (var key in o.Where(kv => kv.Value is null).Select(kv => kv.Key).ToList()) o.Remove(key);
+            foreach (var (_, v) in o) DropNulls(v);
+        }
+        else if (n is JsonArray a) foreach (var x in a) DropNulls(x);
     }
 
     private static JsonObject Pairs(JsonArray list)

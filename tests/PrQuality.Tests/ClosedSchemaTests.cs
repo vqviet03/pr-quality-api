@@ -43,3 +43,24 @@ public sealed class ClosedSchemaTests
         Assert.Contains(AiSchema.Check(bad, restricted), e => e.Contains("R-9") && e.Contains("R-1 | R-2"));
     }
 }
+
+public sealed class ProfileJsonTests
+{
+    [Fact]
+    public void Missing_optional_profile_settings_keep_the_defaults()
+    {
+        var schema = AiSchema.For<PrQuality.Execution.EnvProposalAnswer>();
+        // A stand-in that gives only a start command and a mock path: the reshaped answer must not turn the gaps into "" or 0.
+        var raw = System.Text.Json.Nodes.JsonNode.Parse("""{"supported":true,"profile":{"startCommand":"node server.js","env":{"A":"1"},"mocks":[{"id":"m1","name":"M","path":"/api/x","description":"d","body":"[]","headers":{"x-a":"b"}}]}}""");
+        var conformed = AiSchema.Conform(raw, schema)!.ToJsonString();
+        Assert.Empty(AiSchema.Check(System.Text.Json.JsonDocument.Parse(conformed).RootElement, schema));
+        var answer = System.Text.Json.JsonSerializer.Deserialize<PrQuality.Execution.EnvProposalAnswer>(conformed, PrQuality.Shared.Json.Options)!;
+        var rc = PrQuality.Execution.RunboxProfiles.FromJson(answer.ToProposal().Profile, new PrQuality.Runner.RuntimeConfig());
+        Assert.Equal("default", rc.RunnerKind);
+        Assert.Equal("1", rc.Env["A"]);
+        Assert.Equal(200, rc.Mocks.Single().Status);
+        Assert.Equal("GET", rc.Mocks.Single().Method);
+        Assert.Equal("b", rc.Mocks.Single().Headers["x-a"]);
+        Assert.True(rc.ReadinessTimeoutSeconds >= 10);
+    }
+}
