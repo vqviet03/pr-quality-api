@@ -5,16 +5,37 @@ using PrQuality.Shared;
 
 namespace PrQuality.Execution;
 
+/// <param name="Attempts">How many captures the agent took before this result (it retries with adjusted steps when the image misses the point).</param>
 public sealed record VisualEvidence(string Status, string Caption, string Route, int[] Viewport, string Purpose,
-    string[] Issues, int? Candidate = null);
+    string[] Issues, int? Candidate = null, int Attempts = 1);
 
+/// <param name="Shows">The selected image shows what the purpose says should be demonstrated (the bug, or the changed part working).</param>
+/// <param name="Retry">How to capture again when no image shows it: another route, a selector to wait for, one click, or a wait.</param>
 public sealed record VisualAnswer(
     [property: AllowedValues("ready", "issues", "unusable")] string Status,
-    int? Candidate, string Caption, string[] Issues);
+    int? Candidate, string Caption, string[] Issues, bool? Shows = null, VisualRetry? Retry = null);
+
+public sealed record VisualRetry(string Reason, string? Route = null, string? ReadySelector = null, string? Click = null, int? WaitMs = null);
 
 public sealed class VisualEvidenceInspector(AgentRunner agents)
 {
+    /// <summary>Captures before giving up: the first plus up to two adjusted retries.</summary>
+    public const int MaxAttempts = 3;
+
+    /// <summary>Result of one look at a capture: the evidence, the image to keep (only when it shows the point) and how to retry otherwise.</summary>
+    public sealed record Inspection(VisualEvidence Evidence, byte[]? Image, VisualRetry? Retry)
+    {
+        public bool Passed => Image is not null;
+    }
+
     public async Task<(VisualEvidence Evidence, byte[]? Image)> InspectAsync(Guid orgId, Guid repoId, BrowserResult browse,
+        string route, int[] viewport, string purpose, IReadOnlyList<StepResult> steps, CancellationToken ct)
+    {
+        var r = await LookAsync(orgId, repoId, browse, route, viewport, purpose, steps, ct);
+        return (r.Evidence, r.Image);
+    }
+
+    public async Task<Inspection> LookAsync(Guid orgId, Guid repoId, BrowserResult browse,
         string route, int[] viewport, string purpose, IReadOnlyList<StepResult> steps, CancellationToken ct)
     {
         var images = new[] { browse.Screenshot, browse.LaterScreenshot }.OfType<byte[]>().Take(2).ToList();
@@ -22,11 +43,11 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
         var actualRoute = browse.Result.TryGetProperty("capturedRoute", out var actual) && actual.GetString() is { Length: > 0 } path ? path : route;
         VisualEvidence Missing(string status, string reason) => new(status, reason, actualRoute, viewport, purpose, []);
         if (images.Count > 0 && !browse.Result.TryGetProperty("captureError", out _))
-            return (Missing("unverified", "Runner chưa cung cấp trạng thái dữ liệu lúc chụp ảnh."), null);
+            return new(Missing("unverified", "Runner chưa cung cấp trạng thái dữ liệu lúc chụp ảnh."), null, null);
         if (images.Count == 0)
         {
             var reason = browse.Result.TryGetProperty("captureError", out var error) ? error.GetString() : null;
-            return (Missing("unusable", reason ?? "Trang chưa có ảnh chụp đủ điều kiện kiểm tra."), null);
+            return new(Missing("unusable", reason ?? "Trang chưa có ảnh chụp đủ điều kiện kiểm tra."), null, null);
         }
         try
         {
@@ -37,27 +58,34 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 "If the first is incomplete, inspect the later candidate. Return unusable and candidate null if none is usable. " +
                 "For a usable image, report visible layout issues like clipping, overlap, off-screen controls, broken assets or a reproducible error state. " +
                 "Return ready with an empty issues list, or issues with specific visible defects. In Vietnamese, describe what is actually visible and how it relates to the stated purpose. " +
-                "Do not deduce source changes or claim a fix solely from the image. Candidate numbers are one-based.",
+                "Do not deduce source changes or claim a fix solely from the image. Candidate numbers are one-based. " +
+                "Set shows=true only when the selected image visibly demonstrates the stated purpose (the bug itself, or the changed part working); a correct page " +
+                "that does not show that part is shows=false. When shows is false or no image is usable, give retry: a short Vietnamese reason and at most one of each " +
+                "adjustment that would reach the right state — route (a path starting with /), readySelector (a CSS selector to wait for), click (a CSS selector to click first), " +
+                "waitMs (100-10000). Give retry null when nothing would help, and say why in the caption.",
                 $"Expected route {route}. Capture route {actualRoute}. Viewport {viewport[0]}×{viewport[1]}. Purpose: {purpose}\n" +
                 "Observed steps:\n" + string.Join("\n", steps.Take(24).Select(s => $"{s.Name}: {s.Status} {s.Error}")),
                 new VisualFixtureContext(images.Count, purpose), [], ct,
                 new AgentCallOptions(Images: images.Select((data, i) => new ModelImage("image/png", data, $"Ảnh {i + 1} · {actualRoute} · {viewport[0]}×{viewport[1]}")).ToList(),
                     Activity: "inspect_screenshot"), validate: a => Check(a, images.Count), maxRepairs: 1);
             var answer = result.Value;
+            var retry = answer.Retry is { } rt && Usable(rt) ? rt : null;
             if (answer.Candidate is not { } number)
-                return (Missing(answer.Status, answer.Caption.Trim()), null);
+                return new(Missing(answer.Status, answer.Caption.Trim()), null, retry);
+            if (answer.Shows == false)
+                return new(Missing("unusable", answer.Caption.Trim()), null, retry);
             var measured = steps.Where(s => s.Action == "expectVisibleInViewport" && s.Status == "failed" && !string.IsNullOrWhiteSpace(s.Error))
                 .Select(s => s.Error!).Distinct().ToList();
             var issues = measured.Concat(answer.Issues).Distinct().Take(8).ToArray();
             var status = issues.Length == 0 ? "ready" : "issues";
-            return (new VisualEvidence(status, answer.Caption.Trim(), actualRoute, viewport, purpose, issues, number), images[number - 1]);
+            return new(new VisualEvidence(status, answer.Caption.Trim(), actualRoute, viewport, purpose, issues, number), images[number - 1], null);
         }
         catch (Exception ex) when (ex is AiOutputException or TransientAiException or AppException)
         {
             var message = ex is AppException { Code: "no_eligible_provider" }
                 ? "Chưa có nhà cung cấp được phép kiểm tra ảnh của dự án."
                 : "Chưa nhận được kết quả kiểm tra ảnh hợp lệ.";
-            return (Missing("unverified", message), null);
+            return new(Missing("unverified", message), null, null);
         }
     }
 
@@ -69,7 +97,24 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
         if (string.IsNullOrWhiteSpace(answer.Caption) || answer.Caption.Length > 800) errors.Add("caption: mô tả từ 1 đến 800 ký tự.");
         if (answer.Issues.Length > 6 || answer.Issues.Any(i => string.IsNullOrWhiteSpace(i) || i.Length > 350) ||
             (answer.Status == "issues") != (answer.Issues.Length > 0)) errors.Add("issues: liệt kê lỗi nhìn thấy khi status=issues.");
+        if (answer.Retry is { } r && !Usable(r))
+            errors.Add("retry: lý do 1-300 ký tự; route bắt đầu bằng / (tối đa 300 ký tự); readySelector, click tối đa 240 ký tự; waitMs 100-10000; cần ít nhất một điều chỉnh.");
         return errors;
+    }
+
+    internal static bool Usable(VisualRetry r) =>
+        !string.IsNullOrWhiteSpace(r.Reason) && r.Reason.Length <= 300 &&
+        (r.Route is null || r.Route.StartsWith('/') && !r.Route.StartsWith("//") && r.Route.Length <= 300 && !r.Route.Any(char.IsWhiteSpace)) &&
+        (r.ReadySelector is null || r.ReadySelector.Length is > 0 and <= 240) && (r.Click is null || r.Click.Length is > 0 and <= 240) &&
+        (r.WaitMs is null or >= 100 and <= 10_000) && ((r.Route ?? r.ReadySelector ?? r.Click) is not null || r.WaitMs is not null);
+
+    /// <summary>The steps of the next capture: the test's own steps, then the adjustment (a click, a wait).</summary>
+    public static System.Text.Json.JsonElement? Adjust(System.Text.Json.JsonElement? steps, VisualRetry retry)
+    {
+        var list = steps is { ValueKind: System.Text.Json.JsonValueKind.Array } s ? s.EnumerateArray().Select(x => (object)x.Clone()).ToList() : [];
+        if (retry.Click is { } click) list.Add(new { action = "click", selector = click, name = $"Chụp lại: bấm {click}" });
+        if (retry.WaitMs is { } ms) list.Add(new { action = "wait", ms, name = $"Chụp lại: chờ {ms} ms" });
+        return list.Count == 0 ? null : System.Text.Json.JsonSerializer.SerializeToElement(list, Json.Options);
     }
 }
 
