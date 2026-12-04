@@ -14,7 +14,7 @@ jobs:
       matrix:
         # single: one database, schema per module (local/dev). split: one database per module group, as on Neon.
         # local: workspaces run in the API process's machine. remote: through the runner service, as on Cloud Run.
-        # Each configuration runs as 6 shards in parallel (whole test classes, balanced by CI time in tests/test-times.txt).
+        # Each configuration runs as 10 shards in parallel (whole test classes, balanced by CI time in tests/test-times.txt).
         include:
           - { db_layout: single, runner: local, shard: 1 }
           - { db_layout: single, runner: local, shard: 2 }
@@ -22,15 +22,23 @@ jobs:
           - { db_layout: single, runner: local, shard: 4 }
           - { db_layout: single, runner: local, shard: 5 }
           - { db_layout: single, runner: local, shard: 6 }
+          - { db_layout: single, runner: local, shard: 7 }
+          - { db_layout: single, runner: local, shard: 8 }
+          - { db_layout: single, runner: local, shard: 9 }
+          - { db_layout: single, runner: local, shard: 10 }
           - { db_layout: split, runner: remote, shard: 1 }
           - { db_layout: split, runner: remote, shard: 2 }
           - { db_layout: split, runner: remote, shard: 3 }
           - { db_layout: split, runner: remote, shard: 4 }
           - { db_layout: split, runner: remote, shard: 5 }
           - { db_layout: split, runner: remote, shard: 6 }
-    name: test (${{ matrix.db_layout }} database, ${{ matrix.runner }} runner, ${{ matrix.shard }}/6)
+          - { db_layout: split, runner: remote, shard: 7 }
+          - { db_layout: split, runner: remote, shard: 8 }
+          - { db_layout: split, runner: remote, shard: 9 }
+          - { db_layout: split, runner: remote, shard: 10 }
+    name: test (${{ matrix.db_layout }} database, ${{ matrix.runner }} runner, ${{ matrix.shard }}/10)
     env:
-      PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
+      PLAYWRIGHT_BROWSERS_PATH: /home/runner/ms-playwright
       PRQ_TEST_DB_LAYOUT: ${{ matrix.db_layout }}
       PRQ_TEST_RUNNER: ${{ matrix.runner }}
     services:
@@ -45,13 +53,32 @@ jobs:
         with: { global-json-file: global.json }
       - uses: actions/setup-node@v5
         with: { node-version: 22 }
-      - run: npm i -g playwright@1.63.0 && sudo env "PATH=$PATH" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" npx playwright install --with-deps chromium
+      # The browser is cached between runs. System libraries come from apt only when Chromium cannot start without them:
+      # the hosted image usually has them, and the Ubuntu mirror sometimes takes minutes.
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/ms-playwright
+          key: playwright-1.63.0-chromium-${{ runner.os }}-${{ runner.arch }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Playwright Chromium
+        run: |
+          npm i -g playwright@1.63.0
+          npx playwright install chromium
+          export NODE_PATH=$(npm root -g)
+          if ! timeout 60 node -e "require('playwright').chromium.launch().then(b => b.close())"; then
+            echo "Chromium needs system libraries: installing them"
+            sudo env "PATH=$PATH" "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" npx playwright install-deps chromium
+          fi
       - run: psql -h localhost -p 5433 -U postgres -c "create role prq login password 'prq-dev-only' createdb;"
       - run: dotnet build
       - name: Tests of this shard
         id: shard
         run: |
-          filter=$(scripts/test-shard.sh ${{ matrix.shard }} 6)
+          filter=$(scripts/test-shard.sh ${{ matrix.shard }} 10)
           echo "filter=$filter" >> "$GITHUB_OUTPUT"
           echo "$filter" | tr '|' '\n'
       # Tests run as root so the Linux runner sandbox (unshare + setpriv + prlimit) is exercised.
