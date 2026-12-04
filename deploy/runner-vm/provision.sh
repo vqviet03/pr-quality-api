@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# Creates or updates the Spot runner VM (2 vCPU, 4 GB, 10 GB disk). Run by the deploy workflow on every deploy; safe to re-run.
+# Creates or updates the runner VM (standard VM, 4 vCPU, 16 GB, 40 GB disk). Run by the deploy workflow on every deploy; safe to re-run.
 # Needs deploy/runner-vm/setup-gcp.sh to have been run once by a project owner.
 #
 #   PROJECT=... REGION=... IMAGE=<runner image> bash deploy/runner-vm/provision.sh [output-file]
 #
-# The VM is created once and kept (disk retained, Spot, stopped by Google = STOP, never deleted). Each deploy only points its
-# metadata at the new runner image. A new image or bootstrap is verified on the VM before the API is deployed.
+# The VM is created once and kept (disk retained, never deleted). Each deploy points its metadata at the new runner image, and
+# brings an existing VM to the machine type, provisioning model and disk size below (stopping it once when they change). A new image or bootstrap is verified on the VM before the API is deployed.
 # Writes the API's settings (Runner__Vm__*) as KEY=value lines to the output file (default: stdout). The token stays there.
 #
-# Optional: ZONE (default: the API VM's zone), PRQ_RUNNER_VM (prq-runner-vm), PRQ_RUNNER_MACHINE (e2-custom-2-4096),
-# PRQ_RUNNER_DISK_GB (10), PRQ_RUNNER_MAX_DISK_GB (20), PRQ_RUNNER_SPOT (true).
+# Optional: ZONE (default: the API VM's zone), PRQ_RUNNER_VM (prq-runner-vm), PRQ_RUNNER_MACHINE (e2-standard-4),
+# PRQ_RUNNER_DISK_GB (40), PRQ_RUNNER_MAX_DISK_GB (80), PRQ_RUNNER_SPOT (false; true for a cheaper Spot VM Google may stop).
 set -euo pipefail
 
 : "${PROJECT:?}" "${REGION:?}" "${IMAGE:?}"
 OUT=${1:-/dev/stdout}
 NAME=${PRQ_RUNNER_VM:-prq-runner-vm}
-MACHINE=${PRQ_RUNNER_MACHINE:-e2-custom-2-4096}
-DISK_GB=${PRQ_RUNNER_DISK_GB:-10}
-MAX_DISK_GB=${PRQ_RUNNER_MAX_DISK_GB:-20}
-case "$DISK_GB:$MAX_DISK_GB" in
-  10:10|10:15|10:20|15:15|15:20|20:20) ;;
-  *) echo 'Runner boot disk must start at 10, 15 or 20 GB with a limit no higher than 20 GB.' >&2; exit 1 ;;
-esac
-SPOT=${PRQ_RUNNER_SPOT:-true}
+MACHINE=${PRQ_RUNNER_MACHINE:-e2-standard-4}
+DISK_GB=${PRQ_RUNNER_DISK_GB:-40}
+MAX_DISK_GB=${PRQ_RUNNER_MAX_DISK_GB:-80}
+if ! [[ "$DISK_GB" =~ ^[0-9]+$ && "$MAX_DISK_GB" =~ ^[0-9]+$ ]] || [ "$DISK_GB" -lt 10 ] || [ "$MAX_DISK_GB" -lt "$DISK_GB" ] || [ "$MAX_DISK_GB" -gt 100 ]; then
+  echo 'Runner boot disk must start at 10 GB or more, with a limit from that size up to 100 GB.' >&2; exit 1
+fi
+SPOT=${PRQ_RUNNER_SPOT:-false}
+WANT_MODEL=STANDARD; [ "$SPOT" = true ] && WANT_MODEL=SPOT
 SA="prq-runner-vm@$PROJECT.iam.gserviceaccount.com"
 HERE=$(cd "$(dirname "$0")" && pwd)
 RELEASE=${IMAGE##*:}
@@ -54,7 +54,32 @@ print(next((item["value"] for item in items if item["key"] == sys.argv[1]), ""))
   gcloud compute instances add-metadata "$NAME" --project "$PROJECT" --zone "$ZONE" \
     --metadata "prq-runner-image=$IMAGE,prq-runner-token=$TOKEN,prq-runner-boot-attempt=$BOOT_ATTEMPT" \
     --metadata-from-file "startup-script=$HERE/startup.sh" >/dev/null
-  if [ "${PRQ_RUNNER_VERIFY_BOOT:-0}" = 1 ] || [ "$OLD_IMAGE" != "$IMAGE" ] || \
+  # Bring the kept VM to the wanted shape: machine type, Spot or standard, and at least the wanted disk (never shrunk).
+  read -r CUR_MACHINE CUR_MODEL BOOT_DISK < <(python3 -c '
+import json, sys
+vm = json.load(sys.stdin)
+disk, = (d for d in vm["disks"] if d.get("boot"))
+print(vm["machineType"].rsplit("/", 1)[-1], vm.get("scheduling", {}).get("provisioningModel", "STANDARD"), disk["source"].rsplit("/", 1)[-1])
+' <<<"$METADATA")
+  CUR_DISK=$(gcloud compute disks describe "$BOOT_DISK" --project "$PROJECT" --zone "$ZONE" --format 'value(sizeGb)')
+  RESHAPE=0
+  if [ "$CUR_MACHINE" != "$MACHINE" ] || [ "$CUR_MODEL" != "$WANT_MODEL" ] || [ "$CUR_DISK" -lt "$DISK_GB" ]; then
+    RESHAPE=1
+    echo "› Changing $NAME from $CUR_MACHINE/$CUR_MODEL/${CUR_DISK} GB to $MACHINE/$WANT_MODEL/$(( CUR_DISK > DISK_GB ? CUR_DISK : DISK_GB )) GB" >&2
+    [ "$(instance describe "$NAME" --format 'value(status)')" = TERMINATED ] || instance stop "$NAME" --quiet >/dev/null
+    [ "$CUR_MACHINE" = "$MACHINE" ] || instance set-machine-type "$NAME" --machine-type "$MACHINE" >/dev/null
+    if [ "$CUR_MODEL" != "$WANT_MODEL" ]; then
+      if [ "$SPOT" = true ]; then
+        instance set-scheduling "$NAME" --provisioning-model SPOT --instance-termination-action STOP \
+          --maintenance-policy TERMINATE --no-restart-on-failure >/dev/null
+      else
+        instance set-scheduling "$NAME" --provisioning-model STANDARD --clear-instance-termination-action \
+          --maintenance-policy MIGRATE --restart-on-failure >/dev/null
+      fi
+    fi
+    [ "$CUR_DISK" -ge "$DISK_GB" ] || gcloud compute disks resize "$BOOT_DISK" --project "$PROJECT" --zone "$ZONE" --size "${DISK_GB}GB" --quiet >/dev/null
+  fi
+  if [ "$RESHAPE" = 1 ] || [ "${PRQ_RUNNER_VERIFY_BOOT:-0}" = 1 ] || [ "$OLD_IMAGE" != "$IMAGE" ] || \
      [ "$OLD_SCRIPT" != "$(cat "$HERE/startup.sh")" ] || [ "$VERIFIED_BOOTSTRAP" != "$BOOTSTRAP_HASH" ]; then
     VERIFY_BOOT=1
     STATUS=$(instance describe "$NAME" --format 'value(status)')
@@ -68,6 +93,7 @@ else
   TOKEN=$(openssl rand -hex 32)
   echo "› Creating $NAME ($MACHINE, ${DISK_GB} GB, spot=$SPOT, $ZONE)" >&2
   SCHED=()
+  SCHED=(--provisioning-model STANDARD --maintenance-policy MIGRATE)
   [ "$SPOT" = true ] && SCHED=(--provisioning-model SPOT --instance-termination-action STOP)
   gcloud compute instances create "$NAME" --project "$PROJECT" --zone "$ZONE" \
     --machine-type "$MACHINE" "${SCHED[@]}" \
@@ -108,8 +134,8 @@ print(disk["source"].rsplit("/", 1)[-1])
 ')
   size=$(gcloud compute disks describe "$disk" --project "$PROJECT" --zone "$ZONE" --format 'value(sizeGb)')
   [[ "$size" =~ ^[0-9]+$ ]] || return 1
-  if [ "$size" -lt 15 ]; then next=15; else next=20; fi
-  if [ "$next" -le "$size" ] || [ "$next" -gt "$MAX_DISK_GB" ]; then
+  next=$(( size + 20 > MAX_DISK_GB ? MAX_DISK_GB : size + 20 ))
+  if [ "$next" -le "$size" ]; then
     echo "::error::Runner disk is still full after cache cleanup, and cannot expand beyond ${MAX_DISK_GB} GB." >&2
     return 1
   fi
@@ -145,7 +171,7 @@ fi
   echo "Runner__Vm__Token=$TOKEN"
   echo "Runner__Vm__ServiceAccount=$SA"
   echo "Runner__Vm__AllowExternalIp=true"
-  echo "Runner__Vm__MaxDiskGb=$DISK_GB"
+  echo "Runner__Vm__MaxDiskGb=$MAX_DISK_GB"
   echo "Runner__Vm__IdleMinutes=15"
   echo "Runner__Vm__MaxSessions=2"
 } > "$OUT"

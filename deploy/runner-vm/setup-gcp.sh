@@ -51,7 +51,7 @@ echo "  $(gcloud compute addresses describe "$NAME-internal" --region "$REGION" 
 
 echo "› API VM may start and stop the runner VM"
 ROLE=prqRunnerController
-PERMS=compute.instances.get,compute.instances.start,compute.instances.stop,compute.instances.resume,compute.zoneOperations.get,compute.disks.get
+PERMS=compute.instances.get,compute.instances.start,compute.instances.stop,compute.instances.resume,compute.zoneOperations.get,compute.disks.get,compute.disks.resize
 if gcloud iam roles describe "$ROLE" --project "$PROJECT" >/dev/null 2>&1; then
   gcloud iam roles update "$ROLE" --project "$PROJECT" --permissions "$PERMS" --quiet >/dev/null
 else

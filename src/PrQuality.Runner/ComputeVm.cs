@@ -22,11 +22,12 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
     private string? AllowedServiceAccount => config["Runner:Vm:ServiceAccount"] is { Length: > 0 } sa ? sa : null;
     /// <summary>An ephemeral public address for downloads (no inbound rule reaches it), instead of Cloud NAT.</summary>
     private bool AllowExternalIp => config.GetValue("Runner:Vm:AllowExternalIp", false);
-    private int MaxDiskGb => Math.Clamp(config.GetValue("Runner:Vm:MaxDiskGb", 20), 10, 20);
+    private int MaxDiskGb => Math.Clamp(config.GetValue("Runner:Vm:MaxDiskGb", MaxDiskLimitGb), 10, MaxDiskLimitGb);
+    public const int MaxDiskLimitGb = 100;
 
     /// <summary>
     /// Makes sure the runner VM is running. Returns true when it had to be started (or created), so callers can say that
-    /// starting takes about a minute. A Spot VM that Google stopped is simply started again; when Google has no Spot capacity
+    /// starting takes about a minute. A VM that Google stopped (Spot) is simply started again; when Google has no capacity
     /// the start fails with the operation's error code (for example ZONE_RESOURCE_POOL_EXHAUSTED).
     /// </summary>
     public async Task<bool> StartAsync(CancellationToken ct, Func<string, Task>? notice = null)
@@ -99,9 +100,8 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         var diskName = disk!["source"]?.GetValue<string>().Split('/').Last() ?? throw new InvalidOperationException("Runner boot disk was not found.");
         var path = $"{Zonal}/disks/{Uri.EscapeDataString(diskName)}";
         var size = int.Parse((await RequestAsync(HttpMethod.Get, path, null, ct))!["sizeGb"]!.ToString(), System.Globalization.CultureInfo.InvariantCulture);
-        var next = size < 15 ? 15 : size < 20 ? 20 : 0;
-        if (next > MaxDiskGb) next = 0;
-        if (next == 0) return false;
+        var next = Math.Min(size + 20, MaxDiskGb);
+        if (next <= size) return false;
         if (!await StopAsync(ct)) throw new InvalidOperationException("Runner VM must stop before resizing.");
         await ChangeAsync(HttpMethod.Post, path + "/resize", new { sizeGb = next.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct);
         return true;
@@ -110,8 +110,9 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
     internal static void ValidateTemplate(JsonNode? properties, string? serviceAccount = null, bool externalIp = false)
     {
         var disk = (properties?["disks"] as JsonArray)?.SingleOrDefault(d => IsTrue(d?["boot"]));
-        if (disk?["initializeParams"]?["diskSizeGb"]?.ToString() != "10" || disk["autoDelete"]?.GetValue<bool>() != false)
-            throw new InvalidOperationException("Runner template must use a retained 10 GB boot disk.");
+        if (!int.TryParse(disk?["initializeParams"]?["diskSizeGb"]?.ToString(), out var size) || size is < 10 or > MaxDiskLimitGb ||
+            disk!["autoDelete"]?.GetValue<bool>() != false)
+            throw new InvalidOperationException($"Runner template must use a retained boot disk of 10 to {MaxDiskLimitGb} GB.");
         ValidateNetworkAndIdentity(properties, serviceAccount, externalIp);
     }
 
@@ -123,8 +124,8 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         var disk = (instance["disks"] as JsonArray)?.SingleOrDefault(d => IsTrue(d?["boot"]));
         if (disk?["autoDelete"]?.GetValue<bool>() != false)
             throw new InvalidOperationException("Runner VM must retain its boot disk.");
-        if (int.TryParse(disk["diskSizeGb"]?.ToString(), out var size) && size > 20)
-            throw new InvalidOperationException("Runner VM exceeds the 20 GB disk limit.");
+        if (int.TryParse(disk["diskSizeGb"]?.ToString(), out var size) && size > MaxDiskGb)
+            throw new InvalidOperationException($"Runner VM exceeds the {MaxDiskGb} GB disk limit.");
     }
 
     /// <summary>

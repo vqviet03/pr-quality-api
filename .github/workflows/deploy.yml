@@ -193,7 +193,7 @@ jobs:
             echo "No Cloud Run service $SERVICE"
           fi
 
-      # Spot VM runner (2 vCPU, 4 GB, 10 GB disk), turned on by the repository variable RUNNER_VM_ENABLED=true after
+      # Runner VM (standard VM, 4 vCPU, 16 GB, 40 GB disk), turned on by the repository variable RUNNER_VM_ENABLED=true after
       # deploy/runner-vm/setup-gcp.sh ran once. It is the only runner unless RUNNER_CLOUD_RUN=true, so without Cloud Run a
       # failure here stops the deploy (the API keeps its previous release) instead of leaving the API without a runner.
       - name: Runner VM

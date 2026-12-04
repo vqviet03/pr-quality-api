@@ -5,7 +5,7 @@ using Microsoft.Extensions.Logging;
 namespace PrQuality.Runner;
 
 /// <summary>
-/// Runs workspaces on the managed Spot VM, several at a time (the owner's setting, 1–4). When the VM is full a workspace waits
+/// Runs workspaces on the managed runner VM, several at a time (the owner's setting, 1–4). When the VM is full a workspace waits
 /// for one to end and says so. A Cloud Run runner (<c>Runner:Remote:Url</c>) is used only when one is still configured: it then
 /// takes the workspaces the VM cannot. Every failure to start the VM is reported with Google's own reason.
 /// </summary>
@@ -130,7 +130,7 @@ public sealed class HybridRunner : BackgroundService, IRunner
             Leave(ws);
             log.LogWarning(ex, "Runner VM unavailable for {Workspace}", ws);
             var why = ex.Message.Contains("RESOURCE_POOL_EXHAUSTED") || ex.Message.Contains("STOCKOUT")
-                ? "Google tạm hết máy Spot trong vùng này (Compute Engine báo hết tài nguyên)"
+                ? "Google tạm hết máy trong vùng này (Compute Engine báo hết tài nguyên)"
                 : Reason(ex);
             if (overflow)
             {
