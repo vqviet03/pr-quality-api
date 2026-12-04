@@ -133,6 +133,17 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
 {
     public static bool NeedsApp(CheckScenario s) => s.Kind is "playwright" or "http";
 
+    private static StepResult Step(System.Text.Json.JsonElement step)
+    {
+        StepBox? box = step.TryGetProperty("box", out var bx) && bx.ValueKind == System.Text.Json.JsonValueKind.Object
+            ? new StepBox(bx.GetProperty("x").GetDouble(), bx.GetProperty("y").GetDouble(), bx.GetProperty("w").GetDouble(), bx.GetProperty("h").GetDouble()) : null;
+        return new StepResult(step.GetProperty("name").GetString()!, step.GetProperty("status").GetString()!, step.TryGetProperty("error", out var e) ? e.GetString() : null,
+            step.TryGetProperty("action", out var ac) ? ac.GetString() : null, box);
+    }
+
+    private static List<StepResult> ParseSteps(System.Text.Json.JsonElement result) =>
+        result.TryGetProperty("steps", out var list) ? list.EnumerateArray().Select(Step).ToList() : [];
+
     public async Task<ScenarioResult> ExecuteAsync(string ws, CheckScenario s, RuntimeConfig rc, Guid orgId, Guid repoId, Guid? runId, Guid? sessionId,
         string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null)
     {
@@ -161,7 +172,27 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         Timeout("navigationTimeoutMs", 60_000), Timeout("dataTimeoutMs", 45_000));
                     int Timeout(string name, int fallback) => cfg.TryGetValue(name, out var t) && t.ValueKind == System.Text.Json.JsonValueKind.Number && t.TryGetInt32(out var ms)
                         ? Math.Clamp(ms, 5_000, 120_000) : fallback;
-                    var browse = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, cfg.TryGetValue("steps", out var st) ? st : null, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime, Evidence: capture), ct);
+                    System.Text.Json.JsonElement? baseSteps = cfg.TryGetValue("steps", out var st) ? st : null;
+                    var purpose = Trim(visualPurpose ?? (tags.Length == 0 ? s.Name : $"{string.Join(", ", tags)} · {s.Name}"), 700);
+                    // Capture, look at the image, and capture again with an adjusted route, selector, click or wait while it misses the point.
+                    // Only an image that shows the purpose is kept; otherwise the result says why nothing was captured.
+                    BrowserResult browse;
+                    VisualEvidenceInspector.Inspection? inspection = null;
+                    var (captureRoute, captureSteps) = (route, baseSteps);
+                    var attempt = 0;
+                    while (true)
+                    {
+                        attempt++;
+                        browse = await runner.BrowseAsync(ws, new BrowserRequest(captureRoute, viewport, captureSteps, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime, Evidence: capture), ct);
+                        if (privateRuntime) break;
+                        inspection = await inspector.LookAsync(orgId, repoId, browse, captureRoute, viewport, purpose, ParseSteps(browse.Result), ct);
+                        if (inspection.Passed || inspection.Retry is not { } retry || attempt >= VisualEvidenceInspector.MaxAttempts) break;
+                        await onLog("system", "info", $"Ảnh lần {attempt} chưa đạt: {inspection.Evidence.Caption} Chụp lại: {retry.Reason}");
+                        captureRoute = retry.Route ?? captureRoute;
+                        captureSteps = VisualEvidenceInspector.Adjust(captureSteps, retry);
+                        if (retry.ReadySelector is { } sel) capture = capture! with { ReadySelector = sel };
+                    }
+                    route = captureRoute;
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
                     var n = 0;
@@ -174,10 +205,8 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                             try { frame = (await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "frame", $"{s.Name} · bước {n}.jpg", "image/jpeg", new MemoryStream(Convert.FromBase64String(b64)), sha, version, 14, ct)).Id; }
                             catch (FormatException) { }
                         }
-                        StepBox? box = step.TryGetProperty("box", out var bx) && bx.ValueKind == System.Text.Json.JsonValueKind.Object
-                            ? new StepBox(bx.GetProperty("x").GetDouble(), bx.GetProperty("y").GetDouble(), bx.GetProperty("w").GetDouble(), bx.GetProperty("h").GetDouble()) : null;
-                        steps.Add(new StepResult(step.GetProperty("name").GetString()!, step.GetProperty("status").GetString()!, step.TryGetProperty("error", out var e) ? privateRuntime ? "Bước kiểm thử không đạt." : e.GetString() : null,
-                            step.TryGetProperty("action", out var ac) ? ac.GetString() : null, box, frame));
+                        var parsed = Step(step);
+                        steps.Add(privateRuntime ? parsed with { Error = parsed.Error is null ? null : "Bước kiểm thử không đạt.", Frame = frame } : parsed with { Frame = frame });
                     }
                     foreach (var c in privateRuntime ? [] : result.GetProperty("console").EnumerateArray().ToList())
                     {
@@ -187,11 +216,11 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         await onLog("browser", level, text);
                     }
                     var label = $"{route} · {viewport[0]}×{viewport[1]}";
-                    if (!privateRuntime)
+                    if (inspection is not null)
                     {
-                        var purpose = Trim(visualPurpose ?? (tags.Length == 0 ? s.Name : $"{string.Join(", ", tags)} · {s.Name}"), 700);
-                        var inspection = await inspector.InspectAsync(orgId, repoId, browse, route, viewport, purpose, steps, ct);
-                        visual = inspection.Evidence;
+                        visual = inspection.Evidence with { Attempts = attempt };
+                        if (!inspection.Passed)
+                            visual = visual with { Status = visual.Status == "unverified" ? "unverified" : "unusable", Caption = $"Chưa chụp được sau {attempt} lần: {visual.Caption}" };
                         await onLog("system", visual.Status is "issues" or "unusable" or "unverified" ? "warn" : "info", visual.Caption);
                         if (status == "passed" && tags.Contains("PAGE") && (inspection.Image is null || visual.Status == "issues"))
                         {
