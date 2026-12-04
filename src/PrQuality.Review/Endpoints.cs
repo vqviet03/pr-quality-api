@@ -627,6 +627,8 @@ public static class ReviewRegistration
         s.AddScoped<IFixtureResponder, SecurityReviewerFixture>();
         s.AddScoped<IFixtureResponder, SecurityRefuterFixture>();
         s.AddScoped<SecurityReview>();
+        s.AddScoped<FindingRefuter>();
+        s.AddScoped<IFixtureResponder, FindingRefuterFixture>();
         return s;
     }
 }

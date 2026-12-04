@@ -205,7 +205,7 @@ public sealed record EvidenceRef(string Type, Guid? RunId, Guid? ScenarioId, str
 public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects, AccessDbContext access, IEnumerable<IGitHost> hosts, AgentRunner agents,
     RunService runs, ExecutionDbContext execution, IClock clock, IConfiguration config, ILogger<ReviewHandler> log,
     Projects.Git.GitTokenResolver gitTokens, IAuditSink audit, DuplicateFinder duplicates, Projects.Code.CodeIndexService codeIndex,
-    ReviewContextBuilder contextBuilder, AiDbContext ai, Projects.Code.RepoCode code, ReviewThreadSync threads, FindingVerification verification, SecurityReview security, JobsDbContext jobsDb) : IJobHandler
+    ReviewContextBuilder contextBuilder, AiDbContext ai, Projects.Code.RepoCode code, ReviewThreadSync threads, FindingVerification verification, SecurityReview security, JobsDbContext jobsDb, FindingRefuter refuter) : IJobHandler
 {
     public string Kind => "review.run";
 
@@ -510,16 +510,25 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         var kept = carry.CarryInto(run, reqs, output.Previous ?? [], dup.Clones.Select(c => DuplicateFinder.ToFinding(c, run, pr, repo, 0, clock.UtcNow).Fingerprint).Concat(ruleHits.Select(h => h.Fingerprint)).ToHashSet(), clock.UtcNow);
         db.Findings.AddRange(kept);
         var next = await FindingCarry.NextNumberAsync(db, pr.Id, ct);
-        foreach (var f in output.Findings ?? [])
+        var fresh = (output.Findings ?? [])
+            .Where(f => changes.Includes(f.Path, f.Line, f.Change))
+            // the same problem, already tracked (or ignored by a person)
+            .Where(f => !kept.Any(k => k.Fingerprint == Hashing.Sha256Hex($"{f.Title}|{f.Path}") && k.Status != FindingStatus.Resolved))
+            .ToList();
+        // A second agent tries to disprove each new finding by reading the code; what it disproves is not reported.
+        var checkedBy = await refuter.CheckAsync(repo.OrgId, repo.Id, prefix, fresh.Select(f => new FindingRefuter.Item(f.Title, f.Summary, f.Path, f.Line, f.Condition, f.Impact)).ToList(),
+            files.Select(f => $"{f.Path}@{run.HeadSha[..7]}"), tools, settings.ReviewToolCalls, ct);
+        var agentRuns = checkedBy.Runs.ToList();
+        for (var i = 0; i < fresh.Count; i++)
         {
-            if (!changes.Includes(f.Path, f.Line, f.Change)) continue;
+            var f = fresh[i];
+            if (checkedBy.Rejected(i)) continue;
             var fingerprint = Hashing.Sha256Hex($"{f.Title}|{f.Path}");
-            if (kept.Any(k => k.Fingerprint == fingerprint && k.Status != FindingStatus.Resolved)) continue;   // the same problem, already tracked (or ignored by a person)
             var req = reqs.FirstOrDefault(r => r.Code == f.RequirementCode);
             db.Findings.Add(new Finding
             {
                 Id = Guid.NewGuid(), ReviewRunId = run.Id, PrId = pr.Id, RepoId = repo.Id, Code = $"F-{next++:00}", Title = f.Title, Summary = f.Summary, Condition = f.Condition, Impact = f.Impact,
-                Severity = f.Severity is "critical" or "high" or "medium" or "low" or "info" ? f.Severity : "medium", Verification = "hypothesis", FilePath = f.Path, Line = f.Line, EndLine = f.EndLine is { } el && f.Line is { } ln && el >= ln && el - ln < 200 ? el : f.Line, CommitSha = run.HeadSha, RequirementId = req?.Id, Category = f.Category,
+                Severity = f.Severity is "critical" or "high" or "medium" or "low" or "info" ? f.Severity : "medium", Verification = checkedBy.Verification(i, "hypothesis"), FilePath = f.Path, Line = f.Line, EndLine = f.EndLine is { } el && f.Line is { } ln && el >= ln && el - ln < 200 ? el : f.Line, CommitSha = run.HeadSha, RequirementId = req?.Id, Category = f.Category,
                 SourcesJson = Json.Serialize(FindingSources(f.Path, f.Line, f.EndLine, run, changes, f.Change)),
                 EvidenceJson = Json.Serialize(f.Path is null ? Array.Empty<EvidenceRef>() : [new EvidenceRef("source", null, null, $"{f.Path}:{f.Line}", "observed", [], run.HeadSha[..7])]),
                 Fingerprint = fingerprint, CreatedAt = clock.UtcNow,
@@ -539,7 +548,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             if (kept.Any(k => k.Fingerprint == hit.Fingerprint)) continue;
             db.Findings.Add(RuleFinding(hit, run, pr.Id, repo.Id, $"F-{next++:00}", clock.UtcNow));
         }
-        run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId));
+        run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId).Concat(agentRuns));
         await db.SaveChangesAsync(ct);
     }
 

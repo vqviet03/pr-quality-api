@@ -22,7 +22,7 @@ public interface IScanFindingsListener { Task OnScanFindingsAsync(PullRequest sc
 /// and the model reads code itself with a limited number of tool calls.
 /// </summary>
 public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContext projects, RepoCode code, AgentRunner agents, AiDbContext ai, CodeIndexService codeIndex,
-    IEnumerable<IScanFindingsListener> listeners, IConfiguration config, IClock clock, JobQueue jobs, MapService maps, ILogger<RepoScanHandler> log, SecurityReview security) : IJobHandler
+    IEnumerable<IScanFindingsListener> listeners, IConfiguration config, IClock clock, JobQueue jobs, MapService maps, ILogger<RepoScanHandler> log, SecurityReview security, FindingRefuter refuter) : IJobHandler
 {
     public string Kind => RepoScan.JobKind;
     private const int ListedFiles = 200, ContextFiles = 30;
@@ -246,7 +246,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             var res = answer.Last;
             await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
             var output = batchRules.Locate(answer.Value).ToOutput();
-            created.AddRange(await StageFindingsAsync(run, scan, repo, head, output.Findings, batch.Select(b => b.File.Path).ToHashSet(), 8, ct));
+            created.AddRange(await StageFindingsAsync(run, scan, repo, head, output.Findings, batch.Select(b => b.File.Path).ToHashSet(), 8, ct, (prefix, tools, toolCalls)));
 
             // Progress: the batch's files are read (by this run), so a retry or the next scan does not read them again.
             foreach (var b in batch)
@@ -256,7 +256,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
             }
             read += batch.Count;
             run.FilesRead = read;
-            run.AgentRunsJson = Json.Serialize(runIds.Append(res.RunId));
+            run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Append(res.RunId).Distinct());
             run.StatusDetail = $"Đang đọc toàn bộ repository: {read}/{files.Count} file";
             await db.SaveChangesAsync(ct);
         }
@@ -327,7 +327,7 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
         run.AgentRunsJson = Json.Serialize(answer.RunIds);
         var output = answer.Value.ToOutput();
 
-        return await StageFindingsAsync(run, scan, repo, head, output.Findings, files.Select(f => f.Path).ToHashSet(), maxFindings, ct);
+        return await StageFindingsAsync(run, scan, repo, head, output.Findings, files.Select(f => f.Path).ToHashSet(), maxFindings, ct, (prefix, tools, toolCalls));
     }
 
     /// <summary>Vietnamese names of scan targets and focus areas, for the run summary people read.</summary>
@@ -354,17 +354,27 @@ public sealed partial class RepoScanHandler(ReviewDbContext db, ProjectsDbContex
         return codes.Select(c => ScanCode().Match(c)).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value)).DefaultIfEmpty(0).Max() + 1;
     }
 
-    private async Task<List<Finding>> StageFindingsAsync(ReviewRun run, PullRequest scan, Repository repo, string head, IEnumerable<ProposedFinding> proposed, IReadOnlySet<string> known, int max, CancellationToken ct)
+    /// <param name="check">The prompt prefix and tools of the scan, for the agent that tries to disprove each finding first (null: no check).</param>
+    private async Task<List<Finding>> StageFindingsAsync(ReviewRun run, PullRequest scan, Repository repo, string head, IEnumerable<ProposedFinding> proposed, IReadOnlySet<string> known, int max, CancellationToken ct,
+        (string Prefix, Projects.Code.RepoTools Tools, int ToolCalls)? check = null)
     {
         var next = await NextNumberAsync(scan.Id, ct);
         var created = new List<Finding>();
-        foreach (var f in proposed.Where(f => f.Path is null || known.Contains(f.Path)).DistinctBy(f => $"{f.Title}|{f.Path}").Take(max))
+        var candidates = proposed.Where(f => f.Path is null || known.Contains(f.Path)).DistinctBy(f => $"{f.Title}|{f.Path}").Take(max).ToList();
+        var checkedBy = check is { } c
+            ? await refuter.CheckAsync(repo.OrgId, repo.Id, c.Prefix, candidates.Select(f => new FindingRefuter.Item(f.Title, f.Summary, f.Path, f.Line, f.Condition, f.Impact)).ToList(),
+                candidates.Where(f => f.Path is not null).Select(f => $"{f.Path}@{head[..7]}").Distinct(), c.Tools, c.ToolCalls, ct)
+            : new FindingRefuter.Result(new Dictionary<int, RefuterVerdict>(), []);
+        if (checkedBy.Runs.Count > 0) run.AgentRunsJson = Json.Serialize(Json.Deserialize(run.AgentRunsJson, new List<Guid>()).Concat(checkedBy.Runs));
+        for (var i = 0; i < candidates.Count; i++)
         {
+            if (checkedBy.Rejected(i)) continue;
+            var f = candidates[i];
             var line = f.Line ?? 1;
             var finding = new Finding
             {
                 Id = Guid.NewGuid(), ReviewRunId = run.Id, PrId = scan.Id, RepoId = repo.Id, Code = $"S-{next + created.Count:00}", Title = f.Title, Summary = f.Summary, Condition = f.Condition,
-                Impact = f.Impact, Severity = f.Severity is "critical" or "high" or "medium" or "low" or "info" ? f.Severity : "medium", Verification = f.Verification is "verified" ? "verified" : "hypothesis", FilePath = f.Path, Line = f.Path is null ? null : line,
+                Impact = f.Impact, Severity = f.Severity is "critical" or "high" or "medium" or "low" or "info" ? f.Severity : "medium", Verification = f.Verification is "verified" ? "verified" : checkedBy.Verification(i, "hypothesis"), FilePath = f.Path, Line = f.Path is null ? null : line,
                 EndLine = f.Path is null ? null : f.EndLine is { } el && el >= line && el - line < 200 ? el : line, CommitSha = head, Category = f.Category,
                 SourcesJson = Json.Serialize(f.Path is null ? [] : new[] { new SourceRef(f.Path, line, f.EndLine, head) }),
                 EvidenceJson = Json.Serialize(f.Path is null ? Array.Empty<EvidenceRef>() : [new EvidenceRef("source", null, null, $"{f.Path}:{line}", "observed", [], head[..7])]),
