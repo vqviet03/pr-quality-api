@@ -410,7 +410,7 @@ public static class ReviewEndpoints
         g.MapPatch("/findings/{id:guid}", async (Guid id, FindingStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit, ReviewThreadSync threads, ICurrentUser user, IClock clock) =>
         {
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
-            var (pr, a) = await LoadPr(f.PrId, projects, auth, RepoAction.Operate);
+            var (pr, a) = await LoadPr(f.PrId, projects, auth, RepoAction.Findings);
             var (status, reason, note) = ValidateStatus(req);
             // The finding is the same on every review of the pull request; its Git thread follows (resolved or reopened).
             var copies = await threads.SetStatusAsync(f.PrId, f.Code, status, "user", null, default, reason, note, user.UserId, user.DisplayName, clock.UtcNow);
@@ -422,7 +422,7 @@ public static class ReviewEndpoints
         // Several findings of one pull request (or scan) at once: ignore, acknowledge, reopen…
         g.MapPost("/pulls/{id:guid}/findings/status", async (Guid id, FindingBulkStatusRequest req, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, IAuditSink audit, ReviewThreadSync threads, ICurrentUser user, IClock clock) =>
         {
-            var (pr, a) = await LoadPr(id, projects, auth, RepoAction.Operate);
+            var (pr, a) = await LoadPr(id, projects, auth, RepoAction.Findings);
             if (req.Codes is not { Count: > 0 and <= 200 }) throw AppException.BadRequest("invalid_codes", "Chọn từ 1 đến 200 phát hiện.");
             var (status, reason, note) = ValidateStatus(new FindingStatusRequest(req.Status, req.Reason, req.Note));
             var known = await db.Findings.AsNoTracking().Where(f => f.PrId == id && req.Codes.Contains(f.Code)).Select(f => f.Code).Distinct().ToListAsync();

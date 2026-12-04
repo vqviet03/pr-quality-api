@@ -327,7 +327,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
                     await sp.GetRequiredService<PersonalRuntimeInputs>().EstablishOwnerAsync(new(session.OrgId, session.RepoId, session.OwnerUserId), gitUser, ct);
                     var auth = sp.GetRequiredService<RepoAuthorizer>();
                     await auth.RequireAsync(session.RepoId, RepoAction.Operate, ct);
-                    await auth.RequireAsync(session.RepoId, RepoAction.Configure, ct);
+                    await auth.RequireAsync(session.RepoId, RepoAction.RunboxEnv, ct);
                 }
                 if (!st.Loaded)
                 {

@@ -27,14 +27,14 @@ public static class CostsEndpoints
 
         a.MapGet("/catalog", async (IEnumerable<ICostSource> sources, AccessPolicy policy) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             return Ok(sources.Select(s => new { provider = s.Provider, secret = s.Secret, settings = s.Settings, requiredSettings = s.RequiredSettings }));
         });
 
         // ---- Connections ----
         a.MapGet("/connections", async (CostsDbContext db, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var list = await db.Connections.AsNoTracking().Where(c => c.OrgId == user.OrgId).OrderBy(c => c.Provider).ThenBy(c => c.Name).ToListAsync(ct);
             var month = MonthStart(clock);
             var mtd = await db.Lines.AsNoTracking().Where(l => l.OrgId == user.OrgId && l.Day >= month).GroupBy(l => l.ConnectionId)
@@ -49,7 +49,7 @@ public static class CostsEndpoints
 
         a.MapPost("/connections", async (ConnectionRequest req, CostsDbContext db, CostSync sync, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.CostsManage);
+            await policy.RequireAsync(Permissions.CostsConnections);
             var source = sync.Source(req.Provider ?? "");
             var c = new CostConnection
             {
@@ -73,7 +73,7 @@ public static class CostsEndpoints
 
         a.MapPut("/connections/{id:guid}", async (Guid id, ConnectionRequest req, CostsDbContext db, CostSync sync, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.CostsManage);
+            await policy.RequireAsync(Permissions.CostsConnections);
             var c = await db.Connections.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId, ct) ?? throw AppException.NotFoundOrForbidden("kết nối");
             var source = sync.Source(c.Provider);
             var settingsBefore = c.SettingsJson;
@@ -109,7 +109,7 @@ public static class CostsEndpoints
 
         a.MapDelete("/connections/{id:guid}", async (Guid id, CostsDbContext db, DbSecretStore store, AccessPolicy policy, ICurrentUser user, IAuditSink audit, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.CostsManage);
+            await policy.RequireAsync(Permissions.CostsConnections);
             var c = await db.Connections.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId, ct) ?? throw AppException.NotFoundOrForbidden("kết nối");
             await db.Lines.Where(x => x.ConnectionId == id).ExecuteDeleteAsync(ct);
             await db.Usage.Where(x => x.ConnectionId == id).ExecuteDeleteAsync(ct);
@@ -126,7 +126,7 @@ public static class CostsEndpoints
 
         a.MapPost("/connections/{id:guid}/test", async (Guid id, CostsDbContext db, CostSync sync, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.CostsManage);
+            await policy.RequireAsync(Permissions.CostsConnections);
             var c = await db.Connections.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId, ct) ?? throw AppException.NotFoundOrForbidden("kết nối");
             try
             {
@@ -143,7 +143,7 @@ public static class CostsEndpoints
 
         a.MapPost("/connections/{id:guid}/sync", async (Guid id, SyncRequest? req, CostsDbContext db, CostSync sync, AccessPolicy policy, ICurrentUser user, IClock clock, IAuditSink audit, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.CostsManage);
+            await policy.RequireAsync(Permissions.CostsConnections);
             var c = await db.Connections.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId, ct) ?? throw AppException.NotFoundOrForbidden("kết nối");
             var today = DateOnly.FromDateTime(clock.UtcNow.UtcDateTime);
             if (req?.From is { } f && (f > today || f < today.AddDays(-366))) throw AppException.BadRequest("invalid_range", "Chỉ đồng bộ lại được tối đa 1 năm gần nhất.");
@@ -156,7 +156,7 @@ public static class CostsEndpoints
 
         a.MapGet("/connections/{id:guid}/runs", async (Guid id, CostsDbContext db, AccessPolicy policy, ICurrentUser user, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var runs = await db.SyncRuns.AsNoTracking().Where(r => r.ConnectionId == id && r.OrgId == user.OrgId).OrderByDescending(r => r.StartedAt).Take(50).ToListAsync(ct);
             return Ok(runs.Select(r => new
             {
@@ -170,7 +170,7 @@ public static class CostsEndpoints
         a.MapGet("/overview", async (DateOnly? from, DateOnly? to, string? provider, Guid? connectionId, string? groupBy, string? granularity,
             CostsDbContext db, AiDbContext ai, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var (f, t) = Range(from, to, clock);
             var q = Filter(db.Lines.AsNoTracking().Where(l => l.OrgId == user.OrgId), provider, connectionId);
             var lines = await q.Where(l => l.Day >= f && l.Day <= t).ToListAsync(ct);
@@ -265,7 +265,7 @@ public static class CostsEndpoints
         a.MapGet("/lines", async (DateOnly? from, DateOnly? to, string? provider, Guid? connectionId, string? service, string? resource, string? model, string? q,
             string? sort, int? page, int? pageSize, string? format, CostsDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var (f, t) = Range(from, to, clock);
             var query = Filter(db.Lines.AsNoTracking().Where(l => l.OrgId == user.OrgId && l.Day >= f && l.Day <= t), provider, connectionId);
             if (!string.IsNullOrWhiteSpace(service)) query = query.Where(l => l.Service == service);
@@ -308,7 +308,7 @@ public static class CostsEndpoints
         a.MapGet("/usage", async (DateOnly? from, DateOnly? to, string? provider, Guid? connectionId, string? metric, string? granularity, string? groupBy,
             CostsDbContext db, AiDbContext ai, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var (f, t) = Range(from, to, clock);
             var gran = granularity == "hour" ? "hour" : "day";
             var fs = gran == "hour" ? clock.UtcNow.AddHours(-48) : Start(f);
@@ -353,7 +353,7 @@ public static class CostsEndpoints
         // ---- Where each account is used ----
         a.MapGet("/resources", async (string? provider, Guid? connectionId, string? kind, string? q, CostsDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var query = db.Resources.AsNoTracking().Where(r => r.OrgId == user.OrgId);
             if (!string.IsNullOrEmpty(provider)) query = query.Where(r => r.Provider == provider);
             if (connectionId is not null) query = query.Where(r => r.ConnectionId == connectionId);
@@ -389,7 +389,7 @@ public static class CostsEndpoints
         a.MapGet("/activity", async (DateOnly? from, DateOnly? to, string? provider, Guid? connectionId, string? kind, string? q, int? page,
             CostsDbContext db, AiDbContext ai, ProjectsDbContext projects, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsView);
             var (f, t) = Range(from, to, clock);
             var fs = Start(f); var ts = Start(t.AddDays(1));
             const int size = 50;
@@ -450,7 +450,7 @@ public static class CostsEndpoints
 
         a.MapPost("/alerts/{id:guid}/ack", async (Guid id, CostsDbContext db, AccessPolicy policy, ICurrentUser user, IClock clock, CancellationToken ct) =>
         {
-            await policy.RequireAsync(Permissions.UsageView);
+            await policy.RequireAsync(Permissions.CostsAlerts);
             var alert = await db.Alerts.FirstOrDefaultAsync(x => x.Id == id && x.OrgId == user.OrgId, ct) ?? throw AppException.NotFoundOrForbidden("cảnh báo");
             alert.AcknowledgedAt ??= clock.UtcNow; alert.AcknowledgedBy ??= user.UserId;
             await db.SaveChangesAsync(ct);

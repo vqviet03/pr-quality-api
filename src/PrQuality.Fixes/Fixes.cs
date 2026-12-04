@@ -574,7 +574,7 @@ public static class FixesEndpoints
         // The Git texts are AI-written by default; developers can change them before writing.
         g.MapPut("/solutions/{id:guid}/git", async (Guid id, GitTexts req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth) =>
         {
-            var (s, _, _, _) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, _, _, _) = await Load(id, db, review, projects, auth, RepoAction.Publish);
             if (req.Branch is not null && !GitDefaults.ValidBranch(req.Branch)) throw AppException.BadRequest("invalid_branch", "Tên nhánh không hợp lệ.");
             s.GitJson = Json.Serialize(GitDefaults.Clean(req));
             await db.SaveChangesAsync();
@@ -610,7 +610,7 @@ public static class FixesEndpoints
         // Applies the draft in an isolated workspace of this repository and runs the required checks; before = same checks on the PR head.
         g.MapPost("/solutions/{id:guid}/verify", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, RunService runs, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
-            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Check);
             var d = await db.Drafts.Where(x => x.SolutionId == id).OrderByDescending(x => x.Version).FirstOrDefaultAsync() ?? throw AppException.Conflict("no_draft", "Chưa có bản nháp.");
             var outside = Json.Deserialize(d.ChangesJson, new List<FileChange>()).Select(c => c.Path).Where(p => PrQuality.Projects.Code.RepoTools.SafePath(p) != p).ToList();
             if (outside.Count > 0) throw AppException.Conflict("out_of_scope", "Bản nháp sửa file ngoài repository.", outside);
@@ -649,7 +649,7 @@ public static class FixesEndpoints
         // FIX-05: the branch moved — rebuild the draft on the new head when the touched files did not change underneath.
         g.MapPost("/solutions/{id:guid}/rebase", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, FixService svc, IAuditSink audit) =>
         {
-            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Check);
             var d = await db.Drafts.AsNoTracking().Where(x => x.SolutionId == id).OrderByDescending(x => x.Version).FirstOrDefaultAsync() ?? throw AppException.Conflict("no_draft", "Chưa có bản nháp.");
             if (d.BaseSha == pr.HeadSha) return Ok(new { d.Version, unchanged = true });
             var host = auth.HostFor(a.Server);

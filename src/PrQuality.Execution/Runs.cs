@@ -391,8 +391,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             if (privateRun)
             {
                 await personalInputs.EstablishOwnerAsync(personalScope, actor, ct);
-                await auth.RequireAsync(run.RepoId, RepoAction.Operate, ct);
-                await auth.RequireAsync(run.RepoId, RepoAction.Configure, ct);
+                await auth.RequireAsync(run.RepoId, RepoAction.RunTests, ct);
+                await auth.RequireAsync(run.RepoId, RepoAction.RunboxEnv, ct);
             }
             if (run.Status == "WaitingDecision" && Json.Deserialize<RetryDecision?>(run.DecisionJson, null) is { } pending)
             {

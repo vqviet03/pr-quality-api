@@ -40,7 +40,7 @@ public static class SolutionCheckEndpoints
         // The agent checks the current draft in place of a tester (needs an accepted solution).
         g.MapPost("/solutions/{id:guid}/check", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
-            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Check);
             if (s.AcceptedBy is null) throw AppException.Conflict("not_accepted", "Cần chấp nhận giải pháp trước khi kiểm tra.");
             var d = await db.Drafts.AsNoTracking().Where(x => x.SolutionId == id).OrderByDescending(x => x.Version).FirstOrDefaultAsync() ?? throw AppException.Conflict("no_draft", "Chưa có bản nháp.");
             if (d.BaseSha != pr.HeadSha) throw AppException.Conflict("base_changed", $"Nhánh đã có commit mới {pr.HeadSha[..7]}. Kiểm tra lại bản sửa trên commit mới trước.");
@@ -117,7 +117,7 @@ public static class SolutionCheckEndpoints
 
         g.MapPost("/solutions/{id:guid}/check/stop", async (Guid id, FixesDbContext db, JobQueue jobs, JobsDbContext jobsDb, ExecutionDbContext execution, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, ICurrentUser user, IClock clock) =>
         {
-            var (s, _, _, _) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, _, _, _) = await Load(id, db, review, projects, auth, RepoAction.Check);
             var check = await db.Checks.FirstOrDefaultAsync(x => x.SolutionId == id && x.Status == "Running") ?? throw AppException.Conflict("not_running", "Không có lượt kiểm tra nào đang chạy.");
             check.Status = "Stopped"; check.Stage = "done"; check.CompletedAt = clock.UtcNow; check.UpdatedAt = clock.UtcNow;
             SolutionCheckHandler.Step(check, "stop", $"{user.DisplayName} đã dừng kiểm tra.", "Đã dừng kiểm tra theo yêu cầu.");
@@ -162,7 +162,7 @@ public static class SolutionCheckEndpoints
         g.MapPost("/solutions/{id:guid}/latent", async (Guid id, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, AgentRunner agents,
             PrQuality.Projects.Code.RepoCode code, FindingVerification verification, IClock clock) =>
         {
-            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, f, pr, a) = await Load(id, db, review, projects, auth, RepoAction.Check);
             var check = await db.Checks.Where(x => x.SolutionId == id).OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync() ?? throw AppException.Conflict("no_check", "Cần kiểm tra bản sửa trước.");
             var d = await db.Drafts.AsNoTracking().FirstAsync(x => x.SolutionId == id && x.Version == s.CurrentVersion);
             using var subject = AgentSubject.Use($"solution:{id}");
@@ -193,7 +193,7 @@ public static class SolutionCheckEndpoints
         // Start over with an additional fix for what the review found (and the person's note): a new draft, accepted and checked again.
         g.MapPost("/solutions/{id:guid}/rework", async (Guid id, ReworkRequest? req, FixesDbContext db, ReviewDbContext review, ProjectsDbContext projects, RepoAuthorizer auth, JobQueue jobs, ICurrentUser user, IClock clock, IAuditSink audit) =>
         {
-            var (s, f, _, a) = await Load(id, db, review, projects, auth, RepoAction.Operate);
+            var (s, f, _, a) = await Load(id, db, review, projects, auth, RepoAction.Check);
             var check = await db.Checks.AsNoTracking().Where(x => x.SolutionId == id).OrderByDescending(x => x.CreatedAt).FirstOrDefaultAsync();
             var issues = check?.LatentJson is { } lj ? Json.Deserialize(lj, new LatentReview("", [])).Issues : [];
             var failing = check is null ? [] : Json.Deserialize(check.ImpactsJson, new List<CheckImpact>()).Where(i => i.Status == "fail").ToList();
