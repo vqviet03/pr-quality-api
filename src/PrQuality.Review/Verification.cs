@@ -133,7 +133,9 @@ public sealed class ReviewFindingSource(ReviewDbContext db, ExecutionDbContext e
         var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == findingId, ct);
         if (f is null) return null;
         var shown = await ShownAsync([f], ct);
-        return new FindingSeed(f.Id, f.Code, f.Title, f.PrId, f.RepoId, shown.Contains(f.Id));
+        // The latest reproduction with a screenshot is where Runbox opens.
+        var repro = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>()).LastOrDefault(e => e.Type == "run" && e.Status == "failed" && e.ArtifactIds.Count > 0 && e.RunId is not null);
+        return new FindingSeed(f.Id, f.Code, f.Title, f.PrId, f.RepoId, shown.Contains(f.Id), repro?.RunId, repro?.ScenarioId);
     }
 
     public async Task<List<Guid>> UiReproducedAsync(Guid prId, CancellationToken ct) =>

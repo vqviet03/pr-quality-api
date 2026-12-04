@@ -64,16 +64,32 @@ public static class Flows
     /// Marks one of the pull request's findings as reproduced on screen (a failed run with a screenshot), the only kind of
     /// finding Runbox opens for. Returns its id.
     /// </summary>
-    public static async Task<string> UiFinding(ApiFactory f, string prId)
+    public static async Task<string> UiFinding(ApiFactory f, string prId) => await UiFinding(f, prId, null, null);
+
+    /// <param name="findingId">The finding to mark (default: the first by code).</param>
+    /// <param name="test">The reproducing test (a <see cref="PrQuality.Execution.GeneratedScenario"/> config: route, viewport, steps, readySelector); stored in a run the evidence points to.</param>
+    public static async Task<string> UiFinding(ApiFactory f, string prId, string? findingId, object? test)
     {
         using var scope = f.Services.CreateScope();
         var review = scope.ServiceProvider.GetRequiredService<PrQuality.Review.ReviewDbContext>();
         var execution = scope.ServiceProvider.GetRequiredService<PrQuality.Execution.ExecutionDbContext>();
         var pr = Guid.Parse(prId);
-        var finding = await review.Findings.Where(x => x.PrId == pr).OrderBy(x => x.Code).FirstAsync();
+        var finding = findingId is null
+            ? await review.Findings.Where(x => x.PrId == pr).OrderBy(x => x.Code).FirstAsync()
+            : await review.Findings.FirstAsync(x => x.Id == Guid.Parse(findingId));
         var evidence = PrQuality.Shared.Json.Deserialize(finding.EvidenceJson, new List<PrQuality.Review.EvidenceRef>());
-        if (!evidence.Any(e => e.Type == "run" && e.Status == "failed" && e.ArtifactIds.Count > 0))
+        if (test is not null || !evidence.Any(e => e.Type == "run" && e.Status == "failed" && e.ArtifactIds.Count > 0))
         {
+            var runId = Guid.NewGuid(); var scenarioId = Guid.NewGuid();
+            if (test is not null)
+            {
+                var scenario = new PrQuality.Execution.GeneratedScenario(scenarioId, finding.Code, "[AI] Tái hiện " + finding.Code, "playwright", null, PrQuality.Shared.Json.Serialize(test), null);
+                execution.Runs.Add(new PrQuality.Execution.Run
+                {
+                    Id = runId, OrgId = (await review.Runs.FirstAsync(r => r.Id == finding.ReviewRunId)).OrgId, RepoId = finding.RepoId, PrId = pr, Kind = "verify",
+                    GeneratedJson = PrQuality.Shared.Json.Serialize(new[] { scenario }), HeadSha = finding.CommitSha, VersionLabel = "test", Status = "Failed", TriggeredBy = "test", CreatedAt = DateTimeOffset.UtcNow,
+                });
+            }
             var shot = new PrQuality.Execution.Artifact
             {
                 Id = Guid.NewGuid(), OrgId = (await review.Runs.FirstAsync(r => r.Id == finding.ReviewRunId)).OrgId, RepoId = finding.RepoId, Kind = "screenshot", Name = "repro.png",
@@ -81,7 +97,7 @@ public static class Flows
             };
             execution.Artifacts.Add(shot);
             await execution.SaveChangesAsync();
-            evidence.Add(new PrQuality.Review.EvidenceRef("run", Guid.NewGuid(), Guid.NewGuid(), "Tái hiện khi chạy app", "failed", [shot.Id], "test"));
+            evidence.Add(new PrQuality.Review.EvidenceRef("run", runId, scenarioId, "Tái hiện khi chạy app", "failed", [shot.Id], "test"));
             finding.EvidenceJson = PrQuality.Shared.Json.Serialize(evidence);
             await review.SaveChangesAsync();
         }
