@@ -8,6 +8,68 @@ namespace PrQuality.Tests;
 
 public sealed class RunboxRecoveryTests
 {
+    [Fact]
+    public void Preview_keeps_root_assets_and_relative_navigation_inside_the_grant()
+    {
+        const string grant = "/v1/runbox/id/preview/_grant/value/";
+        var html = PreviewDocument.Scope("""
+            <html><head><base href="/"><script src="/_next/static/chunks/bundle.js"></script>
+            <script>self.__next_f.push([1,"I[42,[\"/_next/static/chunks/client.js\"],\"default\"]"]);</script></head>
+            <body><a href="/home/">Home</a><img srcset="/a.png 1x, /b.png 2x"><img src="relative.png"><a href="https://example.org/">External</a></body></html>
+            """, grant, "login/", "window.test = true;");
+        Assert.Contains($"<base href=\"{grant}login/\">", html);
+        Assert.Contains($"src=\"{grant}_next/static/chunks/bundle.js\"", html);
+        Assert.Contains($"{grant}_next/static/chunks/client.js", html);
+        Assert.Contains($"TURBOPACK_CHUNK_BASE_PATH = \"{grant}_next/\"", html);
+        Assert.Contains($"href=\"{grant}home/\"", html);
+        Assert.Contains($"{grant}a.png 1x, {grant}b.png 2x", html);
+        Assert.Contains("src=\"relative.png\"", html);
+        Assert.Contains("href=\"https://example.org/\"", html);
+        Assert.True(html.IndexOf("window.test", StringComparison.Ordinal) < html.IndexOf("bundle.js", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Local_stack_seeds_sqlite_before_the_backend_and_proxies_its_data()
+    {
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Runner:Root"] = Path.Combine(Path.GetTempPath(), $"stack-{Guid.NewGuid():N}"[..16]),
+            ["Runner:Sandbox"] = "none",
+        }).Build();
+        var runner = new LocalSandboxRunner(settings, NullLogger<LocalSandboxRunner>.Instance);
+        const string ws = "envtest-local-stack";
+        await runner.PrepareAsync(ws, new Dictionary<string, string>
+        {
+            ["frontend.js"] = "require('http').createServer((_, res) => res.end('frontend')).listen(Number(process.env.PORT), '127.0.0.1');",
+            ["backend.js"] = """
+                const db = new (require('node:sqlite').DatabaseSync)(process.env.DB_PATH);
+                require('http').createServer((req, res) => {
+                  res.end(req.url + ' ' + db.prepare('SELECT name FROM students').get().name);
+                }).listen(Number(process.env.PORT), '127.0.0.1');
+                """,
+        }, default);
+        try
+        {
+            var config = RunboxProfiles.Validate(new RuntimeConfig
+            {
+                Listen = "tcp", StartCommand = "node frontend.js", ReadinessPath = "/",
+                Env = new() { ["DB_PATH"] = "{{databasePath}}" },
+                LocalStack = new()
+                {
+                    Database = "sqlite", BackendCommand = "node backend.js",
+                    MigrateCommand = """node -e 'new (require("node:sqlite").DatabaseSync)(process.env.DB_PATH).exec("CREATE TABLE students(name TEXT)")'""",
+                    SeedCommand = """node -e 'new (require("node:sqlite").DatabaseSync)(process.env.DB_PATH).prepare("INSERT INTO students VALUES (?)").run("Demo")'""",
+                },
+            });
+            var boot = await new RunboxBooter(runner, settings, NullLogger<RunboxBooter>.Instance).BootAsync(ws, config, (_, _, _) => Task.CompletedTask, default);
+            Assert.True(boot.Ok, boot.Message + "\n" + boot.LogTail);
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/__runbox_backend/students?page=1");
+            using var res = await runner.SendToAppAsync(ws, request, default);
+            Assert.Equal("/students?page=1 Demo", await res.Content.ReadAsStringAsync());
+        }
+        finally { await runner.DestroyAsync(ws, default); Directory.Delete(settings["Runner:Root"]!, true); }
+    }
+
     [Theory]
     [InlineData("npx next dev --hostname 127.0.0.1 --port $PORT --strictPort", "npx next dev --hostname 127.0.0.1 --port $PORT")]
     [InlineData("npx next dev --strictPort --port $PORT", "npx next dev --port $PORT")]

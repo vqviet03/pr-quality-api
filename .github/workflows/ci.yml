@@ -75,15 +75,34 @@ jobs:
           docker rm -f "$id" >/dev/null
           [ "$code" = 503 ] || { echo "expected 503 runner_auth_not_configured, got $code"; exit 1; }
 
-      - name: Runner VM container can create an isolated Linux network
+      - name: Runner VM isolates a workspace and runs its seeded PostgreSQL database
         run: |
           id=$(docker run -d --user 0:0 --cap-add SYS_ADMIN --cap-add NET_ADMIN \
-            -e Runner__Sandbox=linux -p 127.0.0.1:18081:8080 prq-runner:ci)
+            -e Runner__Sandbox=linux -e Runner__Service__Token=ci-local-stack -p 127.0.0.1:18081:8080 prq-runner:ci)
           trap 'docker rm -f "$id" >/dev/null' EXIT
+          ready=0
           for _ in $(seq 1 30); do
-            if curl -fs localhost:18081/healthz | jq -e '.isolation == "linux"'; then exit 0; fi
+            if curl -fs localhost:18081/healthz | jq -e '.isolation == "linux"'; then ready=1; break; fi
             sleep 1
           done
-          docker exec "$id" unshare -n ip link set lo up || true
-          docker logs "$id"
+          if [ "$ready" != 1 ]; then
+            docker exec "$id" unshare -n ip link set lo up || true
+            docker logs "$id"
+            exit 1
+          fi
+          url=http://localhost:18081/runner/v1/workspaces/pg-smoke
+          headers=(-H 'X-Runner-Token: ci-local-stack' -H 'Content-Type: application/json')
+          curl -fsS "${headers[@]}" "$url" --data @- <<'JSON'
+          {"files":{"seed.sql":"CREATE TABLE trial(name text); INSERT INTO trial VALUES ('mock-data');","app.js":"const {execFileSync}=require('child_process');require('http').createServer((_,r)=>r.end(execFileSync('psql',[process.env.DATABASE_URL,'-Atqc','select name from trial']))).listen(Number(process.env.PORT),'127.0.0.1');"}}
+          JSON
+          curl -fsSN --max-time 90 "${headers[@]}" "$url/app" --data @- > "$RUNNER_TEMP/pg-smoke.log" <<'JSON' &
+          {"config":{"listen":"tcp","startCommand":"node app.js","env":{"DATABASE_URL":"{{databaseUrl}}"},"localStack":{"database":"postgres","seedCommand":"psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -f seed.sql"}}}
+          JSON
+          for _ in $(seq 1 20); do
+            if curl -fsS "${headers[@]}" "$url/ready" --data '{"path":"/","timeoutMs":2000}' | jq -e .ready; then
+              test "$(curl -fsS "${headers[@]}" "$url/app-http/")" = mock-data
+              exit 0
+            fi
+          done
+          cat "$RUNNER_TEMP/pg-smoke.log"
           exit 1

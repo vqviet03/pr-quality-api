@@ -53,6 +53,8 @@ public sealed class RuntimeConfig
     public Dictionary<string, string> SecretEnv { get; set; } = [];
     /// <summary>Mocked APIs and data, served by the Runbox mock server (written to .runbox/mocks.json).</summary>
     public List<MockDef> Mocks { get; set; } = [];
+    /// <summary>Optional real services running with synthetic data in the app's isolated workspace.</summary>
+    public LocalStackConfig? LocalStack { get; set; }
     /// <summary>What the setup found about the project (framework, why each mock exists, limits).</summary>
     public string? Notes { get; set; }
     public string? Runtime { get; set; }
@@ -67,6 +69,14 @@ public sealed class RuntimeConfig
         f(c);
         return c;
     }
+}
+
+public sealed class LocalStackConfig
+{
+    public string Database { get; set; } = "none";
+    public string? MigrateCommand { get; set; }
+    public string? SeedCommand { get; set; }
+    public string? BackendCommand { get; set; }
 }
 
 /// <summary>One mocked endpoint: what it stands in for, the data it returns, and named alternatives (scenarios).</summary>

@@ -85,3 +85,5 @@ Mỗi bước được thử lại tối đa theo cùng giới hạn (mặc đ�
 - **Giới hạn hiện tại:**
   - Runner chỉ có Node.js. Dự án cần .NET, Python, Docker hoặc database thật sẽ được AI báo là "chưa chạy được".
   - Khi đó vẫn có thể mock toàn bộ backend để chạy phần front end.
+- **Chạy thử bằng dữ liệu giả lập:** nếu repo có backend và công cụ khởi tạo dữ liệu phát triển, Runbox ưu tiên chạy chúng trong cùng workspace với app. Hồ sơ `localStack` chọn PostgreSQL, SQLite hoặc không cần DB, cùng lệnh migrate, seed và khởi động backend riêng nếu cần. Chỉ dùng dữ liệu giả lập và lệnh seed có thể chạy lại trên cùng phiên. Mỗi workspace có dữ liệu riêng và được dọn khi phiên kết thúc.
+- Backend dùng `{{databaseUrl}}` cho PostgreSQL hoặc `{{databasePath}}` cho SQLite. App gọi backend từ server qua `{{backend}}`, hoặc từ trình duyệt qua đường dẫn `{{backendPath}}` nếu app hỗ trợ URL tương đối. Với repo chỉ có frontend, Runbox ưu tiên mock đã có trong repo rồi mới dùng mock HTTP cho phần còn thiếu.
