@@ -31,6 +31,7 @@ public static class Hosting
         s.AddPrqDataProtection(c);
         s.AddShared(c).AddAi(c).AddUsage(c).AddCosts(c).AddAccess(c).AddProjects(c).AddExecution(c).AddReview(c).AddFixes(c);
         s.AddHostedService<ArtifactJanitor>();
+        s.AddHostedService<DataRepairs>();
         if (c.GetValue("Worker:Enabled", true)) s.AddHostedService<JobWorker>();
         s.AddHealthChecks();
     }
