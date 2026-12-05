@@ -195,8 +195,9 @@ public sealed class JobWorker(IServiceScopeFactory scopes, IConfiguration config
         var slowParallel = config.GetValue("Worker:SlowParallelism", 2);
         var slow = new List<Task>();
         // While the queue is idle the worker sleeps until the next due job (at most IdlePollSeconds) instead of polling,
-        // so a serverless database (e.g. Neon) can scale to zero. Jobs enqueued in this process wake it immediately.
-        var idle = TimeSpan.FromSeconds(config.GetValue("Worker:IdlePollSeconds", 60));
+        // so a serverless database (e.g. Neon) can scale to zero (it suspends after 5 idle minutes). Jobs enqueued in this
+        // process wake it immediately; scheduled jobs and expiring leases are waited for exactly.
+        var idle = TimeSpan.FromSeconds(config.GetValue("Worker:IdlePollSeconds", 900));
         var minWait = TimeSpan.FromSeconds(2);
         var running = new List<Task>();
         while (!stop.IsCancellationRequested)

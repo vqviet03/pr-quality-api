@@ -105,7 +105,10 @@ public sealed class Notifier
     private readonly Lock _gate = new();
     private readonly Dictionary<string, List<TaskCompletionSource>> _waiters = new();
 
-    public Task WaitAsync(string topic, TimeSpan timeout, CancellationToken ct)
+    public Task WaitAsync(string topic, TimeSpan timeout, CancellationToken ct) => Task.WhenAny(Next(topic), Task.Delay(timeout, ct));
+
+    /// <summary>Completes on the next publish of the topic. Take it before reading, so nothing published meanwhile is missed.</summary>
+    public Task Next(string topic)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_gate)
@@ -113,7 +116,7 @@ public sealed class Notifier
             if (!_waiters.TryGetValue(topic, out var list)) _waiters[topic] = list = new();
             list.Add(tcs);
         }
-        return Task.WhenAny(tcs.Task, Task.Delay(timeout, ct));
+        return tcs.Task;
     }
 
     public void Publish(string topic)

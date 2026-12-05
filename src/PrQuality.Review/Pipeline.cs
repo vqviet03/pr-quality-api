@@ -996,7 +996,8 @@ public sealed class ReviewRunRecovery(IServiceScopeFactory scopes, IClock clock,
         {
             try { await RepairAsync(stop); }
             catch (Exception ex) when (!stop.IsCancellationRequested) { log.LogWarning(ex, "Review run recovery failed"); }
-            try { await Task.Delay(TimeSpan.FromMinutes(5), stop); } catch (OperationCanceledException) { return; }
+            // A failed review job marks its run itself; this is a backstop, kept rare so the database can sleep.
+            try { await Task.Delay(TimeSpan.FromMinutes(60), stop); } catch (OperationCanceledException) { return; }
         }
     }
 
