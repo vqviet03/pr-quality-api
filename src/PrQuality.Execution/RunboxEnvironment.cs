@@ -950,10 +950,12 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             return text;
         }
         var output = new AppOutput();
+        // What people see in the terminal is masked like what the agent reads.
         Task Output(string source, string stream, string line)
         {
-            output.Add(source, Redact(line));
-            return onOutput(source, stream, line);
+            var text = Redact(line);
+            output.Add(source, text);
+            return onOutput(source, stream, text);
         }
         var commands = await runner.IsolatedAsync(ws, ct);
         (RuntimeConfig Config, BootResult Boot)? started = null;
@@ -1000,7 +1002,8 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
             // People see one plain line; the attempts, the commands the agent ran and its findings are in the agent trace and the
             // environment history, which managers read.
             await onEvent("env.diagnosing", new { message = "Tôi đang kiểm tra môi trường chạy thử.", step = last.Step });
-            var tools = new RunboxWorkspaceTools(runner, booter, ws, rc, ForBoot, commands, Redact, output, files, repo.Id);
+            var tools = new RunboxWorkspaceTools(runner, booter, ws, rc, ForBoot, commands, Redact, output, files, repo.Id, onEvent, onOutput);
+            await onEvent("agent.start", new { message = "Agent môi trường bắt đầu kiểm tra lỗi khởi động.", step = last.Step, error = Redact(last.Message) });
             try
             {
                 var visibleFailure = trial is null ? last with { LogTail = Redact(last.LogTail) } : last with { LogTail = "" };
@@ -1026,6 +1029,7 @@ public sealed class RunboxEnvRunner(IRunner runner, RunboxBooter booter, RunboxE
                 catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "Could not restore files in {Ws} after the agent's commands", ws); }
             }
             started = tools.Started;
+            await onEvent("agent.done", new { kind = diagnosis.Kind, summary = Redact(diagnosis.Summary ?? ""), explanation = Redact(diagnosis.Explanation ?? "") });
             if (trial is not null && diagnosis.Kind == "environment" &&
                 diagnosis.MissingVariables?.Where(RunboxTrial.ValidName).Distinct().ToList() is { Count: > 0 } requested)
             {

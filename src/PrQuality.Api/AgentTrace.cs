@@ -59,7 +59,7 @@ public static class AgentTraceEndpoints
             // A run stopped by the runner itself (Error, Interrupted) is a system failure: people other than managers see one line and
             // the code, not the runner's log. A scenario that failed (Failed) is about the app, so it stays readable for everyone.
             var system = !full && r.Status is "Error" or "Interrupted";
-            var logs = await db.Logs.AsNoTracking().Where(l => l.RunId == r.Id && (l.Source == "system" || l.Level == "error" || l.Level == "warn"))
+            var logs = await db.Logs.AsNoTracking().Where(l => l.RunId == r.Id && l.Scenario != "agent" && (l.Source == "system" || l.Level == "error" || l.Level == "warn"))
                 .OrderByDescending(l => l.Id).Take(30).ToListAsync();
             var steps = new List<object>();
             var seq = 0;

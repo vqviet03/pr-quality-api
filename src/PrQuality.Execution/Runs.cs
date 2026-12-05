@@ -506,7 +506,10 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             {
                 // Same start as Runbox: mocks, cached dependency install, build, start, readiness from the repository's environment profile.
                 var boot = await envRunner.RunAsync(repo, ws, rc, files, null,
-                    (type, payload) => Log(run.Id, "system", "info", type, EventText(payload), CancellationToken.None),
+                    // The agent's own steps keep their fields for the terminal; other events are one line for people.
+                    (type, payload) => type.StartsWith("agent.", StringComparison.Ordinal)
+                        ? Log(run.Id, "agent", "info", type, Json.Serialize(payload), CancellationToken.None)
+                        : Log(run.Id, "system", "info", type, EventText(payload), CancellationToken.None),
                     (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None),
                     maxRepairs: await advisor.MaxRetriesAsync(ct), ct, sessionDraft: true, trial: trial, allowSharedSecrets: false);
                 if (!boot.Ok && boot.Diagnosis?.MissingVariables is { Count: > 0 } missing)
