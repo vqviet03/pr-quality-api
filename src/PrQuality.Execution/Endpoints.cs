@@ -135,7 +135,8 @@ public static class ExecutionEndpoints
             if (!string.IsNullOrEmpty(source)) q = q.Where(l => l.Source == source);
             if (!string.IsNullOrEmpty(level)) q = q.Where(l => l.Level == level);
             var lines = await q.OrderBy(l => l.Id).Take(2000).ToListAsync();
-            var counts = await db.Logs.AsNoTracking().Where(l => l.RunId == id).GroupBy(l => new { l.Source, l.Level }).Select(g => new { g.Key.Source, g.Key.Level, n = g.Count() }).ToListAsync();
+            // A follow-up read (after=) wants only the new lines; the totals are for the first read.
+            var counts = after is > 0 ? null : await db.Logs.AsNoTracking().Where(l => l.RunId == id).GroupBy(l => new { l.Source, l.Level }).Select(g => new { g.Key.Source, g.Key.Level, n = g.Count() }).ToListAsync();
             return Ok(new { versionLabel = r.VersionLabel, lines, counts });
         });
 
@@ -462,8 +463,14 @@ public static class ExecutionEndpoints
             var ct = http.RequestAborted;
             await http.Response.WriteAsync("retry: 2000\n\n", ct);
             var idle = Stopwatch.StartNew();
+            // Events are appended in this process, which signals the topic: the database is read when something was
+            // appended, and otherwise only once a minute as a safety net, so an open tab does not keep it awake.
+            var read = Stopwatch.StartNew();
+            var signal = notifier.Next($"runbox:{id}");
             while (!ct.IsCancellationRequested)
             {
+                if (signal.IsCompleted) signal = notifier.Next($"runbox:{id}");
+                read.Restart();
                 var batch = await db.Events.AsNoTracking().Where(e => e.SessionId == id && e.Seq > last).OrderBy(e => e.Seq).Take(500).ToListAsync(ct);
                 foreach (var e in batch)
                 {
@@ -472,8 +479,14 @@ public static class ExecutionEndpoints
                 }
                 if (batch.Count > 0) { await http.Response.Body.FlushAsync(ct); idle.Restart(); }
                 if (batch.Any(e => e.Type == "session.ended")) break;
-                if (idle.Elapsed > TimeSpan.FromSeconds(15)) { await http.Response.WriteAsync(": ping\n\n", ct); await http.Response.Body.FlushAsync(ct); idle.Restart(); }
-                await notifier.WaitAsync($"runbox:{id}", TimeSpan.FromSeconds(5), ct).ContinueWith(_ => { });
+                while (!ct.IsCancellationRequested && !signal.IsCompleted && read.Elapsed < TimeSpan.FromSeconds(60))
+                {
+                    await Task.WhenAny(signal, Task.Delay(TimeSpan.FromSeconds(15), ct)).ContinueWith(_ => { });
+                    if (!signal.IsCompleted && idle.Elapsed >= TimeSpan.FromSeconds(15) && !ct.IsCancellationRequested)
+                    {
+                        await http.Response.WriteAsync(": ping\n\n", ct); await http.Response.Body.FlushAsync(ct); idle.Restart();
+                    }
+                }
             }
         });
 
