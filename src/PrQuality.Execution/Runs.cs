@@ -35,6 +35,64 @@ public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, s
     [System.Text.Json.Serialization.JsonIgnore]
     public bool CredentialRejected { get; init; }
     public VisualEvidence? Visual { get; init; }
+    /// <summary>What the page showed and asked the network for: the evidence the environment agent reads when a page did not render.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public PageEvidence? Page { get; init; }
+}
+
+/// <summary>One request of the page and how it ended: answered by the app, by a mock, no mock for it, blocked (outside the sandbox) or failed.</summary>
+public sealed record NetworkEntry(string Method, string Url, string? Type, int? Status, string Outcome, string? Mock = null, string? Error = null)
+{
+    public bool Bad => Outcome is "no_mock" or "blocked" or "failed" || Status >= 400;
+    public override string ToString() => $"{Method} {Url} → {(Status?.ToString() ?? "no answer")} ({Outcome}{(Mock is null ? "" : " " + Mock)}{(Error is null ? "" : ": " + Error)})";
+}
+
+/// <summary>
+/// What a browser scenario saw: the route, why the page was not ready (if it was not), errors on the page, its requests, the visible
+/// text and a screenshot. A page that never got ready, threw errors or got no data points at the environment first (mocks, the API
+/// address, a missing service), which the environment agent checks before anyone blames the code.
+/// </summary>
+public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureError, List<string> Errors, List<NetworkEntry> Network, string? Title, string? Text, int Elements)
+{
+    public byte[]? Screenshot { get; init; }
+
+    public bool NotReady => CaptureError is not null;
+
+    /// <summary>Signs that the environment, not the code, kept the page from working.</summary>
+    public bool Suspect => NotReady || Network.Any(n => n.Outcome is "no_mock" or "blocked" || (n.Outcome == "failed" && n.Type is "fetch" or "xhr")) ||
+        (Errors.Count > 0 && (Text?.Length ?? 0) < 40);
+
+    /// <summary>Same symptoms: used to see whether a change made any progress.</summary>
+    public string Signature => string.Join("|", new[] { CaptureError ?? "" }.Concat(Network.Where(n => n.Bad).Select(n => $"{n.Method} {n.Url} {n.Outcome} {n.Status}").Distinct().OrderBy(x => x))
+        .Concat(Errors.Take(3)));
+
+    public string Describe(int maxText = 1200)
+    {
+        var b = new StringBuilder($"Route {Route} at {Viewport[0]}×{Viewport[1]}. ");
+        b.Append(CaptureError is null ? "The page became ready." : $"The page was not ready: {CaptureError}").Append('\n');
+        b.Append($"Title: {Title ?? "(none)"} · {Elements} elements.\nVisible text: {(string.IsNullOrWhiteSpace(Text) ? "(none: the page is blank)" : Text.Length > maxText ? Text[..maxText] + "…" : Text)}\n");
+        if (Errors.Count > 0) b.Append("Page errors:\n").Append(string.Join('\n', Errors.Take(15).Select(e => "- " + (e.Length > 400 ? e[..400] + "…" : e)))).Append('\n');
+        var bad = Network.Where(n => n.Bad).ToList();
+        b.Append($"Requests: {Network.Count}, problems: {bad.Count}.\n");
+        foreach (var n in bad.Take(25)) b.Append("- ").Append(n).Append('\n');
+        foreach (var n in Network.Where(n => !n.Bad).Take(15)) b.Append("  ok ").Append(n).Append('\n');
+        return b.ToString();
+    }
+
+    public static PageEvidence From(System.Text.Json.JsonElement result, string route, int[] viewport, byte[]? screenshot)
+    {
+        string? Str(System.Text.Json.JsonElement e, string name) => e.ValueKind == System.Text.Json.JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+        var errors = result.TryGetProperty("console", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.Array
+            ? c.EnumerateArray().Where(x => Str(x, "type") == "error").Select(x => Str(x, "text") ?? "").Where(x => x.Length > 0).Distinct().Take(30).ToList() : [];
+        foreach (var step in result.TryGetProperty("steps", out var st) && st.ValueKind == System.Text.Json.JsonValueKind.Array ? st.EnumerateArray() : Enumerable.Empty<System.Text.Json.JsonElement>())
+            if (Str(step, "status") == "error" && Str(step, "error") is { Length: > 0 } stepError) errors.Insert(0, stepError);
+        var network = result.TryGetProperty("network", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.Array
+            ? n.EnumerateArray().Select(x => new NetworkEntry(Str(x, "method") ?? "GET", Str(x, "url") ?? "", Str(x, "type"),
+                x.TryGetProperty("status", out var s) && s.TryGetInt32(out var code) ? code : null, Str(x, "outcome") ?? "app", Str(x, "mock"), Str(x, "error"))).ToList() : [];
+        var page = result.TryGetProperty("page", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Object ? p : default;
+        return new PageEvidence(Str(result, "capturedRoute") ?? route, viewport, Str(result, "captureError"), errors, network, Str(page, "title"), Str(page, "text"),
+            page.ValueKind == System.Text.Json.JsonValueKind.Object && page.TryGetProperty("elements", out var el) && el.TryGetInt32(out var count) ? count : 0) { Screenshot = screenshot };
+    }
 }
 
 /// <summary>Implemented by Review: maps run results to criteria, evidence and findings.</summary>
@@ -155,6 +213,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
         string status;
         var credentialRejected = false;
         VisualEvidence? visual = null;
+        PageEvidence? page = null;
         try
         {
             switch (s.Kind)
@@ -195,6 +254,13 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     route = captureRoute;
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
+                    if (!privateRuntime) page = PageEvidence.From(result, route, viewport, browse.Screenshot);
+                    // A page that never showed its content proves nothing: the scenario cannot pass on it, whatever its steps said.
+                    if (status == "passed" && capture is not null && page?.CaptureError is { } notShown)
+                    {
+                        status = "error";
+                        steps.Add(new StepResult("Trang hiển thị nội dung", "error", $"Trang không hiển thị được nội dung nên không dùng làm bằng chứng: {notShown}"));
+                    }
                     var n = 0;
                     foreach (var step in result.GetProperty("steps").EnumerateArray())
                     {
@@ -284,7 +350,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
             steps.Add(new StepResult("runner", "error", error));
             await onLog("system", "error", $"{s.Name}: {error}");
         }
-        return new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags) { CredentialRejected = credentialRejected, Visual = visual };
+        return new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags) { CredentialRejected = credentialRejected, Visual = visual, Page = page };
     }
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
@@ -360,6 +426,16 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
     RetryAdvisor advisor, IEnumerable<IRunAttentionListener> attention) : IJobHandler
 {
     public string Kind => "run.verify";
+
+    /// <summary>How many times the agent may repair the environment for one scenario's page.</summary>
+    public const int MaxPageRepairs = 2;
+    public const int MaxPageRepairsPerRun = 4;
+
+    private static string PublicMocks(RuntimeConfig rc) => Json.Serialize(rc.Mocks.Select(m => new
+    {
+        m.Id, m.Name, m.Method, m.Path, m.Description, m.Body,
+        scenarios = m.Scenarios.Select(s => new { s.Name, s.Status, s.Body }),
+    }));
 
     public async Task<JobOutcome> HandleAsync(JobContext ctx)
     {
@@ -497,6 +573,11 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     if (trial.Missing().Count > 0) return await WaitForInputsAsync(run, ctx, cp, trial);
                 }
             }
+            // The agent's own steps keep their fields for the terminal; other events are one line for people.
+            Task OnEvent(string type, object payload) => type.StartsWith("agent.", StringComparison.Ordinal)
+                ? Log(run.Id, "agent", "info", type, Json.Serialize(payload), CancellationToken.None)
+                : Log(run.Id, "system", "info", type, EventText(payload), CancellationToken.None);
+            Task OnOutput(string src, string stream, string line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None);
             ws = $"run-{run.Id:N}";
             await runner.PrepareAsync(ws, files, rc, ct, waitForVm: false);
             await Log(run.Id, "system", "info", "", $"Workspace sẵn sàng tại commit {run.HeadSha[..Math.Min(7, run.HeadSha.Length)]} · phiên bản {run.VersionLabel}", ct);
@@ -505,12 +586,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             if (needsApp)
             {
                 // Same start as Runbox: mocks, cached dependency install, build, start, readiness from the repository's environment profile.
-                var boot = await envRunner.RunAsync(repo, ws, rc, files, null,
-                    // The agent's own steps keep their fields for the terminal; other events are one line for people.
-                    (type, payload) => type.StartsWith("agent.", StringComparison.Ordinal)
-                        ? Log(run.Id, "agent", "info", type, Json.Serialize(payload), CancellationToken.None)
-                        : Log(run.Id, "system", "info", type, EventText(payload), CancellationToken.None),
-                    (src, stream, line) => Log(run.Id, stream, stream == "stderr" ? "warn" : "info", src, line, CancellationToken.None),
+                var boot = await envRunner.RunAsync(repo, ws, rc, files, null, OnEvent, OnOutput,
                     maxRepairs: await advisor.MaxRetriesAsync(ct), ct, sessionDraft: true, trial: trial, allowSharedSecrets: false);
                 if (!boot.Ok && boot.Diagnosis?.MissingVariables is { Count: > 0 } missing)
                 {
@@ -542,12 +618,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 rc = boot.Config;
             }
             if (needsApp) cp.PreparedProfile = rc;
-            if (!privateRun)
-                run.PublicMocksJson = Json.Serialize(rc.Mocks.Select(m => new
-                {
-                    m.Id, m.Name, m.Method, m.Path, m.Description, m.Body,
-                    scenarios = m.Scenarios.Select(s => new { s.Name, s.Status, s.Body }),
-                }));
+            if (!privateRun) run.PublicMocksJson = PublicMocks(rc);
             await db.SaveChangesAsync(ct);
             var profileHash = Hashing.Sha256Hex(Json.Serialize(rc.With(c => c.ResolvedSecrets = [])));
             if (privateRun && cp.Done.Count > 0)
@@ -560,6 +631,9 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 throw new InvalidOperationException("Môi trường đã thay đổi kể từ lần chạy trước.");
             cp.ProfileHash = profileHash;
             run.EffectiveProfileHash = profileHash;
+            // Symptoms the agent could not fix are not handed to it again in this run; the agent is called a few times per run at most.
+            var hopeless = new HashSet<string>();
+            var pageRepairs = 0;
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {
                 ct.ThrowIfCancellationRequested();
@@ -567,9 +641,58 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 // A generated test may ask for other mock data: switch the mock scenarios (re-read per request) while it runs.
                 var scenario = generated.FirstOrDefault(g => g.Id == s.Id);
                 var mocks = scenario?.Mocks;
-                if (mocks is { Count: > 0 } && rc.Mocks.Count > 0)
-                    await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct);
-                var r = await exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}");
+                Task UseScenarioMocks() => mocks is { Count: > 0 } && rc.Mocks.Count > 0
+                    ? runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct)
+                    : Task.CompletedTask;
+                await UseScenarioMocks();
+                Task<ScenarioResult> Execute() => exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}");
+                var r = await Execute();
+                // The page did not work and the signs point at the environment (not ready, requests without data, a crash on an empty page):
+                // the agent looks at it like a person would, changes mocks or the profile, and the scenario runs again. A change stays only
+                // when the page got better; one that a scenario then passes with is remembered for the repository.
+                for (var repair = 0; repair < MaxPageRepairs && pageRepairs < MaxPageRepairsPerRun && needsApp && !privateRun && r.Status != "passed" &&
+                    r.Page is { Suspect: true } seen && !hopeless.Contains(seen.Signature); repair++)
+                {
+                    pageRepairs++;
+                    await Log(run.Id, "system", "info", "env.page", $"Trang {seen.Route} của kịch bản {s.Name} chưa hiển thị đúng. Agent đang kiểm tra môi trường.", ct);
+                    var before = rc;
+                    var fix = await envRunner.RepairPageAsync(repo, ws, rc, files, seen, s.Name, OnEvent, OnOutput, ct);
+                    if (!fix.Changed)
+                    {
+                        hopeless.Add(seen.Signature);
+                        if (fix.Diagnosis.Kind == "code")
+                            await Log(run.Id, "system", "warn", "env.code_error", $"Lỗi nằm ở code của dự án: {fix.Diagnosis.Summary}", ct);
+                        break;
+                    }
+                    rc = fix.Config;
+                    await UseScenarioMocks();
+                    var again = await Execute();
+                    var better = again.Status == "passed" || again.Page is { } now && now.Signature != seen.Signature && (!now.NotReady || seen.NotReady)
+                        && now.Network.Count(n => n.Bad) <= seen.Network.Count(n => n.Bad);
+                    if (!better)
+                    {
+                        // Same symptoms (or worse): the change was not the cause. Put the environment back as it was.
+                        hopeless.Add(seen.Signature);
+                        rc = before;
+                        if (fix.Restarted) await envRunner.StartAsync(repo, ws, rc, OnOutput, ct);
+                        await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
+                        await UseScenarioMocks();
+                        await Log(run.Id, "system", "warn", "env.page", "Thay đổi của agent không làm trang tốt hơn nên môi trường được trả lại như trước.", ct);
+                        break;
+                    }
+                    r = again;
+                    cp.PreparedProfile = rc;
+                    profileHash = Hashing.Sha256Hex(Json.Serialize(rc.With(c => c.ResolvedSecrets = [])));
+                    cp.ProfileHash = profileHash;
+                    run.EffectiveProfileHash = profileHash;
+                    run.PublicMocksJson = PublicMocks(rc);
+                    await Log(run.Id, "system", "info", "env.page", $"Agent đã sửa môi trường: {fix.Diagnosis.Summary}", ct);
+                    if (r.Page is null or { NotReady: false })
+                    {
+                        try { await envRunner.RememberAsync(repo, rc, fix.Diagnosis.Summary ?? "Agent sửa môi trường theo trang", ct); }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "Run {Id}: could not remember the repaired profile", run.Id); }
+                    }
+                }
                 if (r.CredentialRejected && trial?.AuthInputs is { Count: > 0 } stale)
                 {
                     await personalInputs.InvalidateAsync(personalScope, trial, stale, ct);

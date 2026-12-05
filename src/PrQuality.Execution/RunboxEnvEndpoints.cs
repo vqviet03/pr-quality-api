@@ -22,6 +22,7 @@ public sealed class RunboxEnvFixture : IFixtureResponder
     {
         EnvSetupContext c => Json.Serialize(Setup(c)),
         EnvDoctorContext c => Json.Serialize(Doctor(c)),
+        EnvPageContext c => Json.Serialize(Page(c, r)),
         EnvGuideContext c => Json.Serialize(new { targets = Guide(c) }),
         FailureFacts c => Json.Serialize(Advise(c)),
         _ => "{}",
@@ -60,6 +61,41 @@ public sealed class RunboxEnvFixture : IFixtureResponder
                 },
             };
         return new { supported = false, reason = "Không tìm thấy cách khởi động dự án bằng Node.js." };
+    }
+
+    /// <summary>
+    /// Works like the agent at the machine: opens the page, reads the client code that calls each request the page made and gives
+    /// the mock the fields that code reads (lists it maps over), then opens the page again to check.
+    /// </summary>
+    private static object Page(EnvPageContext c, ModelRequest r)
+    {
+        if (r.OnTool is null) return new { kind = "unknown", summary = "Không có công cụ để kiểm tra trang" };
+        string Call(string name, object input) => r.OnTool(name, JsonSerializer.SerializeToElement(input, Json.Options), CancellationToken.None).GetAwaiter().GetResult();
+        Call("browse", new { route = c.Page.Route });
+        var fixes = new List<object>();
+        foreach (var n in c.Page.Network.Where(n => n.Type is "fetch" or "xhr" && n.Outcome is "mock" or "no_mock").DistinctBy(n => n.Url))
+        {
+            var path = Uri.TryCreate(n.Url, UriKind.Absolute, out var u) ? u.AbsolutePath : n.Url;
+            var reads = c.Files.Values.Where(v => v.Contains(path, StringComparison.Ordinal))
+                .SelectMany(v => Regex.Matches(v, @"\b[a-z]\w*\.(\w+)\.map\(").Select(m => m.Groups[1].Value)).Distinct().ToList();
+            if (reads.Count == 0) continue;
+            var id = c.Profile.Mocks.FirstOrDefault(m => m.Path == path)?.Id ?? path.Trim('/').Replace('/', '-');
+            fixes.Add(new
+            {
+                id, name = $"Dữ liệu {path}", target = "app-api", method = n.Method, path, status = 200,
+                body = JsonSerializer.Serialize(reads.ToDictionary(x => x, _ => new[] { new { id = 1, name = "Mục mẫu" } })),
+                description = $"Trang đọc {string.Join(", ", reads)} từ {path} và gọi map trên đó.",
+            });
+        }
+        if (fixes.Count == 0)
+            return new { kind = "unknown", summary = "Không thấy dấu hiệu môi trường làm trang lỗi", explanation = c.Page.CaptureError ?? "Các request của trang đều có dữ liệu." };
+        Call("set_mocks", new { mocks = fixes, reason = "Trang lỗi khi đọc dữ liệu: " + string.Join("; ", c.Page.Errors.Take(2)) });
+        var after = Call("browse", new { route = c.Page.Route });
+        return new
+        {
+            kind = "environment", summary = "Mock trả dữ liệu sai dạng so với code của trang",
+            explanation = $"Trang báo lỗi {c.Page.Errors.FirstOrDefault()}; code gọi map trên trường của dữ liệu trả về. Đã sửa mock, mở lại trang: {(after.Contains("The page became ready") ? "đã hiện nội dung" : "vẫn chưa hiện")}.",
+        };
     }
 
     private static object Doctor(EnvDoctorContext c)

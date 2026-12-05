@@ -178,6 +178,8 @@ public sealed record ModelRequest(AgentRole Role, string Model, string System, s
     public int MaxToolCalls { get; init; }
     /// <summary>Images sent with the user message (e.g. screenshots to judge); only for roles that may receive screenshots.</summary>
     public IReadOnlyList<ModelImage> Images { get; init; } = [];
+    /// <summary>Images the last tool call produced (e.g. a screenshot of the page it opened), sent with its result; taken once.</summary>
+    public Func<IReadOnlyList<ModelImage>>? TakeToolImages { get; init; }
     /// <summary>JSON Schema the answer must follow (structured outputs), from <see cref="AiSchema"/>; null for free text.</summary>
     public System.Text.Json.Nodes.JsonObject? OutputSchema { get; init; }
 }
@@ -203,7 +205,7 @@ public sealed record AgentTool(string Name, string Description, IReadOnlyDiction
 public sealed record AgentCallOptions(string? CachedPrefix = null, IReadOnlyList<AgentTool>? Tools = null,
     Func<string, System.Text.Json.JsonElement, CancellationToken, Task<string>>? OnTool = null, int MaxToolCalls = 0, IReadOnlyList<ModelImage>? Images = null,
     System.Text.Json.Nodes.JsonObject? OutputSchema = null, string? Activity = null,
-    IReadOnlyDictionary<string, IReadOnlyCollection<string>>? Enums = null);
+    IReadOnlyDictionary<string, IReadOnlyCollection<string>>? Enums = null, Func<IReadOnlyList<ModelImage>>? TakeToolImages = null);
 public sealed record ModelResponse(string Text, long InputTokens, long OutputTokens, long CacheWriteTokens = 0, long CacheReadTokens = 0)
 {
     public int ToolCalls { get; init; }
@@ -325,7 +327,15 @@ public sealed class AnthropicModelProvider(ISecretStore secrets, IConfiguration 
                         string result;
                         try { result = await r.OnTool!(use.Name, System.Text.Json.JsonSerializer.SerializeToElement(use.Input), ct); }
                         catch (Exception ex) when (ex is not OperationCanceledException) { result = $"Error: {ex.Message}"; }
-                        results.Add(new ToolResultBlockParam { ToolUseID = use.ID, Content = result });
+                        var images = r.TakeToolImages?.Invoke() ?? [];
+                        if (images.Count == 0) results.Add(new ToolResultBlockParam { ToolUseID = use.ID, Content = result });
+                        else
+                        {
+                            // The tool's text, then each image it produced (a screenshot the agent looks at itself).
+                            var parts = new List<Block> { new TextBlockParam { Text = result } };
+                            foreach (var img in images) parts.Add(new ImageBlockParam { Source = new Base64ImageSource { Data = Convert.ToBase64String(img.Data), MediaType = img.MediaType } });
+                            results.Add(new ToolResultBlockParam { ToolUseID = use.ID, Content = parts });
+                        }
                     }
                 }
                 messages.Add(new AssistantMessageParam { Content = assistant });
@@ -525,6 +535,7 @@ public sealed class AgentRunner(AiDbContext db, IEnumerable<IModelProvider> prov
                     CachedPrefix = options?.CachedPrefix, Tools = options?.Tools ?? [],
                     // Screenshots go only to a provider approved to receive them; the others judge from the text alone.
                     Images = Json.Deserialize(cfg.DataClassesJson, Array.Empty<string>()).Contains(DataClass.Screenshots) ? options?.Images ?? [] : [],
+                    TakeToolImages = Json.Deserialize(cfg.DataClassesJson, Array.Empty<string>()).Contains(DataClass.Screenshots) ? options?.TakeToolImages : null,
                     // Persist the tool name before it runs. Arguments and results can contain source, credentials or private data.
                     OnTool = options?.OnTool is { } onTool ? async (name, input, toolCt) =>
                     {
