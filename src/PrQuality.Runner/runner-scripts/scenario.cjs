@@ -28,6 +28,21 @@ async function main() {
   const navigationMs = Math.min(120_000, Math.max(5_000, cfg.evidence?.navigationTimeoutMs || 60_000));
   const dataMs = Math.min(120_000, Math.max(5_000, cfg.evidence?.dataTimeoutMs || 45_000));
   const pending = new Set();
+  // What the page asked the network for and what came back: the evidence for "the page got no data" (a request with no mock,
+  // one to a host the sandbox does not reach, an error status). Paths only, never query values or bodies.
+  const network = [];
+  const answered = new WeakSet(); // requests a mock (or the no-mock reply) answered: their response is not the app's
+  const note = (entry) => { if (network.length < 200) network.push(entry); };
+  page.on('response', (response) => {
+    const request = response.request();
+    if (answered.has(request) || !['fetch', 'xhr', 'document'].includes(request.resourceType())) return;
+    const url = new URL(request.url());
+    if (url.origin === base) note({ method: request.method(), url: url.origin + url.pathname, type: request.resourceType(), status: response.status(), outcome: 'app' });
+  });
+  page.on('requestfailed', (request) => {
+    const url = new URL(request.url());
+    if (url.origin === base) note({ method: request.method(), url: url.origin + url.pathname, type: request.resourceType(), status: null, outcome: 'failed', error: request.failure()?.errorText || null });
+  });
   let lastActivity = Date.now();
   page.on('request', (request) => {
     if (['fetch', 'xhr', 'stylesheet', 'font'].includes(request.resourceType())) {
@@ -123,14 +138,22 @@ async function main() {
           const scenario = (mock.scenarios || []).find((scenario) => scenario.name === mock.active);
           const body = scenario?.body ?? mock.body ?? '';
           const status = scenario?.status ?? mock.status ?? 200;
+          answered.add(request);
+          note({ method, url: url.origin + url.pathname, type: request.resourceType(), status, outcome: 'mock', mock: mock.id, scenario: scenario?.name || null });
           if (mock.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(mock.delayMs, 3000)));
           return route.fulfill({ status, headers: { ...(mock.headers || {}), ...cors },
             contentType: /^\s*[\[{]/.test(body) ? 'application/json' : 'text/plain', body });
         }
-        if (url.origin === cfg.mockOrigin)
+        if (url.origin === cfg.mockOrigin) {
+          answered.add(request);
+          note({ method, url: url.origin + url.pathname, type: request.resourceType(), status: 404, outcome: 'no_mock' });
           return route.fulfill({ status: 404, headers: cors, json: { error: 'no_mock', path: url.pathname } });
+        }
       }
-      return url.origin === base ? route.continue() : route.abort();
+      if (url.origin === base) return route.continue();
+      // Outside the app and its mocks: not reachable from the sandbox.
+      note({ method: request.method(), url: url.origin + url.pathname, type: request.resourceType(), status: null, outcome: 'blocked' });
+      return route.abort();
     });
     await context.routeWebSocket('**/*', (socket) => {
       const url = new URL(socket.url());
@@ -262,8 +285,13 @@ async function main() {
   let trace = null;
   if (tracing) { trace = path.join(cfg.outDir, 'trace.zip'); await context.tracing.stop({ path: trace }).catch(() => { trace = null; }); }
   const pageRoute = firstRoute || routeNow();
+  // What a person would see now: the title and the visible text (the start of it), to tell a blank or error page from a real one.
+  let pageInfo = null;
+  try {
+    pageInfo = await page.evaluate(() => ({ title: document.title, text: (document.body?.innerText || '').trim().slice(0, 2000), elements: document.querySelectorAll('body *').length }));
+  } catch { /* the page is gone */ }
   await browser.close();
   forwarder.close();
-  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: consoleLines, captureError, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute }));
+  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: consoleLines, captureError, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
 }
 main().catch((e) => { console.log('PRQ_RESULT ' + JSON.stringify({ status: 'error', steps: [{ name: 'runner', status: 'error', error: String(e) }], console: [] })); });
