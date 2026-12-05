@@ -30,3 +30,25 @@ public sealed class MockNormalizeTests
         Assert.Equal("/v1/me", served.Path);
     }
 }
+
+/// <summary>What the browser reports, read back: a blocked or failed request has no status.</summary>
+public sealed class PageEvidenceTests
+{
+    [Fact]
+    public void Requests_without_a_status_are_read_as_problems_not_as_an_error()
+    {
+        var result = JsonDocument.Parse("""
+            {"status":"passed","steps":[],"console":[],"captureError":null,"capturedRoute":"/projects",
+             "network":[{"method":"GET","url":"http://127.0.0.1:1/v1/me","type":"fetch","status":200,"outcome":"mock","mock":"me"},
+                        {"method":"GET","url":"https://api.github.com/user","type":"fetch","status":null,"outcome":"blocked"},
+                        {"method":"POST","url":"http://127.0.0.1:1/v1/x","type":"xhr","status":null,"outcome":"failed","error":"net::ERR_ABORTED"}],
+             "page":{"title":"PRQ","text":"Dự án","elements":null}}
+            """).RootElement;
+        var page = PageEvidence.From(result, "/projects", [1280, 800], null);
+        Assert.Equal(3, page.Network.Count);
+        Assert.Null(page.Network[1].Status);
+        Assert.Equal(2, page.Network.Count(n => n.Bad));
+        Assert.Equal(0, page.Elements);
+        Assert.Contains("blocked", page.Describe());
+    }
+}

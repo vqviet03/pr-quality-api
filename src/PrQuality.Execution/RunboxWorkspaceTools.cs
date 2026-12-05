@@ -221,7 +221,7 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
         var route = Str(input, "route") ?? "/";
         if (!route.StartsWith('/') || route.StartsWith("//") || route.Contains('\\')) return "Error: route must start with a single /.";
         var viewport = input.TryGetProperty("viewport", out var vp) && vp.ValueKind == JsonValueKind.Array && vp.GetArrayLength() == 2
-            && vp[0].TryGetInt32(out var w) && vp[1].TryGetInt32(out var h) ? new[] { Math.Clamp(w, 320, 1920), Math.Clamp(h, 480, 1400) } : new[] { 1280, 800 };
+            && vp[0].ValueKind == JsonValueKind.Number && vp[1].ValueKind == JsonValueKind.Number && vp[0].TryGetInt32(out var w) && vp[1].TryGetInt32(out var h) ? new[] { Math.Clamp(w, 320, 1920), Math.Clamp(h, 480, 1400) } : new[] { 1280, 800 };
         JsonElement? steps = null;
         if (input.TryGetProperty("steps", out var st) && st.ValueKind == JsonValueKind.Array)
         {
@@ -293,7 +293,7 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
 
     private static string Tail(string text) => text.Length > MaxText ? "…" + text[^MaxText..] : text;
     private static string? Str(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
-    private static int? Int(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.TryGetInt32(out var i) ? i : null;
+    private static int? Int(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
 }
 
 /// <summary>The latest output lines of a workspace's install, build and app, for the environment agent.</summary>
