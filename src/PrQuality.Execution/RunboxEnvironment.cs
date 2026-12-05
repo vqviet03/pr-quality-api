@@ -765,8 +765,9 @@ public static partial class RunboxProfiles
             if (new[] { "resolvedSecrets", "secretEnv", "browserRoles", "runnerKind" }.Contains(key, StringComparer.OrdinalIgnoreCase)) continue;
             if (key == "mocks" && v is JsonArray add && current["mocks"] is JsonArray existing)
             {
-                foreach (var m in add.OfType<JsonObject>())
+                foreach (var raw in add.OfType<JsonObject>())
                 {
+                    var m = NormalizeMock(raw);
                     var id = m["id"]?.ToString();
                     var old = existing.OfType<JsonObject>().FirstOrDefault(x => x["id"]?.ToString() == id);
                     if (old is not null) existing.Remove(old);
@@ -782,6 +783,60 @@ public static partial class RunboxProfiles
             current[key] = v?.DeepClone();
         }
         return Validate(JsonSerializer.Deserialize<RuntimeConfig>(current.ToJsonString(), Json.Options) ?? rc);
+    }
+
+    /// <summary>
+    /// A mock as a model writes it, made to fit MockDef: empty fields dropped (the defaults apply), headers given as a list of
+    /// {name, value} turned into a map, a body given as JSON turned into its text, numbers given as text read as numbers.
+    /// </summary>
+    public static JsonObject NormalizeMock(JsonObject raw)
+    {
+        static JsonObject Clean(JsonObject o)
+        {
+            var c = new JsonObject();
+            foreach (var (k, v) in o)
+            {
+                if (v is null) continue;
+                var key = k.Length > 0 ? char.ToLowerInvariant(k[0]) + k[1..] : k;
+                switch (key)
+                {
+                    case "headers" when v is JsonArray list:
+                        var map = new JsonObject();
+                        foreach (var h in list.OfType<JsonObject>())
+                            if (h["name"]?.ToString() is { Length: > 0 } name) map[name] = h["value"]?.ToString() ?? "";
+                        c[key] = map;
+                        break;
+                    case "headers" when v is JsonObject obj:
+                        var flat = new JsonObject();
+                        foreach (var (hk, hv) in obj) if (hv is not null) flat[hk] = hv.ToString();
+                        c[key] = flat;
+                        break;
+                    case "body" when v is JsonObject or JsonArray:
+                        c[key] = v.ToJsonString();
+                        break;
+                    case "body":
+                        c[key] = v.GetValueKind() == System.Text.Json.JsonValueKind.String ? v.GetValue<string>() : v.ToJsonString();
+                        break;
+                    case "status" or "delayMs":
+                        if (v.GetValueKind() == System.Text.Json.JsonValueKind.Number) c[key] = v.DeepClone();
+                        else if (int.TryParse(v.ToString(), out var n)) c[key] = n;
+                        break;
+                    case "usedBy" when v is JsonValue single:
+                        c[key] = new JsonArray(single.ToString());
+                        break;
+                    case "scenarios" when v is JsonArray list:
+                        c[key] = new JsonArray(list.OfType<JsonObject>().Select(x => (JsonNode?)Clean(x)).ToArray());
+                        break;
+                    case "scenarios":
+                        break;
+                    default:
+                        c[key] = v.DeepClone();
+                        break;
+                }
+            }
+            return c;
+        }
+        return Clean(raw);
     }
 
     public static RuntimeConfig FromJson(JsonObject? profile, RuntimeConfig fallback) =>
