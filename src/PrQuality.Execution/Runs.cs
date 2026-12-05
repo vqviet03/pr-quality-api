@@ -202,6 +202,21 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
     private static List<StepResult> ParseSteps(System.Text.Json.JsonElement result) =>
         result.TryGetProperty("steps", out var list) ? list.EnumerateArray().Select(Step).ToList() : [];
 
+    internal static IEnumerable<(string Level, string Text)> BrowserLogLines(System.Text.Json.JsonElement result)
+    {
+        var groups = result.GetProperty("console").EnumerateArray().GroupBy(entry => (
+            Type: entry.GetProperty("type").GetString(), Text: entry.GetProperty("text").GetString() ?? "",
+            Path: entry.TryGetProperty("path", out var path) ? path.GetString() : null));
+        foreach (var group in groups)
+        {
+            var (type, text, path) = group.Key;
+            var level = type switch { "error" => "error", "warning" => "warn", "debug" => "debug", _ => System.Text.RegularExpressions.Regex.IsMatch(text, @"\bdebug\b|\[DEBUG\]", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? "debug" : "info" };
+            // Older runners return one event per occurrence and do not send a count or resource path.
+            var count = group.Sum(entry => entry.TryGetProperty("count", out var n) && n.TryGetInt64(out var times) && times > 0 ? times : 1);
+            yield return (level, $"{(count > 1 ? $"[Lặp {count} lần] " : "")}{(path is null ? "" : $"{path} · ")}{text}");
+        }
+    }
+
     public async Task<ScenarioResult> ExecuteAsync(string ws, CheckScenario s, RuntimeConfig rc, Guid orgId, Guid repoId, Guid? runId, Guid? sessionId,
         string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null)
     {
@@ -274,13 +289,8 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         var parsed = Step(step);
                         steps.Add(privateRuntime ? parsed with { Error = parsed.Error is null ? null : "Bước kiểm thử không đạt.", Frame = frame } : parsed with { Frame = frame });
                     }
-                    foreach (var c in privateRuntime ? [] : result.GetProperty("console").EnumerateArray().ToList())
-                    {
-                        var type = c.GetProperty("type").GetString();
-                        var text = c.GetProperty("text").GetString() ?? "";
-                        var level = type switch { "error" => "error", "warning" => "warn", "debug" => "debug", _ => System.Text.RegularExpressions.Regex.IsMatch(text, @"\bdebug\b|\[DEBUG\]", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? "debug" : "info" };
-                        await onLog("browser", level, text);
-                    }
+                    if (!privateRuntime)
+                        foreach (var (level, text) in BrowserLogLines(result)) await onLog("browser", level, text);
                     var label = $"{route} · {viewport[0]}×{viewport[1]}";
                     if (inspection is not null)
                     {

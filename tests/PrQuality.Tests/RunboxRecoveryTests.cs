@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using PrQuality.Execution;
@@ -8,6 +9,20 @@ namespace PrQuality.Tests;
 
 public sealed class RunboxRecoveryTests
 {
+    [Fact]
+    public void Browser_logs_count_repeats_without_combining_distinct_resources()
+    {
+        using var result = JsonDocument.Parse("""
+            {"console":[
+              {"type":"error","text":"404"},{"type":"error","text":"404"},
+              {"type":"error","text":"404","path":"/v1/a","count":2166},
+              {"type":"error","text":"404","path":"/v1/b","count":1}
+            ]}
+            """);
+        Assert.Equal(new[] { ("error", "[Lặp 2 lần] 404"), ("error", "[Lặp 2166 lần] /v1/a · 404"), ("error", "/v1/b · 404") },
+            ScenarioExecutor.BrowserLogLines(result.RootElement));
+    }
+
     [Fact]
     public void Preview_keeps_root_assets_and_relative_navigation_inside_the_grant()
     {
