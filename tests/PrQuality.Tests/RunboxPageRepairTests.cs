@@ -21,7 +21,7 @@ public sealed class RunboxPageRepairTests(ConfiguredRunnerFactory factory) : ICl
             if (req.url === '/health') { res.end('ready'); return; }
             if (req.url.startsWith('/api/')) { res.writeHead(503).end(); return; }
             res.setHeader('content-type', 'text/html');
-            res.end('<div id="shell"></div><script>fetch("/api/me").then(r=>r.json()).then(me=>{const el=document.createElement("div");el.id="output";el.textContent=me.orgs.map(o=>o.name).join(", ");document.querySelector("#shell").append(el)})</script>');
+            res.end('<div id="shell"></div><script>fetch("/api/me").then(r=>r.json()).then(me=>{const el=document.createElement("div");el.id="output";el.textContent=me.orgs.map(o=>o.name).join(", ");document.querySelector("#shell").append(el);fetch("https://avatars.example.com/u/1").catch(()=>{})})</script>');
         }).listen(process.env.PORT);
         """;
 
@@ -59,6 +59,37 @@ public sealed class RunboxPageRepairTests(ConfiguredRunnerFactory factory) : ICl
             var env = await owner.GetData($"/v1/repos/{repoId}/runbox-env");
             Assert.Contains(env.GetProperty("profile").GetProperty("mocks").EnumerateArray(), m => m.GetProperty("path").GetString() == "/api/me" && m.GetProperty("body").GetString()!.Contains("orgs"));
             Assert.Contains(env.GetProperty("history").EnumerateArray(), h => h.GetProperty("kind").GetString() == "repaired");
+        }
+        finally
+        {
+            commit.FilesJson = original;
+            await git.SaveChangesAsync();
+        }
+    }
+
+    [Fact]
+    public async Task A_repair_that_gets_the_page_past_its_stuck_screen_is_kept_even_if_the_scenario_still_fails()
+    {
+        var (owner, pr) = await Flows.Reviewed(factory);
+        using var scope = factory.Services.CreateScope();
+        var (git, commit) = await HeadAsync(scope, pr);
+        var original = commit.FilesJson;
+        var files = JsonSerializer.Deserialize<Dictionary<string, string>>(original)!;
+        files["server.js"] = App;
+        commit.FilesJson = JsonSerializer.Serialize(files);
+        await git.SaveChangesAsync();
+        try
+        {
+            // The scenario waits for an element this page never has: it fails either way, but the page got further after the repair.
+            var scenario = await ScenarioAsync(scope, new { route = "/", readySelector = "#not-on-this-page", dataTimeoutMs = 4000, steps = Array.Empty<object>() });
+            var opened = await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { scenario } })).Data();
+            var id = opened.GetProperty("id").GetString();
+            var done = await UntilAsync(owner, id, "Passed", "Error", "Failed");
+            var logs = (await owner.GetData($"/v1/runs/{id}/logs")).GetRawText();
+            Assert.Contains("agent.mocks", logs);
+            Assert.DoesNotContain("không làm trang tốt hơn", logs);
+            var me = Assert.Single(done.GetProperty("mocks").EnumerateArray(), m => m.GetProperty("path").GetString() == "/api/me");
+            Assert.Contains("orgs", me.GetProperty("body").GetString());
         }
         finally
         {

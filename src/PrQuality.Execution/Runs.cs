@@ -81,6 +81,9 @@ public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureE
 
     public static PageEvidence From(System.Text.Json.JsonElement result, string route, int[] viewport, byte[]? screenshot)
     {
+        // Fields the browser left empty (a blocked request has no status) are null, never an error.
+        int? Num(System.Text.Json.JsonElement e, string name) => e.ValueKind == System.Text.Json.JsonValueKind.Object && e.TryGetProperty(name, out var v) &&
+            v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetInt32(out var i) ? i : null;
         string? Str(System.Text.Json.JsonElement e, string name) => e.ValueKind == System.Text.Json.JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
         var errors = result.TryGetProperty("console", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.Array
             ? c.EnumerateArray().Where(x => Str(x, "type") == "error").Select(x => Str(x, "text") ?? "").Where(x => x.Length > 0).Distinct().Take(30).ToList() : [];
@@ -88,10 +91,10 @@ public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureE
             if (Str(step, "status") == "error" && Str(step, "error") is { Length: > 0 } stepError) errors.Insert(0, stepError);
         var network = result.TryGetProperty("network", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.Array
             ? n.EnumerateArray().Select(x => new NetworkEntry(Str(x, "method") ?? "GET", Str(x, "url") ?? "", Str(x, "type"),
-                x.TryGetProperty("status", out var s) && s.TryGetInt32(out var code) ? code : null, Str(x, "outcome") ?? "app", Str(x, "mock"), Str(x, "error"))).ToList() : [];
+                Num(x, "status"), Str(x, "outcome") ?? "app", Str(x, "mock"), Str(x, "error"))).ToList() : [];
         var page = result.TryGetProperty("page", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Object ? p : default;
         return new PageEvidence(Str(result, "capturedRoute") ?? route, viewport, Str(result, "captureError"), errors, network, Str(page, "title"), Str(page, "text"),
-            page.ValueKind == System.Text.Json.JsonValueKind.Object && page.TryGetProperty("elements", out var el) && el.TryGetInt32(out var count) ? count : 0) { Screenshot = screenshot };
+            Num(page, "elements") ?? 0) { Screenshot = screenshot };
     }
 }
 
@@ -675,10 +678,15 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                         break;
                     }
                     rc = fix.Config;
+                    // The mocks the agent ended with are what the scenario runs on (whatever it tried on the way).
+                    await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
                     await UseScenarioMocks();
                     var again = await Execute();
-                    var better = again.Status == "passed" || again.Page is { } now && now.Signature != seen.Signature && (!now.NotReady || seen.NotReady)
-                        && now.Network.Count(n => n.Bad) <= seen.Network.Count(n => n.Bad);
+                    // Better: it passed, the page now shows its content, or it got past the screen it was stuck on (other text, more of it).
+                    // More failing requests do not count against it: a page that gets further makes more calls.
+                    var better = again.Status == "passed" || again.Page is { } now &&
+                        ((seen.NotReady && !now.NotReady) ||
+                         (now.NotReady == seen.NotReady && now.Text != seen.Text && (now.Text?.Length ?? 0) > (seen.Text?.Length ?? 0)));
                     if (!better)
                     {
                         // Same symptoms (or worse): the change was not the cause. Put the environment back as it was.
