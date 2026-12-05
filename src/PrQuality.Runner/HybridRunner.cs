@@ -92,6 +92,7 @@ public sealed class HybridRunner : BackgroundService, IRunner
     }
 
     public string Id => cloud?.Id ?? "managed-vm";
+    public Task<bool> IsolatedAsync(string workspace, CancellationToken ct) => For(workspace).IsolatedAsync(workspace, ct);
     private RemoteRunner For(string ws) => slots.Holds(ws) || cloud is null ? vmRunner : cloud;
 
     public Task PrepareAsync(string ws, IReadOnlyDictionary<string, string> files, CancellationToken ct) =>

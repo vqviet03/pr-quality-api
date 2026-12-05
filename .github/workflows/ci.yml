@@ -112,7 +112,11 @@ jobs:
 
       - name: Runner VM isolates a workspace and runs its seeded PostgreSQL database
         run: |
-          id=$(docker run -d --user 0:0 --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+          # The VM's own AppArmor profile for the runner (from its startup script), loaded the same way.
+          sed -n "/^cat > \/etc\/apparmor.d\/prq-runner <<'APPARMOR'$/,/^APPARMOR$/p" deploy/runner-vm/startup.sh | sed '1d;$d' > "$RUNNER_TEMP/prq-runner.apparmor"
+          grep -q 'profile prq-runner' "$RUNNER_TEMP/prq-runner.apparmor"
+          sudo apparmor_parser -r -W "$RUNNER_TEMP/prq-runner.apparmor"
+          id=$(docker run -d --user 0:0 --cap-add SYS_ADMIN --cap-add NET_ADMIN --security-opt apparmor=prq-runner \
             -e Runner__Sandbox=linux -e Runner__Service__Token=ci-local-stack -p 127.0.0.1:18081:8080 prq-runner:ci)
           trap 'docker rm -f "$id" >/dev/null' EXIT
           ready=0
@@ -127,6 +131,8 @@ jobs:
           fi
           url=http://localhost:18081/runner/v1/workspaces/pg-smoke
           headers=(-H 'X-Runner-Token: ci-local-stack' -H 'Content-Type: application/json')
+          # Under that profile each workspace gets a /proc of its own, so agents may run commands there.
+          curl -fsS "${headers[@]}" http://localhost:18081/runner/v1/capabilities | jq -e '.agentCommands == true'
           curl -fsS "${headers[@]}" "$url" --data @- <<'JSON'
           {"files":{"seed.sql":"CREATE TABLE trial(name text); INSERT INTO trial VALUES ('mock-data');","app.js":"const {execFileSync}=require('child_process');require('http').createServer((_,r)=>r.end(execFileSync('psql',[process.env.DATABASE_URL,'-Atqc','select name from trial']))).listen(Number(process.env.PORT),'127.0.0.1');"}}
           JSON

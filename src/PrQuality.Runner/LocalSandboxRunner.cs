@@ -30,6 +30,20 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     };
     /// <summary>Isolation actually applied: <c>linux</c>, <c>linux-uid</c> or <c>none</c>.</summary>
     public string Isolation => Sandboxed && (Mode != "linux" || NetNsAvailable.Value) ? Mode : "none";
+    /// <summary>Agents may run their own commands only where other workspaces' processes are hidden too.</summary>
+    public bool Isolated => Isolation == "linux" && PrivateProcAvailable.Value;
+    public Task<bool> IsolatedAsync(string workspace, CancellationToken ct) => Task.FromResult(Isolated);
+    private static readonly Lazy<bool> PrivateProcAvailable = new(() =>
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo("unshare", ["-n", "-m", "--propagation", "private", "bash", "-c", PrivateProc]) { RedirectStandardError = true })!;
+            if (p.WaitForExit(5000)) return p.ExitCode == 0;
+            p.Kill(entireProcessTree: true);
+            return false;
+        }
+        catch { return false; }
+    });
     private bool Sandboxed => Mode is "linux" or "linux-uid" && OperatingSystem.IsLinux() && Environment.UserName == "root";
     private static readonly Lazy<bool> NetNsAvailable = new(() =>
     {
@@ -48,6 +62,9 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
     private readonly ConcurrentDictionary<string, DateTime> _touched = new();
 
     /// <summary>Each workspace gets its own unprivileged uid so sessions cannot read each other's files.</summary>
+    /// <summary>Mounts a /proc that lists only the calling user's processes (each workspace runs as its own user).</summary>
+    private const string PrivateProc = "{ mount -t proc -o hidepid=invisible proc /proc 2>/dev/null || mount -t proc -o hidepid=2 proc /proc; }";
+
     private static int UidFor(string id) => 200_000 + (int)(BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(id)), 0) % 50_000);
 
     /// <summary>
@@ -257,6 +274,7 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
         if (tcp) psi.Environment["HOST"] = "127.0.0.1";
         psi.Environment["PRQ_RUNBOX"] = "1";
         psi.Environment["PRQ_MOCK_URL"] = $"http://127.0.0.1:{MockPort(id)}";
+        psi.Environment["PRQ_APP_SOCKET"] = SocketPath(dir); // the app, from any command: curl --unix-socket "$PRQ_APP_SOCKET" http://localhost/
         if (rc.WorkDir is { Length: > 0 } wd && !startApp)
             command = $"cd -- '{Workspaces.SafeRelative(wd).Replace("'", "")}' && {command}";
         if (Sandboxed)
@@ -268,7 +286,13 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             psi.FileName = isolateNet ? "unshare" : "setpriv";
             // A new network namespace starts with loopback down: bring it up (as root, before dropping privileges) so
             // TCP apps and the mock server can use 127.0.0.1 inside the sandbox. Nothing outside is reachable.
-            if (isolateNet) foreach (var a in new[] { "-n", "bash", "-c", "ip link set lo up && exec \"$@\"", "_" }) psi.ArgumentList.Add(a);
+            // Its own mount namespace too, with a /proc that shows only this workspace's processes (hidepid): a command never sees
+            // what other workspaces run, their arguments or their files.
+            // Where the host does not allow it (e.g. a container under Docker's default AppArmor profile), commands run as before
+            // and agents get no commands of their own (Isolated is false).
+            if (isolateNet) foreach (var a in (PrivateProcAvailable.Value
+                ? new[] { "-n", "-m", "--propagation", "private", "bash", "-c", "ip link set lo up && " + PrivateProc + " && exec \"$@\"", "_" }
+                : new[] { "-n", "bash", "-c", "ip link set lo up && exec \"$@\"", "_" })) psi.ArgumentList.Add(a);
             // No address-space limit: V8 and WebAssembly (fetch, esbuild, SWC) reserve far more virtual memory than they use.
             // Memory is bounded by the container; CPU time by the limit below (generous for installs and hour-long dev servers).
             var cpu = startApp ? Math.Max(rc.CpuSeconds, 7200) : Math.Max(rc.CpuSeconds, rc.CommandTimeoutSeconds * 2);
@@ -390,7 +414,8 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             AllowAutoRedirect = false,
             UseProxy = false, // all traffic for this client goes to the workspace's Unix socket
         };
-        return new HttpClient(handler) { BaseAddress = new Uri("http://app.runbox/"), Timeout = TimeSpan.FromSeconds(20) };
+        // The app is asked for as localhost, the name every dev server accepts (Vite answers 403 to an unknown host name).
+        return new HttpClient(handler) { BaseAddress = new Uri("http://localhost/"), Timeout = TimeSpan.FromSeconds(20) };
     }
 
     public async Task<bool> WaitReadyAsync(string id, string path, TimeSpan timeout, CancellationToken ct)

@@ -154,6 +154,11 @@ public interface IRunner
     Task SaveCacheAsync(string workspace, string key, string[] paths, CancellationToken ct);
     /// <summary>Removes every workspace (after the API restarts it no longer owns any).</summary>
     Task ResetAsync(CancellationToken ct);
+    /// <summary>
+    /// True when commands in <paramref name="workspace"/> run apart from every other workspace (own network, own user, other
+    /// workspaces' processes hidden): only then may an agent run commands of its own there. Off unless a runner says so.
+    /// </summary>
+    Task<bool> IsolatedAsync(string workspace, CancellationToken ct) => Task.FromResult(false);
 }
 
 public static partial class Workspaces

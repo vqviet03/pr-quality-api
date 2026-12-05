@@ -106,8 +106,10 @@ public sealed class RunboxEnvTests(ApiFactory f) : IClassFixture<ApiFactory>
         var (id, beat) = await OpenAsync(owner, prId);
         await Http.Eventually(() => owner.GetData($"/v1/runbox/{id}"), s => s.GetProperty("session").GetProperty("status").GetString() == "Ready", 120);
         var events = await Events(owner, id);
+        // The session shows one plain line: no attempt count, no patch or log (managers read those in the history and the agent trace).
         var repaired = JsonDocument.Parse(events.First(e => e.GetProperty("type").GetString() == "env.repaired").GetProperty("payload").GetString()!).RootElement;
-        Assert.Equal("node server.js", repaired.GetProperty("patch").GetProperty("startCommand").GetString());
+        Assert.False(repaired.TryGetProperty("patch", out _));
+        Assert.DoesNotContain("lần", repaired.GetProperty("message").GetString());
 
         var env = await owner.GetData($"/v1/repos/{repoId}/runbox-env");
         Assert.Equal("node server.js", env.GetProperty("profile").GetProperty("startCommand").GetString());
