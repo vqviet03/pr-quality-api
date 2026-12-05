@@ -24,7 +24,7 @@ public static class ReviewEndpoints
     /// What the next full scan of the default branch would read: source files in scope, those changed since they were last read
     /// (only these go to the model), and a rough token count for them (about 10 tokens a line).
     /// </summary>
-    private static async Task<object> EstimateAsync(Projects.Repository repo, ProjectsDbContext projects, ReviewDbContext db, ScanOptions options)
+    private static async Task<object> EstimateAsync(Projects.Repository repo, ProjectsDbContext projects, ReviewDbContext db, ScanOptions options, bool costs)
     {
         var paths = options.Paths ?? [];
         var files = (await projects.CodeFiles.AsNoTracking().Where(f => f.RepoId == repo.Id).ToListAsync())
@@ -32,7 +32,7 @@ public static class ReviewEndpoints
         var scope = $"{options.Branch ?? repo.DefaultBranch}|{string.Join(",", options.Focus!.Order())}";
         var read = await db.ScanFiles.AsNoTracking().Where(x => x.RepoId == repo.Id).ToDictionaryAsync(x => x.Path, x => (x.ContentHash, x.ScopeKey));
         var changed = files.Where(f => !(read.TryGetValue(f.Path, out var r) && r.ScopeKey == scope && r.ContentHash == f.BlobSha && f.BlobSha.Length > 0)).ToList();
-        return new { files = files.Count, changedFiles = changed.Count, approxTokens = changed.Sum(f => (long)Math.Max(f.Lines, 1) * 10) };
+        return new { files = files.Count, changedFiles = changed.Count, approxTokens = costs ? changed.Sum(f => (long)Math.Max(f.Lines, 1) * 10) : (long?)null };
     }
     private static readonly string[] SeverityOrder = ["critical", "high", "medium", "low", "info"];
 
@@ -228,6 +228,7 @@ public static class ReviewEndpoints
         g.MapGet("/repos/{id:guid}/scan", async (Guid id, RepoAuthorizer auth, ProjectsDbContext projects, ReviewDbContext db, IClock clock, IConfiguration config, PrQuality.Access.AccessPolicy policy) =>
         {
             var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
+            var costs = await policy.HasAsync(PrQuality.Access.Permissions.CostsView);
             var a = await auth.RequireAsync(id, RepoAction.Read);
             var scan = await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.RepoId == id && p.Kind == "repo_scan");
             var runs = scan is null ? [] : await db.Runs.AsNoTracking().Where(r => r.PrId == scan.Id).OrderByDescending(r => r.CreatedAt).Take(10).ToListAsync();
@@ -237,12 +238,12 @@ public static class ReviewEndpoints
             {
                 scanId = scan?.Id, canScan = a.Actions().Contains(RepoActions.Configure),
                 settings = new { schedule = a.Repo.ScanSchedule, hour = a.Repo.ScanHour, weekday = a.Repo.ScanWeekday, timeZone = a.Repo.ScanTimeZone },
-                options = ScanOptions.For(a.Repo, null), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
+                options = ScanOptions.For(a.Repo, null).ForViewer(costs), defaultBranch = a.Repo.DefaultBranch, focusAreas = ScanOptions.FocusAreas, depths = ScanOptions.Depths,
                 nextRunAt = RepoScan.NextRun(a.Repo, clock.UtcNow),
-                runs = runs.Select(r => new { r.Id, r.Status, StatusDetail = PublicDetail(r, full), systemError = r.Status == "Failed", errorCode = r.Status == "Failed" ? SystemErrors.Code(r.Id) : null, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, VerificationDetail = PublicVerification(r, full), r.VerificationRunId, r.Verifying,
+                runs = runs.Select(r => new { r.Id, r.Status, StatusDetail = PublicDetail(r, full, costs), systemError = r.Status == "Failed", errorCode = r.Status == "Failed" ? SystemErrors.Code(r.Id) : null, r.HeadSha, r.Actor, r.Summary, r.CreatedAt, r.CompletedAt, r.FilesTotal, r.FilesRead, r.FilesUnchanged, VerificationDetail = PublicVerification(r, full), r.VerificationRunId, r.Verifying,
                     security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null) }),
-                estimate = await EstimateAsync(a.Repo, projects, db, ScanOptions.For(a.Repo, null)),
-                defaultMaxCostUsd = config.GetValue("RepoScan:MaxCostUsd", 1.0m),
+                estimate = await EstimateAsync(a.Repo, projects, db, ScanOptions.For(a.Repo, null), costs),
+                defaultMaxCostUsd = costs ? config.GetValue("RepoScan:MaxCostUsd", 1.0m) : (decimal?)null,
                 securityChecklist = SecurityChecklist.All.Select(c => new { c.Id, c.Name, c.Cwe }),
                 findings = SeverityOrder.ToDictionary(x => x, x => counts.GetValueOrDefault(x)),
             });
@@ -264,18 +265,21 @@ public static class ReviewEndpoints
             return Ok(new { nextRunAt = RepoScan.NextRun(repo, clock.UtcNow) });
         });
 
-        g.MapPost("/repos/{id:guid}/scan", async (Guid id, ScanRequest? req, RepoAuthorizer auth, ProjectsDbContext projects, JobQueue jobs, ICurrentUser user, IAuditSink audit) =>
+        g.MapPost("/repos/{id:guid}/scan", async (Guid id, ScanRequest? req, RepoAuthorizer auth, ProjectsDbContext projects, JobQueue jobs, ICurrentUser user, IAuditSink audit, PrQuality.Access.AccessPolicy policy) =>
         {
             var a = await auth.RequireAsync(id, RepoAction.Read);
             if (!a.Actions().Contains("configure")) throw AppException.Forbidden("action_denied", "Chỉ người có quyền admin trên repository mới quét dự án.");
+            var costs = await policy.HasAsync(PrQuality.Access.Permissions.CostsView);
             var options = ScanOptions.For(a.Repo, req?.Options);
+            // Only managers who see costs set the cost limit; anyone else scans with the one already saved (or the default).
+            if (!costs) options = options with { MaxCostUsd = ScanOptions.For(a.Repo, null).MaxCostUsd };
             if (options.Branch is { } b && await auth.HostFor(a.Server).GetBranchHeadAsync(a.Server, a.Ref, b, default) is null)
                 throw AppException.BadRequest("branch_not_found", $"Không có nhánh {b} trên Git.");
             if (req?.SaveAsDefault == true)
                 await projects.Repos.Where(r => r.Id == id).ExecuteUpdateAsync(u => u.SetProperty(r => r.ScanOptionsJson, Json.Serialize(options)));
             await RepoScan.QueueAsync(jobs, a.Repo, user.DisplayName, default, options);
             await audit.WriteAsync("repo.scan_requested", "repository", id.ToString(), new { options }, id);
-            return Results.Json(new { data = new { queued = true, options } }, statusCode: StatusCodes.Status202Accepted);
+            return Results.Json(new { data = new { queued = true, options = options.ForViewer(costs) } }, statusCode: StatusCodes.Status202Accepted);
         });
 
         g.MapGet("/pulls/{id:guid}/requirements", async (Guid id, Guid? runId, ProjectsDbContext projects, RepoAuthorizer auth, ReviewDbContext db, PrQuality.Access.AccessPolicy policy) =>
@@ -566,10 +570,17 @@ public static class ReviewEndpoints
     }
 
     /// <summary>A review that stopped on an error is the system's fault, never the repository's: users see a code, managers the detail.</summary>
-    public static string? PublicDetail(ReviewRun r, bool full) =>
-        full || r.StatusDetail is null ? r.StatusDetail
-        : r.Status == "Failed" ? null
-        : r.StatusDetail.StartsWith("AI tạm lỗi", StringComparison.Ordinal) ? "Hệ thống AI tạm lỗi, đang tự thử lại." : r.StatusDetail;
+    public static string? PublicDetail(ReviewRun r, bool full, bool costs = false)
+    {
+        var detail = full || r.StatusDetail is null ? r.StatusDetail
+            : r.Status == "Failed" ? null
+            : r.StatusDetail.StartsWith("AI tạm lỗi", StringComparison.Ordinal) ? "Hệ thống AI tạm lỗi, đang tự thử lại." : r.StatusDetail;
+        return costs || detail is null ? detail : WithoutCosts(detail);
+    }
+
+    /// <summary>Takes the amounts out of a message for people who do not see costs: the limit was reached, not how much.</summary>
+    public static string WithoutCosts(string text) =>
+        System.Text.RegularExpressions.Regex.Replace(text, @"giới hạn chi phí [\d.,]+ USD của lần quét \(đã dùng [\d.,]+ USD\)", "giới hạn cho phép của lần quét (liên hệ quản lý nếu cần đọc thêm)");
 
     /// <summary>A verification the runner could not finish is a system problem: others than managers see that and the run's code, not the runner's error.</summary>
     public static string? PublicVerification(ReviewRun r, bool full) =>
@@ -578,7 +589,7 @@ public static class ReviewEndpoints
 
     public static object RunDto(ReviewRun r, PullRequest pr, bool full = false) => new
     {
-        r.Id, r.Status, StatusDetail = PublicDetail(r, full), systemError = r.Status == "Failed", errorCode = r.Status == "Failed" ? SystemErrors.Code(r.Id) : null, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
+        r.Id, r.Status, StatusDetail = PublicDetail(r, full, full), systemError = r.Status == "Failed", errorCode = r.Status == "Failed" ? SystemErrors.Code(r.Id) : null, r.HeadSha, r.DescVersion, r.Trigger, r.Actor, r.CreatedAt, r.StartedAt, r.CompletedAt, r.Summary, r.PublishedUrl, r.PublishFellBack,
         r.VerificationRunId, VerificationDetail = PublicVerification(r, full), r.ReusedFromRunId, r.DiffFilesTotal, r.DiffFilesLoaded, stale = r.IsStale(pr), currentHeadSha = pr.HeadSha, currentDescVersion = pr.DescVersion,
         agentRuns = Json.Deserialize(r.AgentRunsJson, new List<Guid>()),
         security = r.SecurityJson is null ? null : Json.Deserialize<SecurityReport?>(r.SecurityJson, null),
