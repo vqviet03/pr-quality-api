@@ -133,7 +133,8 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return "Error: the call took too long."; }
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException or AppException or JsonException or ArgumentException)
         {
-            return redact("Error: " + ex.Message);
+            // Say which tool failed and that nothing changed, so a bad input is not mistaken for a broken page or browser.
+            return redact($"Error in {name}: {ex.Message}" + (name is "set_mocks" or "restart_app" ? " Nothing was changed." : ""));
         }
     }
 
