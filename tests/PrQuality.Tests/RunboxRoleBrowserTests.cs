@@ -33,6 +33,9 @@ public sealed class RunboxRoleBrowserTests
               } else if (req.url === '/missing') {
                 res.writeHead(404);
                 res.end();
+              } else if (req.url === '/console') {
+                res.setHeader('Content-Type', 'text/html');
+                res.end('<p>Console fixture</p><script>for (let i=0;i<2166;i++) console.error("Missing mock");console.error("Different problem");</script>');
               } else if (req.headers.cookie === 'role=manager') {
                 res.setHeader('Content-Type', 'text/html; charset=utf-8');
                 res.end('<span id="role">Manager</span><button id="export">Export</button>');
@@ -71,6 +74,13 @@ public sealed class RunboxRoleBrowserTests
             Assert.Equal("error", bad.Result.GetProperty("status").GetString());
             Assert.Null(bad.Screenshot);
             Assert.Null(bad.Trace);
+            var noConsole = JsonSerializer.SerializeToElement(new[] { new { action = "expectNoConsole", level = "error", pattern = "Missing mock" } });
+            var noisy = await runner.BrowseAsync(workspace, new BrowserRequest("/console", [800, 600], noConsole, false, Capture: false), default);
+            var output = noisy.Result.GetProperty("console").EnumerateArray().ToList();
+            Assert.Equal(2, output.Count);
+            Assert.Equal(2166, output.Single(line => line.GetProperty("text").GetString() == "Missing mock").GetProperty("count").GetInt32());
+            Assert.Equal("failed", noisy.Result.GetProperty("status").GetString());
+            Assert.Contains("Có 2166 dòng console", noisy.Result.GetProperty("steps")[1].GetProperty("error").GetString());
         }
         finally
         {

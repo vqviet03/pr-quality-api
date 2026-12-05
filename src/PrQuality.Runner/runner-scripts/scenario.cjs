@@ -19,10 +19,21 @@ async function main() {
   const browser = await chromium.launch();
   const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1, serviceWorkers: 'block' });
   const page = await context.newPage();
-  const consoleLines = [];
+  const consoleLines = new Map();
   const steps = [];
   let status = 'passed';
   const base = `http://127.0.0.1:${port}`;
+  const recordConsole = (type, text, address) => {
+    let path = null;
+    if (address && URL.canParse(address, base)) {
+      const url = new URL(address, base);
+      if (url.origin === base) path = url.pathname;
+    }
+    const key = JSON.stringify([type, text, path]);
+    const entry = consoleLines.get(key);
+    if (entry) entry.count++;
+    else consoleLines.set(key, { type, text, path, count: 1 });
+  };
   const budget = Date.now() + 210_000;
   const remaining = (ms) => Math.max(1, Math.min(ms, budget - Date.now()));
   const navigationMs = Math.min(120_000, Math.max(5_000, cfg.evidence?.navigationTimeoutMs || 60_000));
@@ -179,8 +190,8 @@ async function main() {
         throw new Error(`Không xác nhận được phiên đăng nhập của tài khoản thử nghiệm (${phase})`);
       }
     }
-    page.on('console', (m) => consoleLines.push({ type: m.type(), text: m.text() }));
-    page.on('pageerror', (e) => consoleLines.push({ type: 'error', text: String(e) }));
+    page.on('console', (m) => recordConsole(m.type(), m.text(), m.location().url));
+    page.on('pageerror', (e) => recordConsole('error', String(e), page.url()));
     await navigate(cfg.route || '/');
     if (cfg.role)
       await page.locator(cfg.role.verifySelector).filter({ hasText: cfg.role.verifyText }).first()
@@ -241,8 +252,9 @@ async function main() {
           if (problems.length) throw new Error(`${s.selector} ${problems.join(', ')}`);
         } else if (s.action === 'expectNoConsole') {
           const re = new RegExp(s.pattern || '.', 'i');
-          const hits = consoleLines.filter((l) => (!s.level || l.type === s.level) && re.test(l.text));
-          if (hits.length) throw new Error(`Có ${hits.length} dòng console${s.level ? ` mức ${s.level}` : ''}${s.pattern ? ` khớp /${s.pattern}/` : ''}: ${hits[0].text}`);
+          const hits = [...consoleLines.values()].filter((l) => (!s.level || l.type === s.level) && re.test(l.text));
+          const count = hits.reduce((sum, hit) => sum + hit.count, 0);
+          if (count) throw new Error(`Có ${count} dòng console${s.level ? ` mức ${s.level}` : ''}${s.pattern ? ` khớp /${s.pattern}/` : ''}: ${hits[0].text}`);
         } else if (s.action === 'wait') await page.waitForTimeout(Math.max(0, Math.min(3000, Number(s.ms) || 300)));
         else throw new Error('Unsupported browser action');
         steps.push({ name, status: 'passed', action: s.action, box, frame: await frame() });
@@ -292,6 +304,6 @@ async function main() {
   } catch { /* the page is gone */ }
   await browser.close();
   forwarder.close();
-  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: consoleLines, captureError, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
+  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
 }
 main().catch((e) => { console.log('PRQ_RESULT ' + JSON.stringify({ status: 'error', steps: [{ name: 'runner', status: 'error', error: String(e) }], console: [] })); });
