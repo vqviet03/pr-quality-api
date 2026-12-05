@@ -46,7 +46,7 @@ public static class AgentTraceEndpoints
     private static readonly string[] Kinds = ["review_run", "solution", "finding", "ask", "runbox", "runbox_env", "map", "run"];
 
     /// <summary>Verification runs of a review (or of a solution) as trace entries: start, boot problems, each scenario and its result, errors.</summary>
-    private static async Task<List<(Guid Id, DateTimeOffset At, object Data)>> RunnerTraceAsync(PrQuality.Execution.ExecutionDbContext db, RepoAuthorizer auth, ICurrentUser user, string kind, Guid id, List<Guid> related, bool full)
+    private static async Task<List<(Guid Id, DateTimeOffset At, object Data)>> RunnerTraceAsync(PrQuality.Execution.ExecutionDbContext db, RepoAuthorizer auth, ICurrentUser user, string kind, Guid id, List<Guid> related, bool full, bool costs)
     {
         var query = db.Runs.AsNoTracking().Where(r => r.OrgId == user.OrgId);
         query = kind switch { "review_run" => query.Where(r => r.PrivateOwnerId == null && r.ReviewRunId == id), "solution" => query.Where(r => r.PrivateOwnerId == null && (r.SolutionId == id || related.Contains(r.Id))), "run" => query.Where(r => r.Id == id), _ => query.Where(_ => false) };
@@ -84,8 +84,8 @@ public static class AgentTraceEndpoints
             list.Add((r.Id, r.CreatedAt, new
             {
                 r.Id, Role = "runner", ProviderName = "runner", Model = r.RunnerId ?? "", Status = system ? "SystemError" : r.Status, Error = system ? null : r.Error,
-                errorCode = r.Status is "Error" or "Interrupted" ? SystemErrors.Code(r.Id) : null, DurationMs = duration, r.CreatedAt, CostUsd = 0m, FallbackFrom = (string?)null,
-                tokens = new { input = 0, output = 0, cacheRead = 0, cacheWrite = 0 },
+                errorCode = r.Status is "Error" or "Interrupted" ? SystemErrors.Code(r.Id) : null, DurationMs = duration, r.CreatedAt, CostUsd = costs ? 0m : (decimal?)null, FallbackFrom = (string?)null,
+                tokens = costs ? new { input = 0, output = 0, cacheRead = 0, cacheWrite = 0 } : null,
                 progress = new { completed = results.Select(x => x.ScenarioId).Distinct().Count(), total = Json.Deserialize(r.ScenarioIdsJson, new List<Guid>()).Distinct().Count() }, steps,
             }));
         }
@@ -118,7 +118,9 @@ public static class AgentTraceEndpoints
                     .OrderByDescending(c => c.CreatedAt).Take(5).Select(c => c.BeforeRunId!.Value).ToListAsync();
             }
             var full = await policy.HasAsync(PrQuality.Access.Permissions.OpsHealth);
-            var runnerRuns = await RunnerTraceAsync(execution, auth, user, parts[0], subjectId, related, full);
+            // Money and token counts are for managers who see costs only.
+            var costs = await policy.HasAsync(PrQuality.Access.Permissions.CostsView);
+            var runnerRuns = await RunnerTraceAsync(execution, auth, user, parts[0], subjectId, related, full, costs);
             var subjects = runnerRuns.Select(r => $"run:{r.Id}").Append(subject).ToList();
             var runs = await ai.AgentRuns.AsNoTracking().Where(r => r.OrgId == user.OrgId && r.Subject != null && subjects.Contains(r.Subject))
                 .OrderByDescending(r => r.CreatedAt).Take(30).ToListAsync();
@@ -138,8 +140,8 @@ public static class AgentTraceEndpoints
                 return (r.CreatedAt, (object)new
                 {
                     r.Id, r.Role, r.ProviderName, r.Model, Status = !full && failed ? "SystemError" : r.Status, Error = full ? r.Error : null,
-                    errorCode = failed ? SystemErrors.Code(r.Id) : null, r.DurationMs, r.CreatedAt, r.CostUsd, FallbackFrom = full ? r.FallbackFrom : null,
-                    tokens = new { input = r.InputTokens, output = r.OutputTokens, cacheRead = r.CacheReadTokens, cacheWrite = r.CacheWriteTokens },
+                    errorCode = failed ? SystemErrors.Code(r.Id) : null, r.DurationMs, r.CreatedAt, CostUsd = costs ? r.CostUsd : (decimal?)null, FallbackFrom = full ? r.FallbackFrom : null,
+                    tokens = costs ? new { input = r.InputTokens, output = r.OutputTokens, cacheRead = r.CacheReadTokens, cacheWrite = r.CacheWriteTokens } : null,
                     steps = own.Where(s => full || s.Name != "invalid_output").Select(s => new
                     {
                         s.Seq, s.Kind, s.Name,

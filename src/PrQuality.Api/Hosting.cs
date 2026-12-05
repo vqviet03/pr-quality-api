@@ -69,6 +69,14 @@ public static class Hosting
                 _ => (500, "internal_error", "Đã có lỗi phía máy chủ.", (object?)null),
             };
             if (status >= 500 && ex is not AppException) app.Logger.LogError(ex, "Unhandled");
+            // The quota's amounts (limit, spent) are for managers who see costs; others learn that the limit was reached.
+            if (code == "quota_exceeded" && details is not null)
+            {
+                var policy = ctx.RequestServices.GetService<PrQuality.Access.AccessPolicy>();
+                var costs = false;
+                try { costs = policy is not null && await policy.HasAsync(PrQuality.Access.Permissions.CostsView); } catch { /* not signed in */ }
+                if (!costs) details = null;
+            }
             ctx.Response.StatusCode = status;
             await ctx.Response.WriteAsJsonAsync(new { error = new { code, message, details } });
         }));

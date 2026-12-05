@@ -382,6 +382,9 @@ public sealed record ScanOptions(string? Branch = null, string[]? Paths = null, 
         return new ScanOptions(branch, paths, focus.Length == 0 ? FocusAreas : focus, Depth == "quick" ? "quick" : "full", targets.Length == 0 ? ["code"] : targets, cap);
     }
 
+    /// <summary>The options as shown to a viewer: the cost limit only to those who see costs.</summary>
+    public ScanOptions ForViewer(bool costs) => costs ? this : this with { MaxCostUsd = null };
+
     public static ScanOptions For(Repository repo, ScanOptions? requested) => (requested ?? Json.Deserialize(repo.ScanOptionsJson, new ScanOptions())).Clean();
 }
 

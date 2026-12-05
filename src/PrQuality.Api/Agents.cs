@@ -72,7 +72,7 @@ public static class AgentEndpoints
                             outputContract = AgentContracts.For(role.Name),
                         },
                         skills = links.Where(l => l.Role == role.Name && skills.ContainsKey(l.SkillId)).Select(l => skills[l.SkillId]).Select(s => new { s.Id, s.Name, s.Kind, s.CurrentVersion, s.Mandatory }),
-                        usage = usage.TryGetValue(role.Name, out var u) ? new { u.calls, costUsd = u.cost } : null,
+                        usage = usage.TryGetValue(role.Name, out var u) ? new { u.calls, costUsd = mine.Contains(Permissions.CostsView) ? u.cost : (decimal?)null } : null,
                     };
                 }),
                 groups = groups.Select(g => new { g.Id, g.Name, g.Description, g.Sort }),
