@@ -120,7 +120,11 @@ wait_for_boot() {
   local out marker="release=$RELEASE attempt=$BOOT_ATTEMPT"
   for _ in $(seq 1 48); do
     out=$(instance get-serial-port-output "$NAME" --port 1 2>/dev/null || true)
-    if grep -Fq "prq-runner: ready $marker" <<<"$out"; then return 0; fi
+    if grep -Fq "prq-runner: ready $marker" <<<"$out"; then
+      # Say in the deploy log whether agents may run their own commands on this VM.
+      grep -oE "prq-runner: (agent-commands=[a-z]+|runner AppArmor profile not loaded[^[:cntrl:]]*)" <<<"$out" | sed 's/^/› /' | tail -2 >&2 || true
+      return 0
+    fi
     if grep -Fq "prq-runner: disk-full $marker" <<<"$out"; then return 2; fi
     if grep -Fq -e "prq-runner: isolation-failed $marker" -e "prq-runner: startup-failed $marker" <<<"$out"; then break; fi
     sleep 10
