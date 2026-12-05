@@ -188,6 +188,12 @@ for _ in $(seq 1 60); do
       for _ in 1 2; do
         if npm_output=$(probe_npm 2>&1); then
           log "npm registry download verified release=$RELEASE attempt=$BOOT_ATTEMPT"
+          # Whether agents may run commands of their own here (the runner hides other workspaces' processes): on or off.
+          if curl -fsS --max-time 5 -H "X-Runner-Token: $TOKEN" "http://$IP:8080/runner/v1/capabilities" 2>/dev/null | grep -q '"agentCommands":true'; then
+            log "agent-commands=on release=$RELEASE attempt=$BOOT_ATTEMPT"
+          else
+            log "agent-commands=off release=$RELEASE attempt=$BOOT_ATTEMPT"
+          fi
           log "ready release=$RELEASE attempt=$BOOT_ATTEMPT"
           exit 0
         fi
