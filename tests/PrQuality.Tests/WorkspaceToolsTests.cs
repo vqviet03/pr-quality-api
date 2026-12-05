@@ -68,13 +68,22 @@ public sealed class WorkspaceToolsTests
             Assert.DoesNotContain(closed.Definitions, d => d.Name == "run_command");
             Assert.StartsWith("Error", await closed.HandleAsync("run_command", In(new { command = "ls" }), default));
 
-            var tools = new RunboxWorkspaceTools(runner, booter, ws, rc, ForBoot, true, Redact, output, files, null);
+            var steps = new System.Collections.Concurrent.ConcurrentQueue<(string Type, string Payload)>();
+            var printed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var tools = new RunboxWorkspaceTools(runner, booter, ws, rc, ForBoot, true, Redact, output, files, null,
+                (type, payload) => { steps.Enqueue((type, JsonSerializer.Serialize(payload))); return Task.CompletedTask; },
+                (source, stream, line) => { printed.Enqueue($"{source}/{stream}: {line}"); return Task.CompletedTask; });
             Assert.Contains(tools.Definitions, d => d.Name == "run_command");
 
             // Commands see the app's settings, and what they print has the secret masked.
             var env = await tools.HandleAsync("run_command", In(new { command = "echo \"greeting=$GREETING\"" }), default);
             Assert.Contains("greeting=[ẩn]", env);
             Assert.DoesNotContain(secret, env);
+            // The terminal shows the command, its output as it comes and how it ended, masked too.
+            Assert.Contains(steps, x => x.Type == "agent.command" && x.Payload.Contains("GREETING"));
+            Assert.Contains(steps, x => x.Type == "agent.exit" && x.Payload.Contains("\"exitCode\":0"));
+            await Http.Eventually(() => Task.FromResult(printed.ToList()), p => p.Contains("agent/stdout: greeting=[ẩn]"), 5);
+            Assert.DoesNotContain(printed, l => l.Contains(secret));
             // A command that needs the package registry runs without the test secrets.
             Assert.Contains("greeting=\n", await tools.HandleAsync("run_command", In(new { command = "echo \"greeting=$GREETING\"", registry = true }), default));
 
@@ -83,6 +92,7 @@ public sealed class WorkspaceToolsTests
             Assert.StartsWith("HTTP 200", reply);
             Assert.Contains("hello [ẩn] GET /login?x=1", reply);
             Assert.Contains("listening", await tools.HandleAsync("app_output", In(new { }), default));
+            Assert.Contains(steps, x => x.Type == "agent.request" && x.Payload.Contains("\"status\":200"));
 
             // Files it changed to try an idea are put back before the next real start.
             await tools.HandleAsync("run_command", In(new { command = "echo '{\"a\":2}' > config.json" }), default);

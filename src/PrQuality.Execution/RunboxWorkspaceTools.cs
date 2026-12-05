@@ -15,10 +15,17 @@ namespace PrQuality.Execution;
 /// then runs without the test secrets), every result has the test secrets masked before it reaches the model or a log, and
 /// each command and start has a time limit.
 /// </summary>
+/// Everything it does is also shown as it happens in the run's terminal (<paramref name="emit"/> for steps, <paramref name="print"/>
+/// for output lines), masked the same way.
 public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, string ws, RuntimeConfig rc, Func<RuntimeConfig, RuntimeConfig> forBoot,
-    bool commands, Func<string, string> redact, AppOutput output, IReadOnlyDictionary<string, string> files, Guid? repositoryId)
+    bool commands, Func<string, string> redact, AppOutput output, IReadOnlyDictionary<string, string> files, Guid? repositoryId,
+    Func<string, object, Task>? emit = null, Func<string, string, string, Task>? print = null)
 {
     public const int MaxCalls = 30;
+    /// <summary>Output of one command shown in the terminal, at most (the end is cut, with a note).</summary>
+    public const int MaxShown = 20_000;
+    private int _seq;
+    private Task Emit(string type, object payload) => emit?.Invoke(type, payload) ?? Task.CompletedTask;
     private const int MaxText = 6000;
 
     /// <summary>The last profile a <c>restart_app</c> call brought up, with its start: reused instead of starting it again.</summary>
@@ -73,7 +80,7 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
             {
                 "run_command" when commands => await CommandAsync(input, ct),
                 "app_request" => await RequestAsync(input, ct),
-                "app_output" => output.Last(Math.Clamp(Int(input, "lines") ?? 120, 1, 300)),
+                "app_output" => await ReadOutputAsync(input),
                 "restart_app" => await RestartAsync(input, ct),
                 _ => $"Error: unknown tool {name}.",
             });
@@ -97,7 +104,20 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
             if (registry) c.ResolvedSecrets = [];
         });
         Changed = true;
-        var res = await runner.ExecAsync(ws, command, limits, null, ct);
+        var id = ++_seq;
+        await Emit("agent.command", new { id, command = redact(command), registry });
+        var shown = 0;
+        var cut = false;
+        void Line(string stream, string line)
+        {
+            if (print is null || cut) return;
+            var text = redact(line);
+            shown += text.Length + 1;
+            if (shown > MaxShown) { cut = true; text = "… (phần còn lại đã được cắt bớt)"; }
+            _ = print("agent", stream, text);
+        }
+        var res = await runner.ExecAsync(ws, command, limits, Line, ct);
+        await Emit("agent.exit", new { id, exitCode = res.ExitCode, ms = res.DurationMs, timedOut = res.TimedOut });
         return $"exit {res.ExitCode}{(res.TimedOut ? " (time limit reached)" : "")} · {res.DurationMs} ms\n" +
             (res.Stdout.Length > 0 ? "stdout:\n" + Tail(res.Stdout) + "\n" : "") + (res.Stderr.Length > 0 ? "stderr:\n" + Tail(res.Stderr) : "");
     }
@@ -119,7 +139,9 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
                 }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         using var res = await runner.SendToAppAsync(ws, request, timeout.Token);
+        await Emit("agent.request", new { method = method.Method, path = redact(path), status = (int)res.StatusCode, ms = sw.ElapsedMilliseconds });
         var text = method == HttpMethod.Head ? "" : await res.Content.ReadAsStringAsync(timeout.Token);
         var head = string.Join('\n', res.Headers.Concat(res.Content.Headers).Select(h => $"{h.Key}: {string.Join(", ", h.Value)}"));
         return $"HTTP {(int)res.StatusCode} {res.ReasonPhrase}\n{head}\n\n{(text.Length > 3000 ? text[..3000] + "…" : text)}";
@@ -130,12 +152,25 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
         if (!input.TryGetProperty("patch", out var p) || p.ValueKind != JsonValueKind.Object) return "Error: patch must be an object of profile fields.";
         var patch = JsonNode.Parse(p.GetRawText())!.AsObject();
         var next = RunboxProfiles.Apply(rc, patch);
+        await Emit("agent.restart", new { patch = JsonNode.Parse(redact(patch.ToJsonString())) });
         await RestoreAsync(ct);
-        var boot = await booter.BootAsync(ws, forBoot(next), (source, _, line) => { output.Add(source, redact(line)); return Task.CompletedTask; }, ct, repositoryId);
+        var boot = await booter.BootAsync(ws, forBoot(next), (source, stream, line) =>
+        {
+            var text = redact(line);
+            output.Add(source, text);
+            return print?.Invoke(source, stream, text) ?? Task.CompletedTask;
+        }, ct, repositoryId);
+        await Emit("agent.restart_result", new { ok = boot.Ok, step = boot.Step, message = redact(boot.Message) });
         if (boot.Ok) Started = (next, boot);
         return boot.Ok
             ? $"The app is ready ({boot.Message}). Answer with this patch to keep it."
             : $"Not ready: step {boot.Step}: {boot.Message}\n{Tail(boot.LogTail)}";
+    }
+
+    private async Task<string> ReadOutputAsync(JsonElement input)
+    {
+        await Emit("agent.note", new { message = "Agent đọc log của ứng dụng." });
+        return output.Last(Math.Clamp(Int(input, "lines") ?? 120, 1, 300));
     }
 
     /// <summary>Puts the repository's files back where a command changed them (files the start itself creates stay).</summary>
