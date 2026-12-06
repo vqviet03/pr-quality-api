@@ -142,6 +142,21 @@ public sealed class RetryAdvisor(AgentRunner agents, IRunnerVmSettings settings,
         ex is RunnerUnavailableException or HttpRequestException or WorkspaceGoneException or TransientAiException or RunnerBusyException
             or RunboxBootFailed { Infrastructure: true };
 
+    /// <summary>Only well-defined temporary failures are retried without a decision.</summary>
+    internal static int? AutomaticDelay(Exception error, int attempt, int maxRetries)
+    {
+        if (attempt < 1 || attempt > Math.Min(maxRetries, 2)) return null;
+        return error switch
+        {
+            WorkspaceGoneException => 5,
+            RunnerUnavailableException { Status: System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.BadGateway
+                or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout } => attempt * 15,
+            RunboxBootFailed { Infrastructure: true, Step: "install" } boot when
+                InfraFailure.Transient(0, boot.LogTail ?? "")?.StartsWith("Lỗi mạng", StringComparison.Ordinal) == true => attempt * 15,
+            _ => null
+        };
+    }
+
     /// <summary>A short, person-readable reason for a transient failure.</summary>
     public static string Reason(Exception ex) =>
         ex is RunnerUnavailableException { Status: System.Net.HttpStatusCode.TooManyRequests } ? "Runner đang quá tải" :

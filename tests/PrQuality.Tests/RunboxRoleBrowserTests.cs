@@ -67,6 +67,19 @@ public sealed class RunboxRoleBrowserTests
             Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "open" && step.TryGetProperty("frame", out _));
             Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "expectText" &&
                 step.TryGetProperty("box", out _) && step.TryGetProperty("frame", out _));
+            var targeted = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role,
+                Evidence: new("#export", ExpectedRoute: "/home", CaptureSelector: "#export")), default);
+            Assert.NotNull(targeted.Screenshot);
+            Assert.Null(targeted.LaterScreenshot);
+            Assert.Null(targeted.Trace);
+            Assert.All(targeted.Result.GetProperty("steps").EnumerateArray(), s => Assert.False(s.TryGetProperty("frame", out _)));
+
+            var wrongPage = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, false, role,
+                Evidence: new("#export", ExpectedRoute: "/elsewhere")), default);
+            Assert.Null(wrongPage.Screenshot);
+            Assert.Contains("/elsewhere", wrongPage.Result.GetProperty("captureError").GetString());
+            Assert.Contains(wrongPage.Result.GetProperty("page").GetProperty("controls").EnumerateArray(), c =>
+                c.GetProperty("id").GetString() == "export");
             var hidden = JsonSerializer.SerializeToElement(new[] { new { action = "expectHidden", selector = "#export" } });
             var redirected = await runner.BrowseAsync(workspace, new BrowserRequest("/restricted", [800, 600], hidden, false, role), default);
             Assert.Equal("error", redirected.Result.GetProperty("status").GetString());

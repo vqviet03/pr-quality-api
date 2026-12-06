@@ -47,7 +47,7 @@ public sealed record PlannerContext(List<(string Code, string Text, string Statu
 public sealed record PlanItem(string Code, List<Guid> ScenarioIds, string? Note);
 /// <summary>A test the planner wrote for a criterion no configured scenario covers.</summary>
 public sealed record GeneratedTest(string Code, string Name, string Kind, string? Route, int[]? Viewport, System.Text.Json.JsonElement? Steps, string? Method, string? Path,
-    System.Text.Json.JsonElement? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, Dictionary<string, string>? Mocks, string? Role = null, string? ReadySelector = null, string? VisualPurpose = null);
+    System.Text.Json.JsonElement? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, Dictionary<string, string>? Mocks, string? Role = null, string? ReadySelector = null, string? VisualPurpose = null, string? ExpectedRoute = null, string? CaptureSelector = null);
 public sealed record PlannerOutput(List<PlanItem> Plan)
 {
     public List<GeneratedTest> Generated { get; init; } = [];
@@ -206,7 +206,7 @@ public sealed class PlannerFixture : IFixtureResponder
                     System.Text.Json.JsonSerializer.SerializeToElement(new object[] { new { action = "expectNoConsole", name = "Không có log debug" } }), null, null, null, null, null, null, null, null));
             if (c.Pages)
                 foreach (var vp in new[] { new[] { 1280, 800 }, [390, 844] })
-                    generated.Add(new GeneratedTest(GeneratedTests.Page, $"Trang {c.DefaultRoute} · {vp[0]}px", "playwright", c.DefaultRoute, vp, null, null, null, null, null, null, null, null, null));
+                    generated.Add(new GeneratedTest(GeneratedTests.Page, $"Trang {c.DefaultRoute} · {vp[0]}px", "playwright", c.DefaultRoute, vp, null, null, null, null, null, null, null, null, null, ReadySelector: "main h1"));
         }
         return new PlannerOutput(plan) { Generated = generated };
     }

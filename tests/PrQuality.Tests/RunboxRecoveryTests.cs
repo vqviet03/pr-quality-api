@@ -10,6 +10,34 @@ namespace PrQuality.Tests;
 public sealed class RunboxRecoveryTests
 {
     [Fact]
+    public void Uses_the_workspace_lockfile_for_a_nested_frontend()
+    {
+        var rc = RunboxFallback.Detect(new Dictionary<string, string>
+        {
+            ["package.json"] = """{"workspaces":["apps/*"]}""",
+            ["package-lock.json"] = "{}",
+            ["apps/shell/package.json"] = """{"devDependencies":{"vite":"^6"}}""",
+        });
+        Assert.NotNull(rc);
+        Assert.Null(rc.WorkDir);
+        Assert.StartsWith("npm ci", rc.InstallCommand);
+        Assert.Equal(["package-lock.json"], rc.CacheKeyFiles);
+        Assert.StartsWith("cd -- 'apps/shell' &&", rc.StartCommand);
+    }
+
+    [Fact]
+    public void Automatically_retries_only_temporary_failures_within_budget()
+    {
+        var busy = new RunnerUnavailableException(HttpStatusCode.TooManyRequests, "Rate exceeded");
+        Assert.Equal(15, RetryAdvisor.AutomaticDelay(busy, 1, 4));
+        Assert.Equal(30, RetryAdvisor.AutomaticDelay(busy, 2, 4));
+        Assert.Null(RetryAdvisor.AutomaticDelay(busy, 3, 4));
+        Assert.Null(RetryAdvisor.AutomaticDelay(busy, 1, 0));
+        Assert.Equal(15, RetryAdvisor.AutomaticDelay(new RunboxBootFailed("install", true, "install", "EAI_AGAIN"), 1, 4));
+        Assert.Null(RetryAdvisor.AutomaticDelay(new RunboxBootFailed("install", true, "install", "ENOSPC"), 1, 4));
+    }
+
+    [Fact]
     public void Browser_logs_count_repeats_without_combining_distinct_resources()
     {
         using var result = JsonDocument.Parse("""

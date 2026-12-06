@@ -942,7 +942,7 @@ public static class GeneratedTests
                 {
                     route, viewport = t.Viewport is [var w, var h] && w is >= 240 and <= 2560 && h is >= 240 and <= 2560 ? t.Viewport : [1280, 800],
                     steps = Steps(t.Steps), role = rc.BrowserRoles.Count == 0 ? null : t.Role,
-                    readySelector = t.ReadySelector is { Length: > 0 and <= 240 } selector ? selector : null,
+                    readySelector = t.ReadySelector, expectedRoute = Route(t.ExpectedRoute), captureSelector = t.CaptureSelector,
                 }),
                 "http" when Methods.Contains((t.Method ?? "").ToUpperInvariant()) && Route(t.Path) is { } path => Json.Serialize(new
                 {
@@ -955,7 +955,8 @@ public static class GeneratedTests
                 }),
                 _ => null,
             };
-            if (config is null) continue;
+            if (config is null || list.Any(g => g.Code == t.Code && g.Kind == t.Kind && g.ConfigJson == config &&
+                g.VisualPurpose == t.VisualPurpose && Json.Serialize(g.Mocks ?? []) == Json.Serialize(mocks))) continue;
             var label = t.Kind == "playwright" && t.Role is { } role ? $"{name} · {role}" : name;
             list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks, t.VisualPurpose is { Length: > 0 } purpose ? purpose[..Math.Min(400, purpose.Length)] : null));
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Creates or updates the runner VM (standard VM, 4 vCPU, 16 GB, 40 GB disk). Run by the deploy workflow on every deploy; safe to re-run.
+# Creates or updates the runner VM (standard VM, 4 vCPU, 16 GB, 10 GB initial disk). Run by the deploy workflow on every deploy; safe to re-run.
 # Needs deploy/runner-vm/setup-gcp.sh to have been run once by a project owner.
 #
 #   PROJECT=... REGION=... IMAGE=<runner image> bash deploy/runner-vm/provision.sh [output-file]
@@ -9,17 +9,17 @@
 # Writes the API's settings (Runner__Vm__*) as KEY=value lines to the output file (default: stdout). The token stays there.
 #
 # Optional: ZONE (default: the API VM's zone), PRQ_RUNNER_VM (prq-runner-vm), PRQ_RUNNER_MACHINE (e2-standard-4),
-# PRQ_RUNNER_DISK_GB (40), PRQ_RUNNER_MAX_DISK_GB (80), PRQ_RUNNER_SPOT (false; true for a cheaper Spot VM Google may stop).
+# PRQ_RUNNER_DISK_GB (10), PRQ_RUNNER_MAX_DISK_GB (20), PRQ_RUNNER_SPOT (false; true for a cheaper Spot VM Google may stop).
 set -euo pipefail
 
 : "${PROJECT:?}" "${REGION:?}" "${IMAGE:?}"
 OUT=${1:-/dev/stdout}
 NAME=${PRQ_RUNNER_VM:-prq-runner-vm}
 MACHINE=${PRQ_RUNNER_MACHINE:-e2-standard-4}
-DISK_GB=${PRQ_RUNNER_DISK_GB:-40}
-MAX_DISK_GB=${PRQ_RUNNER_MAX_DISK_GB:-80}
-if ! [[ "$DISK_GB" =~ ^[0-9]+$ && "$MAX_DISK_GB" =~ ^[0-9]+$ ]] || [ "$DISK_GB" -lt 10 ] || [ "$MAX_DISK_GB" -lt "$DISK_GB" ] || [ "$MAX_DISK_GB" -gt 100 ]; then
-  echo 'Runner boot disk must start at 10 GB or more, with a limit from that size up to 100 GB.' >&2; exit 1
+DISK_GB=${PRQ_RUNNER_DISK_GB:-10}
+MAX_DISK_GB=${PRQ_RUNNER_MAX_DISK_GB:-20}
+if ! [[ "$DISK_GB" =~ ^[0-9]+$ && "$MAX_DISK_GB" =~ ^[0-9]+$ ]] || [ "$DISK_GB" -lt 10 ] || [ "$MAX_DISK_GB" -lt "$DISK_GB" ] || [ "$MAX_DISK_GB" -gt 20 ]; then
+  echo 'Runner boot disk must start at 10 GB or more, with a limit from that size up to 20 GB.' >&2; exit 1
 fi
 SPOT=${PRQ_RUNNER_SPOT:-false}
 WANT_MODEL=STANDARD; [ "$SPOT" = true ] && WANT_MODEL=SPOT
@@ -146,7 +146,7 @@ print(disk["source"].rsplit("/", 1)[-1])
 ')
   size=$(gcloud compute disks describe "$disk" --project "$PROJECT" --zone "$ZONE" --format 'value(sizeGb)')
   [[ "$size" =~ ^[0-9]+$ ]] || return 1
-  next=$(( size + 20 > MAX_DISK_GB ? MAX_DISK_GB : size + 20 ))
+  next=$(( size + 10 > MAX_DISK_GB ? MAX_DISK_GB : size + 10 ))
   if [ "$next" -le "$size" ]; then
     echo "::error::Runner disk is still full after cache cleanup, and cannot expand beyond ${MAX_DISK_GB} GB." >&2
     return 1

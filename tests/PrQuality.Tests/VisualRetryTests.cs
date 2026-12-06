@@ -6,6 +6,14 @@ namespace PrQuality.Tests;
 public sealed class VisualRetryTests
 {
     [Fact]
+    public void Requires_explicit_confirmation_of_the_image_and_allows_retry_without_an_image()
+    {
+        Assert.Contains(VisualEvidenceInspector.Check(new("ready", 1, "Caption", []), 1), e => e.StartsWith("shows:"));
+        Assert.Empty(VisualEvidenceInspector.Check(new("unusable", null, "Wrong page", [], false,
+            new("Open skills", Click: "[data-testid=skills]")), 0));
+    }
+
+    [Fact]
     public void A_retry_must_name_a_reason_and_a_safe_adjustment()
     {
         Assert.True(VisualEvidenceInspector.Usable(new VisualRetry("Trang đang ở danh sách, cần mở form", Route: "/exercises/new")));

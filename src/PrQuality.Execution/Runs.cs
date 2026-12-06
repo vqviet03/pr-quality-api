@@ -10,6 +10,7 @@ using PrQuality.Shared;
 using PrQuality.Shared.Jobs;
 using PrQuality.Shared.Storage;
 using PrQuality.Shared.Text;
+using PrQuality.Usage;
 
 namespace PrQuality.Execution;
 
@@ -38,7 +39,11 @@ public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, s
     /// <summary>What the page showed and asked the network for: the evidence the environment agent reads when a page did not render.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public PageEvidence? Page { get; init; }
+    internal List<PendingBrowserArtifact> PendingBrowserArtifacts { get; } = [];
 }
+
+internal sealed record PendingBrowserArtifact(string Kind, string Name, string ContentType, byte[] Bytes, int TtlDays, int? StepIndex = null);
+
 
 /// <summary>One request of the page and how it ended: answered by the app, by a mock, no mock for it, blocked (outside the sandbox) or failed.</summary>
 public sealed record NetworkEntry(string Method, string Url, string? Type, int? Status, string Outcome, string? Mock = null, string? Error = null)
@@ -55,11 +60,12 @@ public sealed record NetworkEntry(string Method, string Url, string? Type, int? 
 public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureError, List<string> Errors, List<NetworkEntry> Network, string? Title, string? Text, int Elements)
 {
     public byte[]? Screenshot { get; init; }
+    public string? CaptureIssue { get; init; }
 
     public bool NotReady => CaptureError is not null;
 
     /// <summary>Signs that the environment, not the code, kept the page from working.</summary>
-    public bool Suspect => NotReady || Network.Any(n => n.Outcome is "no_mock" or "blocked" || (n.Outcome == "failed" && n.Type is "fetch" or "xhr")) ||
+    public bool Suspect => NotReady && CaptureIssue is not ("target_missing" or "wrong_route" or "target_capture") || Network.Any(n => n.Outcome is "no_mock" or "blocked" || (n.Outcome == "failed" && n.Type is "fetch" or "xhr")) ||
         (Errors.Count > 0 && (Text?.Length ?? 0) < 40);
 
     /// <summary>Same symptoms: used to see whether a change made any progress.</summary>
@@ -94,7 +100,7 @@ public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureE
                 Num(x, "status"), Str(x, "outcome") ?? "app", Str(x, "mock"), Str(x, "error"))).ToList() : [];
         var page = result.TryGetProperty("page", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Object ? p : default;
         return new PageEvidence(Str(result, "capturedRoute") ?? route, viewport, Str(result, "captureError"), errors, network, Str(page, "title"), Str(page, "text"),
-            Num(page, "elements") ?? 0) { Screenshot = screenshot };
+            Num(page, "elements") ?? 0) { Screenshot = screenshot, CaptureIssue = Str(result, "captureIssue") };
     }
 }
 
@@ -111,7 +117,7 @@ public interface IDraftSource
 }
 public sealed record DraftSeed(Guid SolutionId, string Label, int Version, Guid FindingId, Guid PrId, Guid RepoId, string BaseSha, List<FileChange> Changes);
 
-public sealed class ArtifactService(ExecutionDbContext db, IArtifactStore store, LinkSigner signer, IClock clock)
+public sealed class ArtifactService(ExecutionDbContext db, IArtifactStore store, LinkSigner signer, IClock clock, UsageDbContext usage)
 {
     public async Task<Artifact> SaveAsync(Guid orgId, Guid repoId, Guid? runId, Guid? sessionId, string kind, string name, string contentType, Stream content, string sha, string version, int ttlDays, CancellationToken ct, VisualEvidence? visual = null)
     {
@@ -122,6 +128,23 @@ public sealed class ArtifactService(ExecutionDbContext db, IArtifactStore store,
         db.Artifacts.Add(a);
         await db.SaveChangesAsync(ct);
         return a;
+    }
+
+    internal async Task PublishBrowserAsync(Guid orgId, Guid repoId, Guid? runId, Guid? sessionId, string sha, string version, ScenarioResult result, CancellationToken ct)
+    {
+        if (result.PendingBrowserArtifacts.Count == 0) return;
+        var policies = await usage.Retention.AsNoTracking().Where(p => p.OrgId == orgId).ToDictionaryAsync(p => p.ArtifactKind, ct);
+        foreach (var pending in result.PendingBrowserArtifacts)
+        {
+            var policy = policies.GetValueOrDefault(pending.Kind);
+            if (result.Status == "passed" && policy?.StoreForPassedRuns == false) continue;
+            using var content = new MemoryStream(pending.Bytes, writable: false);
+            var a = await SaveAsync(orgId, repoId, runId, sessionId, pending.Kind, pending.Name, pending.ContentType, content, sha, version,
+                policy?.TtlDays ?? pending.TtlDays, ct, pending.Kind == "screenshot" ? result.Visual : null);
+            if (pending.StepIndex is { } index) result.Steps[index] = result.Steps[index] with { Frame = a.Id };
+            else result.EvidenceIds.Add(a.Id);
+        }
+        result.PendingBrowserArtifacts.Clear();
     }
 
     /// <summary>Short-lived link (5 min) bound to artifact + user; download re-checks repo permission too.</summary>
@@ -221,10 +244,11 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
     }
 
     public async Task<ScenarioResult> ExecuteAsync(string ws, CheckScenario s, RuntimeConfig rc, Guid orgId, Guid repoId, Guid? runId, Guid? sessionId,
-        string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null)
+        string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null, bool deferBrowserArtifacts = false)
     {
         var sw = Stopwatch.StartNew();
         var evidence = new List<Guid>();
+        var pending = new List<PendingBrowserArtifact>();
         var steps = new List<StepResult>();
         var tags = Json.Deserialize(s.CriteriaTagsJson, Array.Empty<string>());
         var cfg = Json.Deserialize(s.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
@@ -244,9 +268,12 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     if (cfg.TryGetValue("role", out var roleValue) && roleValue.GetString() is { Length: > 0 } roleName &&
                         !rc.BrowserRoles.TryGetValue(roleName, out role))
                         throw new InvalidOperationException($"Chưa cấu hình tài khoản thử nghiệm cho vai trò {roleName}.");
+                    var traceRequested = Flag("trace");
                     var capture = privateRuntime ? null : new BrowserCaptureOptions(
-                        cfg.TryGetValue("readySelector", out var ready) && ready.ValueKind == System.Text.Json.JsonValueKind.String ? ready.GetString() : null,
-                        Timeout("navigationTimeoutMs", 60_000), Timeout("dataTimeoutMs", 45_000));
+                        Field("readySelector"), Timeout("navigationTimeoutMs", 60_000), Timeout("dataTimeoutMs", 45_000),
+                        Field("expectedRoute"), Field("captureSelector"), RecordSteps: Flag("recordSteps"), KeepTraceOnSuccess: traceRequested);
+                    string? Field(string name) => cfg.TryGetValue(name, out var field) && field.ValueKind == System.Text.Json.JsonValueKind.String ? field.GetString() : null;
+                    bool Flag(string name) => cfg.TryGetValue(name, out var field) && field.ValueKind == System.Text.Json.JsonValueKind.True;
                     int Timeout(string name, int fallback) => cfg.TryGetValue(name, out var t) && t.ValueKind == System.Text.Json.JsonValueKind.Number && t.TryGetInt32(out var ms)
                         ? Math.Clamp(ms, 5_000, 120_000) : fallback;
                     System.Text.Json.JsonElement? baseSteps = cfg.TryGetValue("steps", out var st) ? st : null;
@@ -256,18 +283,24 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     BrowserResult browse;
                     VisualEvidenceInspector.Inspection? inspection = null;
                     var (captureRoute, captureSteps) = (route, baseSteps);
+                    var seenCaptures = new HashSet<string>();
+                    var appliedAdjustments = new HashSet<(string? Route, string? Selector, string? Click, int? Wait)>();
                     var attempt = 0;
                     while (true)
                     {
                         attempt++;
+                        seenCaptures.Add(Json.Serialize(new { captureRoute, captureSteps, capture }));
                         browse = await runner.BrowseAsync(ws, new BrowserRequest(captureRoute, viewport, captureSteps, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime, Evidence: capture), ct);
                         if (privateRuntime) break;
                         inspection = await inspector.LookAsync(orgId, repoId, browse, captureRoute, viewport, purpose, ParseSteps(browse.Result), ct);
                         if (inspection.Passed || inspection.Retry is not { } retry || attempt >= VisualEvidenceInspector.MaxAttempts) break;
+                        if (!appliedAdjustments.Add((retry.Route, retry.ReadySelector, retry.Click, retry.WaitMs))) break;
+                        var nextRoute = retry.Route ?? captureRoute;
+                        var nextSteps = VisualEvidenceInspector.Adjust(captureSteps, retry, beforeSteps: !ParseSteps(browse.Result).All(s => s.Status == "passed"));
+                        var nextCapture = retry.ReadySelector is { } sel ? capture! with { ReadySelector = sel } : capture;
+                        if (seenCaptures.Contains(Json.Serialize(new { captureRoute = nextRoute, captureSteps = nextSteps, capture = nextCapture }))) break;
                         await onLog("system", "info", $"Ảnh lần {attempt} chưa đạt: {inspection.Evidence.Caption} Chụp lại: {retry.Reason}");
-                        captureRoute = retry.Route ?? captureRoute;
-                        captureSteps = VisualEvidenceInspector.Adjust(captureSteps, retry);
-                        if (retry.ReadySelector is { } sel) capture = capture! with { ReadySelector = sel };
+                        (captureRoute, captureSteps, capture) = (nextRoute, nextSteps, nextCapture);
                     }
                     route = captureRoute;
                     var result = browse.Result;
@@ -279,22 +312,19 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         status = "error";
                         steps.Add(new StepResult("Trang hiển thị nội dung", "error", $"Trang không hiển thị được nội dung nên không dùng làm bằng chứng: {notShown}"));
                     }
-                    var n = 0;
                     foreach (var step in result.GetProperty("steps").EnumerateArray())
                     {
-                        n++;
-                        Guid? frame = null;
-                        if (!privateRuntime && step.TryGetProperty("frame", out var fr) && fr.ValueKind == System.Text.Json.JsonValueKind.String && fr.GetString() is { Length: > 0 and < 2_000_000 } b64)
+                        if (capture?.RecordSteps == true && step.TryGetProperty("frame", out var fr) && fr.ValueKind == System.Text.Json.JsonValueKind.String &&
+                            fr.GetString() is { Length: > 0 and < 2_000_000 } b64)
                         {
-                            try { frame = (await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "frame", $"{s.Name} · bước {n}.jpg", "image/jpeg", new MemoryStream(Convert.FromBase64String(b64)), sha, version, 14, ct)).Id; }
+                            try { pending.Add(new("frame", $"{s.Name} · bước {steps.Count + 1}.jpg", "image/jpeg", Convert.FromBase64String(b64), 14, steps.Count)); }
                             catch (FormatException) { }
                         }
                         var parsed = Step(step);
-                        steps.Add(privateRuntime ? parsed with { Error = parsed.Error is null ? null : "Bước kiểm thử không đạt.", Frame = frame } : parsed with { Frame = frame });
+                        steps.Add(privateRuntime ? parsed with { Error = parsed.Error is null ? null : "Bước kiểm thử không đạt." } : parsed);
                     }
                     if (!privateRuntime)
                         foreach (var (level, text) in BrowserLogLines(result)) await onLog("browser", level, text);
-                    var label = $"{route} · {viewport[0]}×{viewport[1]}";
                     if (inspection is not null)
                     {
                         visual = inspection.Evidence with { Attempts = attempt };
@@ -307,10 +337,10 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                             steps.Add(new StepResult("Kiểm tra ảnh", status, visual.Issues.Length == 0 ? visual.Caption : string.Join(" · ", visual.Issues)));
                         }
                         if (inspection.Image is { } shot)
-                            evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "screenshot", $"{s.Name} · {label}.png", "image/png", new MemoryStream(shot), sha, version, 30, ct, visual)).Id);
+                            pending.Add(new("screenshot", $"{s.Name} · {visual.Route} · {viewport[0]}×{viewport[1]}.png", "image/png", shot, 30));
                     }
-                    if (!privateRuntime && browse.Trace is { } trace)
-                        evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "trace", $"{s.Name} · trace.zip", "application/zip", new MemoryStream(trace), sha, version, 14, ct)).Id);
+                    if (!privateRuntime && (status != "passed" || traceRequested) && browse.Trace is { Length: <= 10_000_000 } trace)
+                        pending.Add(new("trace", $"{s.Name} · trace.zip", "application/zip", trace, 14));
                     break;
                 }
                 case "http":
@@ -355,7 +385,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                 }
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && (!deferBrowserArtifacts || !RetryAdvisor.IsTransient(ex)))
         {
             if (!privateRuntime) log.LogWarning(ex, "Scenario {Name} errored", s.Name);
             status = "error";
@@ -363,8 +393,15 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
             steps.Add(new StepResult("runner", "error", error));
             await onLog("system", "error", $"{s.Name}: {error}");
         }
-        return new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags) { CredentialRejected = credentialRejected, Visual = visual, Page = page };
+        var outcome = new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags)
+        { CredentialRejected = credentialRejected, Visual = visual, Page = page };
+        outcome.PendingBrowserArtifacts.AddRange(pending);
+        if (!deferBrowserArtifacts) await artifacts.PublishBrowserAsync(orgId, repoId, runId, sessionId, sha, version, outcome, ct);
+        return outcome;
     }
+
+    public Task PublishBrowserAsync(Run run, ScenarioResult outcome, CancellationToken ct) =>
+        artifacts.PublishBrowserAsync(run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, outcome, ct);
 
     private static string Trim(string s, int n) => s.Length <= n ? s : s[..n] + "…";
 }
@@ -658,7 +695,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     ? runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct)
                     : Task.CompletedTask;
                 await UseScenarioMocks();
-                Task<ScenarioResult> Execute() => exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}");
+                Task<ScenarioResult> Execute() => exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}", deferBrowserArtifacts: true);
                 var r = await Execute();
                 // The page did not work and the signs point at the environment (not ready, requests without data, a crash on an empty page):
                 // the agent looks at it like a person would, changes mocks or the profile, and the scenario runs again. A change stays only
@@ -717,6 +754,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     await Log(run.Id, "system", "warn", "env.inputs_required", "Dịch vụ thử nghiệm từ chối xác thực. Cần xác nhận lại cấu hình cá nhân.", ct);
                     return await WaitForInputsAsync(run, ctx, cp, trial);
                 }
+                await exec.PublishBrowserAsync(run, r, ct);
                 cp.Done.Add(r);
                 await Log(run.Id, "system", r.Status == "passed" ? "info" : "warn", s.Name,
                     $"Kịch bản {s.Name}: {r.Status} sau {r.DurationMs / 1000.0:0.#} giây · {r.Steps.Count} bước · {r.EvidenceIds.Count} bằng chứng.", ct);
@@ -759,14 +797,24 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
         }
         catch (Exception ex) when (RetryAdvisor.IsTransient(ex) && !ct.IsCancellationRequested)
         {
-            // The runner or the machine failed: nothing is retried blindly. The agent reads the failure; an agent's own run
-            // waits and tries once more by itself, then (like a person's run) waits for a person's choice.
+            // A known temporary runner failure resumes from the last completed scenario.
             log.LogWarning("Run {Id}: runner failure {Type}", run.Id, ex.GetType().Name);
             var max = await advisor.MaxRetriesAsync(CancellationToken.None);
             var reason = RetryAdvisor.Reason(ex);
             if (trial is not null) reason = trial.Redact(reason);
             var boot = ex as RunboxBootFailed;
             cp.Retries++;
+            if (RetryAdvisor.AutomaticDelay(ex, cp.Retries, max) is { } delay)
+            {
+                cp.Failures.Add($"lần {cp.Retries}: {reason}");
+                cp.AutoRetried = true;
+                if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
+                run.Status = "Queued";
+                run.ResultsJson = Json.Serialize(cp.Done);
+                await db.SaveChangesAsync(CancellationToken.None);
+                await Log(run.Id, "system", "info", "", $"{reason}. Tôi sẽ tự thử lại sau {RetryAdvisor.Describe(delay)}.", CancellationToken.None);
+                return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(delay), "retry_infrastructure");
+            }
             var facts = new FailureFacts(boot is null ? "runner" : "boot", reason, boot?.Step, boot?.LogTail, cp.Retries, max, cp.Failures.ToList(), runner.Id);
             await Log(run.Id, "system", "warn", "", $"{reason}. Agent đang phân tích lỗi để chọn hướng tiếp theo.", CancellationToken.None);
             var advice = await advisor.AdviseAsync(run.OrgId, run.RepoId, facts, CancellationToken.None);
