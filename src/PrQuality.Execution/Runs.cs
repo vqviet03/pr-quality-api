@@ -217,6 +217,17 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
 {
     public static bool NeedsApp(CheckScenario s) => s.Kind is "playwright" or "http";
 
+    internal static bool HasMissingBrowserSelector(GeneratedScenario scenario)
+    {
+        if (scenario.Kind != "playwright") return false;
+        using var config = System.Text.Json.JsonDocument.Parse(scenario.ConfigJson);
+        if (!config.RootElement.TryGetProperty("steps", out var steps) || steps.ValueKind != System.Text.Json.JsonValueKind.Array) return false;
+        return steps.EnumerateArray().Any(step => step.ValueKind == System.Text.Json.JsonValueKind.Object &&
+            step.TryGetProperty("action", out var action) && action.ValueKind == System.Text.Json.JsonValueKind.String &&
+            action.GetString() is ("click" or "fill" or "select" or "expectHidden" or "expectDownload" or "expectText" or "expectVisibleInViewport") &&
+            (!step.TryGetProperty("selector", out var selector) || selector.ValueKind != System.Text.Json.JsonValueKind.String || string.IsNullOrWhiteSpace(selector.GetString())));
+    }
+
     private static StepResult Step(System.Text.Json.JsonElement step)
     {
         StepBox? box = step.TryGetProperty("box", out var bx) && bx.ValueKind == System.Text.Json.JsonValueKind.Object
