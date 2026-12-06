@@ -16,6 +16,7 @@ namespace PrQuality.Tests;
 public sealed class FlakyRunnerFactory : ApiFactory
 {
     public int FailPrepares;
+    public HttpStatusCode FailStatus = HttpStatusCode.ServiceUnavailable;
     public string FailMessage = "Runner VM đang khởi động lại.";
 
     protected override Dictionary<string, string?> Overrides => new() { ["Runner:DecisionMinutes"] = "0.25" };
@@ -48,7 +49,7 @@ public sealed class FlakyRunnerFactory : ApiFactory
         {
             if (method!.Name == nameof(IRunner.PrepareAsync) && args?[0] is string ws && (ws.StartsWith("run-") || ws.StartsWith("rb-")) &&
                 Interlocked.Decrement(ref _owner.FailPrepares) >= 0)
-                return Task.FromException(new RunnerUnavailableException(HttpStatusCode.ServiceUnavailable, _owner.FailMessage));
+                return Task.FromException(new RunnerUnavailableException(_owner.FailStatus, _owner.FailMessage));
             try { return method.Invoke(_inner, args); }
             catch (TargetInvocationException e) { throw e.InnerException!; }
         }
@@ -58,11 +59,26 @@ public sealed class FlakyRunnerFactory : ApiFactory
 public sealed class RetryDecisionTests(FlakyRunnerFactory f) : IClassFixture<FlakyRunnerFactory>
 {
     [Fact]
+    public async Task A_persons_run_retries_a_temporary_503_without_waiting_for_a_choice()
+    {
+        var (owner, pr) = await Flows.Reviewed(f);
+        var scenario = await ScenarioAsync();
+        f.FailMessage = "Runner VM đang khởi động lại.";
+        f.FailStatus = HttpStatusCode.ServiceUnavailable;
+        Interlocked.Exchange(ref f.FailPrepares, 1);
+        var id = (await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { scenario } })).Data()).GetProperty("id").GetString();
+        var done = await UntilAsync(owner, id, "Passed", "Error", "WaitingDecision");
+        Assert.Equal("Passed", done.GetProperty("run").GetProperty("status").GetString());
+        Assert.Contains(await LogsAsync(owner, id), line => line.Contains("tự thử lại"));
+    }
+
+    [Fact]
     public async Task A_persons_run_waits_for_a_choice_after_a_runner_failure_and_goes_on_when_asked()
     {
         var (owner, pr) = await Flows.Reviewed(f);
         var scenario = await ScenarioAsync();
         f.FailMessage = "Runner VM đang khởi động lại.";
+        f.FailStatus = HttpStatusCode.Conflict;
         Interlocked.Exchange(ref f.FailPrepares, 1);
         var id = (await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { scenario } })).Data()).GetProperty("id").GetString();
 
@@ -92,6 +108,7 @@ public sealed class RetryDecisionTests(FlakyRunnerFactory f) : IClassFixture<Fla
         var (owner, pr) = await Flows.Reviewed(f);
         var scenario = await ScenarioAsync();
         f.FailMessage = "Runner VM đang khởi động lại.";
+        f.FailStatus = HttpStatusCode.Conflict;
         Interlocked.Exchange(ref f.FailPrepares, 2);
         string id;
         using (var scope = f.Services.CreateScope())
@@ -117,6 +134,7 @@ public sealed class RetryDecisionTests(FlakyRunnerFactory f) : IClassFixture<Fla
         var (owner, pr) = await Flows.Reviewed(f);
         var scenario = await ScenarioAsync();
         f.FailMessage = "Runner VM must use Linux network isolation.";
+        f.FailStatus = HttpStatusCode.ServiceUnavailable;
         Interlocked.Exchange(ref f.FailPrepares, 1);
         var id = (await (await owner.Post("/v1/runs", new { prId = pr, scenarioIds = new[] { scenario } })).Data()).GetProperty("id").GetString();
 
@@ -131,6 +149,7 @@ public sealed class RetryDecisionTests(FlakyRunnerFactory f) : IClassFixture<Fla
     {
         var (owner, pr) = await Flows.Reviewed(f);
         f.FailMessage = "Runner VM đang khởi động lại.";
+        f.FailStatus = HttpStatusCode.Conflict;
         Interlocked.Exchange(ref f.FailPrepares, 1);
         var id = (await (await owner.Post("/v1/runbox", new { prId = pr, findingId = await Flows.UiFinding(f, pr) })).Data()).GetProperty("id").GetString();
         using var beat = new CancellationTokenSource();

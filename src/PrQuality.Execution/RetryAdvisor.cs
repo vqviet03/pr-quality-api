@@ -150,7 +150,8 @@ public sealed class RetryAdvisor(AgentRunner agents, IRunnerVmSettings settings,
         {
             WorkspaceGoneException => 5,
             RunnerUnavailableException { Status: System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.BadGateway
-                or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout } => attempt * 15,
+                or System.Net.HttpStatusCode.ServiceUnavailable or System.Net.HttpStatusCode.GatewayTimeout } unavailable
+                when !unavailable.Message.Contains("must use Linux network isolation", StringComparison.OrdinalIgnoreCase) => attempt * 15,
             RunboxBootFailed { Infrastructure: true, Step: "install" } boot when
                 InfraFailure.Transient(0, boot.LogTail ?? "")?.StartsWith("Lỗi mạng", StringComparison.Ordinal) == true => attempt * 15,
             _ => null
