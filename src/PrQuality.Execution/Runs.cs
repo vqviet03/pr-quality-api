@@ -244,7 +244,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
     }
 
     public async Task<ScenarioResult> ExecuteAsync(string ws, CheckScenario s, RuntimeConfig rc, Guid orgId, Guid repoId, Guid? runId, Guid? sessionId,
-        string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null, bool deferBrowserArtifacts = false)
+        string sha, string version, Func<string, string, string, Task> onLog, CancellationToken ct, int[]? viewportOverride = null, string? routeOverride = null, bool privateRuntime = false, string? visualPurpose = null, bool deferBrowserArtifacts = false, bool recordReplay = false)
     {
         var sw = Stopwatch.StartNew();
         var evidence = new List<Guid>();
@@ -271,7 +271,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     var traceRequested = Flag("trace");
                     var capture = privateRuntime ? null : new BrowserCaptureOptions(
                         Field("readySelector"), Timeout("navigationTimeoutMs", 60_000), Timeout("dataTimeoutMs", 45_000),
-                        Field("expectedRoute"), Field("captureSelector"), RecordSteps: Flag("recordSteps"), KeepTraceOnSuccess: traceRequested);
+                        Field("expectedRoute"), Field("captureSelector"), RecordSteps: recordReplay || Flag("recordSteps"), KeepTraceOnSuccess: traceRequested);
                     string? Field(string name) => cfg.TryGetValue(name, out var field) && field.ValueKind == System.Text.Json.JsonValueKind.String ? field.GetString() : null;
                     bool Flag(string name) => cfg.TryGetValue(name, out var field) && field.ValueKind == System.Text.Json.JsonValueKind.True;
                     int Timeout(string name, int fallback) => cfg.TryGetValue(name, out var t) && t.ValueKind == System.Text.Json.JsonValueKind.Number && t.TryGetInt32(out var ms)
@@ -695,7 +695,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     ? runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct)
                     : Task.CompletedTask;
                 await UseScenarioMocks();
-                Task<ScenarioResult> Execute() => exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}", deferBrowserArtifacts: true);
+                Task<ScenarioResult> Execute() => exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}", deferBrowserArtifacts: true,
+                    recordReplay: scenario is not null && RunnerHistory.RunType(run) == "check");
                 var r = await Execute();
                 // The page did not work and the signs point at the environment (not ready, requests without data, a crash on an empty page):
                 // the agent looks at it like a person would, changes mocks or the profile, and the scenario runs again. A change stays only
