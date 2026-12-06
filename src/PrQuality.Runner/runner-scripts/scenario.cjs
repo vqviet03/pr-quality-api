@@ -13,10 +13,10 @@ async function main() {
     u.on('error', () => c.destroy());
     c.on('error', () => u.destroy());
   });
-  await new Promise((r) => forwarder.listen(0, '127.0.0.1', r));
-  const port = forwarder.address().port;
   const [w, h] = cfg.viewport || [1280, 800];
   const browser = await chromium.launch();
+  await new Promise((r) => forwarder.listen(0, '127.0.0.1', r));
+  const port = forwarder.address().port;
   const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1, serviceWorkers: 'block' });
   const page = await context.newPage();
   const consoleLines = new Map();
