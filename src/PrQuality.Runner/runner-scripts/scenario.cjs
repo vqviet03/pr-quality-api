@@ -76,7 +76,7 @@ async function main() {
     let issue = 'empty';
     let reason = 'Giao diện chưa hiển thị nội dung.';
     while (Date.now() < deadline) {
-      const view = await page.evaluate((selector) => {
+      const view = await page.evaluate(() => {
         const visible = (node, withinViewport = true) => {
           const rect = node.getBoundingClientRect();
           const style = getComputedStyle(node);
@@ -86,18 +86,18 @@ async function main() {
         const text = (document.body?.innerText || '').trim();
         const elements = document.querySelectorAll('img,canvas,svg,input,button,table,[role=list]');
         const busy = [...document.querySelectorAll('[aria-busy=true],[role=progressbar]:not([aria-valuenow]),[data-loading=true],[class*=skeleton i]')].some(node => visible(node));
-        const target = !selector || [...document.querySelectorAll(selector)].some(node => visible(node, false));
         return {
           content: text.length > 0 || [...elements].some(node => visible(node)),
           loading: busy || /^(loading|đang tải)[\s.…]*$/i.test(text),
-          target, key: JSON.stringify([text.slice(0, 24000), elements.length, document.documentElement.scrollWidth]),
+          key: JSON.stringify([text.slice(0, 24000), elements.length, document.documentElement.scrollWidth]),
         };
-      }, selector || null);
+      });
+      const target = !selector || await page.locator(selector).first().isVisible();
       if (previous !== view.key) { stableSince = Date.now(); previous = view.key; }
       const elapsed = Date.now() - Math.max(stableSince, lastActivity);
-      if (view.content && !view.loading && view.target && (selector || pending.size === 0) && (selector ? Date.now() - stableSince : elapsed) >= quietMs) return null;
-      issue = view.loading ? 'loading' : !view.target ? 'target_missing' : !view.content ? 'empty' : !selector && pending.size > 0 ? 'pending' : 'unstable';
-      reason = view.loading ? 'Giao diện vẫn hiển thị trạng thái đang tải.' : !view.target ? 'Phần tử báo dữ liệu sẵn sàng chưa xuất hiện.' :
+      if (view.content && !view.loading && target && (selector || pending.size === 0) && (selector ? Date.now() - stableSince : elapsed) >= quietMs) return null;
+      issue = view.loading ? 'loading' : !target ? 'target_missing' : !view.content ? 'empty' : !selector && pending.size > 0 ? 'pending' : 'unstable';
+      reason = view.loading ? 'Giao diện vẫn hiển thị trạng thái đang tải.' : !target ? 'Phần tử báo dữ liệu sẵn sàng chưa xuất hiện.' :
         !view.content ? 'Giao diện chưa hiển thị nội dung.' : !selector && pending.size > 0 ? 'Trang còn yêu cầu dữ liệu hoặc tài nguyên chưa hoàn tất.' : 'Nội dung vẫn đang thay đổi.';
       await page.waitForTimeout(Math.min(250, Math.max(1, deadline - Date.now())));
     }
