@@ -199,12 +199,12 @@ public sealed record PlannerAnswer(List<PlanAnswer> Plan, List<GeneratedAnswer> 
 }
 public sealed record PlanAnswer(string Code, List<string> ScenarioIds, string? Note);
 public sealed record GeneratedAnswer(string Code, string Name, [property: AllowedValues("playwright", "http", "command")] string Kind, string? Route, List<int>? Viewport, string? Role,
-    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks, string? ReadySelector = null, string? VisualPurpose = null)
+    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks, string? ReadySelector = null, string? VisualPurpose = null, string? ExpectedRoute = null, string? CaptureSelector = null)
 {
     public GeneratedTest ToTest() => new(Code, Name.Trim(), Kind, Route, Viewport?.ToArray(),
         Steps.Count == 0 ? null : System.Text.Json.JsonSerializer.SerializeToElement(Steps.Select(s => s.ToObject()).ToList(), PrQuality.Shared.Json.Options),
         Method, Path, string.IsNullOrWhiteSpace(Body) ? null : System.Text.Json.JsonDocument.Parse(Body).RootElement.Clone(), ExpectStatus, Command, Stdin, ExpectOutput,
-        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role, ReadySelector, VisualPurpose);
+        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role, ReadySelector, VisualPurpose, ExpectedRoute, CaptureSelector);
 }
 public sealed record StepAnswer([property: AllowedValues("click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait")] string Action,
     string? Selector, string? Value, string? Text, string? Pattern, string? Level, int? Ms, string Name)
@@ -237,15 +237,15 @@ public sealed class PlannerRules
     public const string Format =
         " Rules for the answer: plan: exactly one entry per criterion code listed; scenarioIds only from the listed scenarios (else []); note: what is missing when no scenario and no test covers it, else null. " +
         "generated: tests you write (or []); each test: code (a listed criterion or finding code, or PAGE for a screenshot only), name, kind playwright|http|command, and only the fields of its kind (others null): " +
-        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), readySelector (a CSS selector for visible loaded content at the end, or null), visualPurpose (what issue, criterion or change the screenshot should demonstrate), steps (action, selector for click|fill|select|expectHidden|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
+        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), readySelector (a CSS selector for the specific loaded content, never the generic page shell; required for PAGE), expectedRoute (the final app path after the steps, or null if unchanged), captureSelector (the visible section to capture, or null for the viewport), visualPurpose (what issue, criterion or change the screenshot should demonstrate), steps (action, selector for click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
         "http: method GET|POST|PUT|PATCH|DELETE, path (app path), body (a JSON text or null), expectStatus 100-599; command: command (one line), stdin or null, expectOutput or null. " +
         "mocks: [{mockId, scenario}] only from the listed mocks, else []. " +
         "Common mistakes the app rejects: a full URL as route or path (use /groups, not http://localhost/groups); a role that is not listed; a scenarioId you made up; " +
         "a code that is not listed; a step without the field its action needs. Example of one playwright test: " +
         "{\"code\":\"R-1\",\"name\":\"Thêm nhóm hiện trong danh sách\",\"kind\":\"playwright\",\"route\":\"/groups\",\"viewport\":[1280,800],\"role\":null," +
         "\"steps\":[{\"action\":\"click\",\"selector\":\"[data-testid=add-group]\",\"value\":null,\"text\":null,\"pattern\":null,\"level\":null,\"ms\":null,\"name\":\"Bấm Thêm nhóm\"}," +
-        "{\"action\":\"expectText\",\"selector\":null,\"value\":null,\"text\":\"Nhóm mới\",\"pattern\":null,\"level\":null,\"ms\":null,\"name\":\"Thấy nhóm mới\"}]," +
-        "\"method\":null,\"path\":null,\"body\":null,\"expectStatus\":null,\"command\":null,\"stdin\":null,\"expectOutput\":null,\"mocks\":[],\"readySelector\":\"main\",\"visualPurpose\":\"Nhóm mới hiện trong danh sách\"}.";
+        "{\"action\":\"expectText\",\"selector\":\"[data-testid=group-list]\",\"value\":null,\"text\":\"Nhóm mới\",\"pattern\":null,\"level\":null,\"ms\":null,\"name\":\"Thấy nhóm mới\"}]," +
+        "\"method\":null,\"path\":null,\"body\":null,\"expectStatus\":null,\"command\":null,\"stdin\":null,\"expectOutput\":null,\"mocks\":[],\"readySelector\":\"[data-testid=group-list]\",\"visualPurpose\":\"Nhóm mới hiện trong danh sách\"}.";
 
     /// <summary>The enums of the plan's schema, from this run's data (criteria, codes, scenarios, roles, mocks).</summary>
     public Dictionary<string, IReadOnlyCollection<string>> Enums()
@@ -259,7 +259,7 @@ public sealed class PlannerRules
         };
     }
 
-    private static readonly string[] NeedSelector = ["click", "fill", "select", "expectHidden", "expectVisibleInViewport"];
+    private static readonly string[] NeedSelector = ["click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport"];
 
     public List<string> Check(PlannerAnswer a)
     {
@@ -297,6 +297,11 @@ public sealed class PlannerRules
         {
             case "playwright":
                 if (!AppPath(t.Route)) errors.Add($"{at}: route phải là đường dẫn trong app, bắt đầu bằng / (không phải URL đầy đủ).");
+                if (t.ExpectedRoute is not null && !AppPath(t.ExpectedRoute)) errors.Add($"{at}: expectedRoute phải là đường dẫn trong app.");
+                if (t.Code == GeneratedTests.Page &&
+                    (string.IsNullOrWhiteSpace(t.ReadySelector) || t.ReadySelector.Trim() is "html" or "body" or "main" or "#root" or "[role=main]"))
+                    errors.Add($"{at}: PAGE cần readySelector của nội dung đã tải.");
+                if (t.ReadySelector?.Length > 240 || t.CaptureSelector?.Length > 240) errors.Add($"{at}: selector tối đa 240 ký tự.");
                 if (t.Viewport is not { Count: 2 } vp || vp.Any(v => v is < 240 or > 2560)) errors.Add($"{at}: viewport phải là [rộng, cao] trong 240-2560.");
                 // Without sign-in roles every test runs signed out: a role named anyway is ignored, not a reason to redo the whole plan.
                 if (rc.BrowserRoles.Count > 0 && t.Role is { } role && !rc.BrowserRoles.ContainsKey(role)) errors.Add($"{at}: role \"{role}\" không có (dùng null hoặc {string.Join(", ", rc.BrowserRoles.Keys)}).");

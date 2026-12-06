@@ -114,7 +114,8 @@ public sealed record ExecResult(int ExitCode, bool TimedOut, string Stdout, stri
 
 /// <summary>One browser check: open <see cref="Route"/> in the workspace's app at <see cref="Viewport"/> and run the steps.</summary>
 public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null, bool Capture = true, bool UseMocks = true, BrowserCaptureOptions? Evidence = null);
-public sealed record BrowserCaptureOptions(string? ReadySelector = null, int NavigationTimeoutMs = 60_000, int DataTimeoutMs = 45_000);
+public sealed record BrowserCaptureOptions(string? ReadySelector = null, int NavigationTimeoutMs = 60_000, int DataTimeoutMs = 45_000,
+    string? ExpectedRoute = null, string? CaptureSelector = null, bool RecordSteps = false, bool KeepTraceOnSuccess = false);
 
 /// <summary>Login steps for a test-only account, followed by an assertion that identifies its role.</summary>
 public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string VerifySelector, string VerifyText);

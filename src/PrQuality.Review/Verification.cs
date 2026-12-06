@@ -29,9 +29,11 @@ public sealed class FindingVerification(ProjectsDbContext projects, RunboxEnviro
         var env = await envs.GetAsync(repo, ct);
         if (env.Status == "setting_up" && env.SetupStartedAt > DateTimeOffset.UtcNow.AddMinutes(-30)) return (State.Pending, rc, "Đang thiết lập môi trường chạy thử của repository.");
         if (RunboxProfiles.IsConfigured(profile?.ConfigJson)) return (State.Ready, rc, null);
-        if (env.Status is "failed" or "code_error" or "setting_up")
-            return (State.Unavailable, rc, "Môi trường chạy thử của repository chưa thiết lập được; xem trang Môi trường Runbox của dự án.");
-        await jobs.EnqueueAsync(repo.OrgId, RunboxSetupHandler.JobKind, new RunboxSetupPayload { RepoId = repo.Id, RequestedBy = by, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repo.Id}:auto:{sha}", null, null, 3, ct);
+        // A failed setup only covers the commit that was tried. A later PR can fix the boot failure.
+        var (job, _) = await jobs.EnqueueAsync(repo.OrgId, RunboxSetupHandler.JobKind,
+            new RunboxSetupPayload { RepoId = repo.Id, RequestedBy = by, Sha = sha }, $"{RunboxSetupHandler.JobKind}:{repo.Id}:auto:{sha}", null, null, 3, ct);
+        if (job.Status is JobStatus.Failed or JobStatus.Cancelled or JobStatus.Succeeded)
+            return (State.Unavailable, rc, "Môi trường chạy thử ở commit này chưa thiết lập được; xem trang Môi trường Runbox của dự án.");
         return (State.Pending, rc, "Đang thiết lập môi trường chạy thử cho repository (cài đặt, lệnh chạy, mock).");
     }
 

@@ -10,12 +10,13 @@ public sealed class ComputeVmProfileTests
 {
     [Theory]
     [InlineData("10", false, false, false, true)]
-    [InlineData("40", false, false, false, true)]
+    [InlineData("20", false, false, false, true)]
+    [InlineData("30", false, false, false, false)]
     [InlineData("200", false, false, false, false)]
     [InlineData("10", true, false, false, false)]
     [InlineData("10", false, true, false, false)]
     [InlineData("10", false, false, true, false)]
-    public void Requires_a_private_vm_with_a_retained_disk_of_at_most_100_gb(string size, bool autoDelete, bool publicIp, bool serviceAccount, bool allowed)
+    public void Requires_a_private_vm_with_a_retained_disk_of_at_most_20_gb(string size, bool autoDelete, bool publicIp, bool serviceAccount, bool allowed)
     {
         var properties = JsonNode.Parse("""{"disks":[{"boot":true,"initializeParams":{}}],"networkInterfaces":[{}]}""")!;
         properties["disks"]![0]!["initializeParams"]!["diskSizeGb"] = size;
@@ -100,10 +101,8 @@ public sealed class ComputeVmProfileTests
         Assert.Equal(1, api.Starts);
         Assert.True(await vm.GrowAsync(default));
         await vm.StartAsync(default);
-        Assert.True(await vm.GrowAsync(default));
-        await vm.StartAsync(default);
         Assert.False(await vm.GrowAsync(default));
-        Assert.Equal([30, 40], api.Resizes);
+        Assert.Equal([20], api.Resizes);
         Assert.Equal(1, api.Creates);
     }
 

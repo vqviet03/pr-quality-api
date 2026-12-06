@@ -23,7 +23,7 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
     /// <summary>An ephemeral public address for downloads (no inbound rule reaches it), instead of Cloud NAT.</summary>
     private bool AllowExternalIp => config.GetValue("Runner:Vm:AllowExternalIp", false);
     private int MaxDiskGb => Math.Clamp(config.GetValue("Runner:Vm:MaxDiskGb", MaxDiskLimitGb), 10, MaxDiskLimitGb);
-    public const int MaxDiskLimitGb = 100;
+    public const int MaxDiskLimitGb = 20;
 
     /// <summary>
     /// Makes sure the runner VM is running. Returns true when it had to be started (or created), so callers can say that
@@ -43,7 +43,7 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
             var template = Uri.EscapeDataString(Setting("Template"));
             var path = $"projects/{Project}/global/instanceTemplates/{template}";
             var properties = (await RequestAsync(HttpMethod.Get, path, null, ct))!["properties"];
-            ValidateTemplate(properties, AllowedServiceAccount, AllowExternalIp);
+            ValidateTemplate(properties, AllowedServiceAccount, AllowExternalIp, MaxDiskGb);
             await ChangeAsync(HttpMethod.Post, $"{Zonal}/instances?sourceInstanceTemplate={Uri.EscapeDataString("https://www.googleapis.com/compute/v1/" + path)}",
                 new { name = Name, labels = new Dictionary<string, string> { ["prq-runner"] = "managed" } }, ct);
         }
@@ -100,19 +100,19 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         var diskName = disk!["source"]?.GetValue<string>().Split('/').Last() ?? throw new InvalidOperationException("Runner boot disk was not found.");
         var path = $"{Zonal}/disks/{Uri.EscapeDataString(diskName)}";
         var size = int.Parse((await RequestAsync(HttpMethod.Get, path, null, ct))!["sizeGb"]!.ToString(), System.Globalization.CultureInfo.InvariantCulture);
-        var next = Math.Min(size + 20, MaxDiskGb);
+        var next = Math.Min(size + 10, MaxDiskGb);
         if (next <= size) return false;
         if (!await StopAsync(ct)) throw new InvalidOperationException("Runner VM must stop before resizing.");
         await ChangeAsync(HttpMethod.Post, path + "/resize", new { sizeGb = next.ToString(System.Globalization.CultureInfo.InvariantCulture) }, ct);
         return true;
     }
 
-    internal static void ValidateTemplate(JsonNode? properties, string? serviceAccount = null, bool externalIp = false)
+    internal static void ValidateTemplate(JsonNode? properties, string? serviceAccount = null, bool externalIp = false, int maxDiskGb = MaxDiskLimitGb)
     {
         var disk = (properties?["disks"] as JsonArray)?.SingleOrDefault(d => IsTrue(d?["boot"]));
-        if (!int.TryParse(disk?["initializeParams"]?["diskSizeGb"]?.ToString(), out var size) || size is < 10 or > MaxDiskLimitGb ||
+        if (!int.TryParse(disk?["initializeParams"]?["diskSizeGb"]?.ToString(), out var size) || size < 10 || size > maxDiskGb ||
             disk!["autoDelete"]?.GetValue<bool>() != false)
-            throw new InvalidOperationException($"Runner template must use a retained boot disk of 10 to {MaxDiskLimitGb} GB.");
+            throw new InvalidOperationException($"Runner template must use a retained boot disk of 10 to {maxDiskGb} GB.");
         ValidateNetworkAndIdentity(properties, serviceAccount, externalIp);
     }
 
@@ -124,8 +124,7 @@ public sealed class ComputeVm(IConfiguration config, HttpMessageHandler? handler
         var disk = (instance["disks"] as JsonArray)?.SingleOrDefault(d => IsTrue(d?["boot"]));
         if (disk?["autoDelete"]?.GetValue<bool>() != false)
             throw new InvalidOperationException("Runner VM must retain its boot disk.");
-        if (int.TryParse(disk["diskSizeGb"]?.ToString(), out var size) && size > MaxDiskGb)
-            throw new InvalidOperationException($"Runner VM exceeds the {MaxDiskGb} GB disk limit.");
+        // Existing larger disks are retained. GrowAsync never expands them further.
     }
 
     /// <summary>

@@ -73,38 +73,40 @@ async function main() {
     const deadline = Date.now() + remaining(timeout);
     let stableSince = Date.now();
     let previous;
+    let issue = 'empty';
     let reason = 'Giao diện chưa hiển thị nội dung.';
     while (Date.now() < deadline) {
       const view = await page.evaluate((selector) => {
-        const visible = (node) => {
+        const visible = (node, withinViewport = true) => {
           const rect = node.getBoundingClientRect();
           const style = getComputedStyle(node);
-          return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
+          return rect.width > 0 && rect.height > 0 && (!withinViewport || (rect.bottom > 0 && rect.top < innerHeight)) &&
             style.visibility !== 'hidden' && style.display !== 'none';
         };
         const text = (document.body?.innerText || '').trim();
         const elements = document.querySelectorAll('img,canvas,svg,input,button,table,[role=list]');
-        const busy = [...document.querySelectorAll('[aria-busy=true],[role=progressbar]:not([aria-valuenow]),[data-loading=true],[class*=skeleton i]')].some(visible);
-        const target = !selector || [...document.querySelectorAll(selector)].some(visible);
+        const busy = [...document.querySelectorAll('[aria-busy=true],[role=progressbar]:not([aria-valuenow]),[data-loading=true],[class*=skeleton i]')].some(node => visible(node));
+        const target = !selector || [...document.querySelectorAll(selector)].some(node => visible(node, false));
         return {
-          content: text.length > 0 || [...elements].some(visible),
+          content: text.length > 0 || [...elements].some(node => visible(node)),
           loading: busy || /^(loading|đang tải)[\s.…]*$/i.test(text),
           target, key: JSON.stringify([text.slice(0, 24000), elements.length, document.documentElement.scrollWidth]),
         };
       }, selector || null);
       if (previous !== view.key) { stableSince = Date.now(); previous = view.key; }
       const elapsed = Date.now() - Math.max(stableSince, lastActivity);
-      if (view.content && !view.loading && view.target && pending.size === 0 && elapsed >= quietMs) return null;
-      reason = !view.target ? 'Phần tử báo dữ liệu sẵn sàng chưa xuất hiện.' : view.loading ? 'Giao diện vẫn hiển thị trạng thái đang tải.' :
-        !view.content ? 'Giao diện chưa hiển thị nội dung.' : pending.size > 0 ? 'Trang còn yêu cầu dữ liệu hoặc tài nguyên chưa hoàn tất.' : 'Nội dung vẫn đang thay đổi.';
+      if (view.content && !view.loading && view.target && (selector || pending.size === 0) && (selector ? Date.now() - stableSince : elapsed) >= quietMs) return null;
+      issue = view.loading ? 'loading' : !view.target ? 'target_missing' : !view.content ? 'empty' : !selector && pending.size > 0 ? 'pending' : 'unstable';
+      reason = view.loading ? 'Giao diện vẫn hiển thị trạng thái đang tải.' : !view.target ? 'Phần tử báo dữ liệu sẵn sàng chưa xuất hiện.' :
+        !view.content ? 'Giao diện chưa hiển thị nội dung.' : !selector && pending.size > 0 ? 'Trang còn yêu cầu dữ liệu hoặc tài nguyên chưa hoàn tất.' : 'Nội dung vẫn đang thay đổi.';
       await page.waitForTimeout(Math.min(250, Math.max(1, deadline - Date.now())));
     }
-    return reason;
+    return { issue, reason };
   };
   // Frames for replaying the run to people: where each step acted (box) and how the page looked after it (small JPEG).
   let frames = 0;
   const frame = async () => {
-    if (cfg.capture === false || frames >= 12) return undefined;
+    if (cfg.capture === false || cfg.evidence?.recordSteps === false || frames >= 12) return undefined;
     frames++;
     try { return (await page.screenshot({ type: 'jpeg', quality: 55, timeout: remaining(4_000) })).toString('base64'); } catch { return undefined; }
   };
@@ -112,6 +114,8 @@ async function main() {
     if (!selector) return undefined;
     try { const b = await page.locator(selector).first().boundingBox({ timeout: 1500 }); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : undefined; } catch { return undefined; }
   };
+  const needsSelector = new Set(['click', 'fill', 'select', 'expectHidden', 'expectDownload', 'expectText', 'expectVisibleInViewport']);
+  const routePath = url => url.pathname.replace(/\/$/, '') + url.search + url.hash;
   let tracing = false;
   const navigate = async (route, exact = true) => {
     if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//') || route.includes('\\'))
@@ -119,8 +123,7 @@ async function main() {
     const response = await page.goto(base + route, { waitUntil: 'domcontentloaded', timeout: remaining(navigationMs) });
     const actual = new URL(page.url());
     const expected = new URL(route, base);
-    const path = (url) => url.pathname.replace(/\/$/, '') + url.search + url.hash;
-    if (!response?.ok() || actual.origin !== base || (exact && path(actual) !== path(expected)))
+    if (!response?.ok() || actual.origin !== base || (exact && routePath(actual) !== routePath(expected)))
       throw new Error(`Không mở được đúng trang ${route} (${response?.status() ?? 'không phản hồi'})`);
   };
   try {
@@ -200,12 +203,14 @@ async function main() {
       await context.tracing.start({ screenshots: true, snapshots: true });
       tracing = true;
     }
-    const initialLoading = cfg.evidence ? await settle(Math.min(dataMs, 5_000), null, 400) : null;
+    const initialLoading = cfg.evidence && cfg.evidence.recordSteps ? await settle(Math.min(dataMs, 5_000), null, 400) : null;
     steps.push({ name: `open ${cfg.route || '/'}`, status: 'passed', action: 'open', frame: initialLoading ? undefined : await frame() });
     for (const s of cfg.steps || []) {
       const name = s.name || `${s.action} ${s.selector || ''}`.trim();
       const box = await boxOf(s.selector);
       try {
+        if (needsSelector.has(s.action) && (typeof s.selector !== 'string' || !s.selector.trim()))
+          throw new Error(`Bước ${s.action} cần selector.`);
         if (s.action === 'click') await page.click(s.selector, { timeout: remaining(12_000) });
         else if (s.action === 'fill') await page.fill(s.selector, s.value ?? '', { timeout: remaining(12_000) });
         else if (s.action === 'select') await page.selectOption(s.selector, s.value, { timeout: remaining(12_000) });
@@ -220,12 +225,12 @@ async function main() {
         }
         else if (s.action === 'expectText') {
           const literal = String(s.text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const target = page.locator(s.selector).first();
+          const target = page.locator(s.selector);
           try {
-            await target.filter({ hasText: new RegExp(literal) }).waitFor({ state: 'visible', timeout: remaining(12_000) });
+            await target.filter({ hasText: new RegExp(literal) }).first().waitFor({ state: 'visible', timeout: remaining(dataMs) });
           } catch (error) {
             if (error.name !== 'TimeoutError') throw error;
-            const actual = await target.textContent({ timeout: remaining(500) }).catch(() => null);
+            const actual = await target.first().textContent({ timeout: remaining(500) }).catch(() => null);
             throw new Error(`Không thấy "${s.text}" trong ${s.selector}. Nội dung thấy được: ${actual?.trim().slice(0, 500) || 'không có'}`);
           }
         } else if (s.action === 'expectVisibleInViewport') {
@@ -255,7 +260,7 @@ async function main() {
           const hits = [...consoleLines.values()].filter((l) => (!s.level || l.type === s.level) && re.test(l.text));
           const count = hits.reduce((sum, hit) => sum + hit.count, 0);
           if (count) throw new Error(`Có ${count} dòng console${s.level ? ` mức ${s.level}` : ''}${s.pattern ? ` khớp /${s.pattern}/` : ''}: ${hits[0].text}`);
-        } else if (s.action === 'wait') await page.waitForTimeout(Math.max(0, Math.min(3000, Number(s.ms) || 300)));
+        } else if (s.action === 'wait') await page.waitForTimeout(Math.max(0, Math.min(10_000, Number(s.ms) || 300)));
         else throw new Error('Unsupported browser action');
         steps.push({ name, status: 'passed', action: s.action, box, frame: await frame() });
       } catch (e) {
@@ -270,6 +275,7 @@ async function main() {
   }
   fs.mkdirSync(cfg.outDir, { recursive: true });
   let captureError = null;
+  let captureIssue = null;
   let firstRoute;
   const routeNow = () => {
     const url = new URL(page.url());
@@ -278,32 +284,46 @@ async function main() {
   if (cfg.capture !== false && steps.some((step) => step.action === 'open' && step.status === 'passed')) {
     try {
       const ready = cfg.evidence?.readySelector || null;
-      captureError = cfg.evidence ? await settle(dataMs, ready, 800) : null;
+      const readiness = cfg.evidence ? await settle(dataMs, ready, 800) : null;
+      captureError = readiness?.reason ?? null;
+      captureIssue = readiness?.issue ?? null;
       if (!captureError) {
-        firstRoute = routeNow();
-        if (!firstRoute) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
-        await page.screenshot({ path: path.join(cfg.outDir, 'screenshot.png'), animations: 'disabled', timeout: remaining(8_000) });
-        if (cfg.evidence) {
-          await page.waitForTimeout(remaining(2_000));
-          const lateError = await settle(Math.min(dataMs, 15_000), ready, 800);
-          if (!lateError && routeNow() === firstRoute)
-            await page.screenshot({ path: path.join(cfg.outDir, 'screenshot-later.png'), animations: 'disabled', timeout: remaining(8_000) });
+        const current = routeNow();
+        if (!current) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
+        if (cfg.evidence?.expectedRoute && routePath(new URL(current, base)) !== routePath(new URL(cfg.evidence.expectedRoute, base))) {
+          captureIssue = 'wrong_route';
+          throw new Error(`Trang cần chụp là ${cfg.evidence.expectedRoute}, nhưng đang ở ${current}.`);
         }
+        const capture = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
+        if (!capture && ready)
+          await page.locator(ready).first().scrollIntoViewIfNeeded({ timeout: remaining(8_000) });
+        const options = { path: path.join(cfg.outDir, 'screenshot.png'), animations: 'disabled', timeout: remaining(8_000) };
+        if (capture) await capture.screenshot(options);
+        else await page.screenshot(options);
+        firstRoute = current;
       }
     } catch (e) {
+      captureIssue ??= 'target_capture';
       captureError = String(e.message || e).split('\n')[0];
     }
   }
   let trace = null;
-  if (tracing) { trace = path.join(cfg.outDir, 'trace.zip'); await context.tracing.stop({ path: trace }).catch(() => { trace = null; }); }
+  if (tracing) {
+    if (status !== 'passed' || captureError || !cfg.evidence || cfg.evidence.keepTraceOnSuccess)
+      trace = path.join(cfg.outDir, 'trace.zip');
+    await context.tracing.stop(trace ? { path: trace } : {}).catch(() => { trace = null; });
+  }
   const pageRoute = firstRoute || routeNow();
   // What a person would see now: the title and the visible text (the start of it), to tell a blank or error page from a real one.
   let pageInfo = null;
   try {
-    pageInfo = await page.evaluate(() => ({ title: document.title, text: (document.body?.innerText || '').trim().slice(0, 2000), elements: document.querySelectorAll('body *').length }));
+    pageInfo = await page.evaluate(() => ({ title: document.title, text: (document.body?.innerText || '').trim().slice(0, 2000), elements: document.querySelectorAll('body *').length,
+      controls: [...document.querySelectorAll('a[href],button,[role=tab]')].filter(el => el.getClientRects().length > 0)
+        .slice(0, 25).map(el => ({ tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 100),
+          id: el.id.slice(0, 100) || undefined, testId: el.getAttribute('data-testid')?.slice(0, 100), href: el.getAttribute('href')?.split(/[?#]/)[0]?.slice(0, 160) })) }));
   } catch { /* the page is gone */ }
   await browser.close();
   forwarder.close();
-  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
+  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
 }
 main().catch((e) => { console.log('PRQ_RESULT ' + JSON.stringify({ status: 'error', steps: [{ name: 'runner', status: 'error', error: String(e) }], console: [] })); });

@@ -507,9 +507,7 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
     }
 
     /// <summary>
-    /// Runs a start step. When the runner or the machine fails, nothing is retried blindly: the agent reads the failure and
-    /// either stops (retrying cannot help) or the person chooses (wait and retry, retry now, stop). Nobody choosing within
-    /// the time limit stops the session. A step is tried again at most the configured number of times (4 by default).
+    /// Runs a start step, automatically recovering from known temporary runner failures before asking for a decision.
     /// </summary>
     private async Task<T> RetryStartAsync<T>(Guid sessionId, Func<Task<T>> action, CancellationToken ct)
     {
@@ -537,6 +535,15 @@ public sealed class RunboxEngine(IServiceScopeFactory scopes, RunboxLive live, R
         var max = await advisor.MaxRetriesAsync(ct);
         var reason = RetryAdvisor.Reason(ex);
         if (st.Trial is { } trial) reason = trial.Redact(reason);
+        if (RetryAdvisor.AutomaticDelay(ex, attempt, max) is { } delay)
+        {
+            previous.Add($"lần {attempt}: {reason}");
+            await SetStatus(sessionId, "Restarting");
+            await events.AppendAsync(sessionId, Channels.Env, "env.restarting", new
+            { message = $"{reason}. Tôi sẽ tự thử lại sau {RetryAdvisor.Describe(delay)} (lần {attempt + 1}/{max + 1})." });
+            await Task.Delay(TimeSpan.FromSeconds(delay), ct);
+            return;
+        }
         var boot = ex as RunboxBootFailed;
         var facts = new FailureFacts(boot is null ? "runner" : "boot", reason, boot?.Step, boot?.LogTail, attempt, max, previous, runner.Id);
         await events.AppendAsync(sessionId, Channels.Env, "env.diagnosing", new { message = $"{reason}. Tôi đang phân tích lỗi để đề xuất hướng tiếp theo." });

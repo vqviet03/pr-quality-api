@@ -224,13 +224,23 @@ public sealed class SolutionCheckWithoutRunnerTests(ApiFactory f) : SolutionChec
         using (var scope = F.Services.CreateScope())
         {
             var projects = scope.ServiceProvider.GetRequiredService<ProjectsDbContext>();
-            var repo = await projects.Pulls.Where(p => p.Id == Guid.Parse(prId)).Select(p => p.RepoId).SingleAsync();
+            var pull = await projects.Pulls.Where(p => p.Id == Guid.Parse(prId)).Select(p => new { p.RepoId, p.HeadSha }).SingleAsync();
+            var repo = pull.RepoId;
             await projects.Runtimes.Where(r => r.RepoId == repo).ExecuteUpdateAsync(u => u.SetProperty(r => r.ConfigJson, "{}"));
             var execution = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
             await execution.Environments.Where(e => e.RepoId == repo).ExecuteDeleteAsync();
             var org = await projects.Repos.Where(r => r.Id == repo).Select(r => r.OrgId).SingleAsync();
             execution.Environments.Add(new RunboxEnvironment { RepoId = repo, OrgId = org, Status = "failed" });
             await execution.SaveChangesAsync();
+            var jobs = scope.ServiceProvider.GetRequiredService<JobsDbContext>();
+            var now = DateTimeOffset.UtcNow;
+            jobs.Jobs.Add(new Job
+            {
+                Id = Guid.NewGuid(), OrgId = org, Kind = RunboxSetupHandler.JobKind, Status = JobStatus.Failed,
+                IdempotencyKey = $"{RunboxSetupHandler.JobKind}:{repo}:auto:{pull.HeadSha}",
+                CreatedAt = now, UpdatedAt = now, RunAfter = now,
+            });
+            await jobs.SaveChangesAsync();
         }
         await (await owner.Post($"/v1/solutions/{id}/check")).Data();
         var done = (await Done(owner, id)).GetProperty("check");

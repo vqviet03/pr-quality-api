@@ -1326,13 +1326,20 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
         }
         catch (Exception ex) when (RetryAdvisor.IsTransient(ex) && !ctx.CancellationToken.IsCancellationRequested)
         {
-            // Nobody watches a setup: the agent reads the failure, and a passing one is tried once more after the wait it suggests.
-            // After that the setup stops with the reading; "Thiết lập lại" starts it again.
+            // Retry known transient infrastructure failures, then let the advisor handle ambiguous failures.
             var cp = ctx.Checkpoint<RunboxSetupCheckpoint>();
             cp.Retries++;
             var reason = RetryAdvisor.Reason(ex);
             var boot = ex as RunboxBootFailed;
             var max = await advisor.MaxRetriesAsync(CancellationToken.None);
+            if (RetryAdvisor.AutomaticDelay(ex, cp.Retries, max) is { } delay)
+            {
+                cp.Failures.Add($"lần {cp.Retries}: {reason}");
+                if (!await ctx.SaveCheckpointAsync(cp)) return new JobOutcome.Cancelled();
+                await envs.RecordAsync(repo.Id, "setup", false, "setup", $"{reason}. Tôi sẽ tự thử lại sau {RetryAdvisor.Describe(delay)}.",
+                    null, p.RequestedBy, "setting_up", null, null, CancellationToken.None);
+                return new JobOutcome.WaitUntil(clock.UtcNow.AddSeconds(delay), "retry_infrastructure");
+            }
             var advice = await advisor.AdviseAsync(repo.OrgId, repo.Id,
                 new FailureFacts(boot is null ? "runner" : "boot", reason, boot?.Step, boot?.LogTail, cp.Retries, max, cp.Failures.ToList(), runner.Id), CancellationToken.None);
             cp.Failures.Add($"lần {cp.Retries}: {reason} — {advice.Summary}");
@@ -1377,16 +1384,22 @@ public sealed class RunboxSetupHandler(ProjectsDbContext projects, AccessDbConte
         var context = RunboxEnvironments.SetupContext(repo, files);
         EnvProposal proposal;
         try { proposal = await agent.ProposeAsync(repo.OrgId, repo.Id, context, ct); }
-        catch (TransientAiException)
+        catch (Exception ex) when (ex is TransientAiException or AiOutputException)
         {
             var (profile, saved) = await envs.ProfileAsync(repo.Id, ct);
-            if (!RunboxProfiles.IsConfigured(profile.ConfigJson)) throw;
-            await envs.RecordAsync(repo.Id, "setup", true, "profile", "Chưa tạo được hồ sơ hợp lệ. Tôi sẽ thử lại với hồ sơ đã lưu.", null, by, null, null, null, ct);
-            return saved;
-        }
-        catch (AiOutputException ex)
-        {
-            await envs.RecordAsync(repo.Id, "setup", false, "analyze", $"AI đề xuất hồ sơ không đúng yêu cầu sau {ex.Attempts} lần: {string.Join("; ", ex.Errors.Take(5))}", null, by, "failed", null, null, ct);
+            var fallback = RunboxProfiles.IsConfigured(profile.ConfigJson) ? saved : RunboxFallback.Detect(files);
+            if (fallback is not null)
+            {
+                fallback.BrowserRoles = saved.BrowserRoles;
+                fallback.SecretEnv = saved.SecretEnv;
+                if (saved.RunnerKind == "vm") fallback.RunnerKind = "vm";
+                await envs.RecordAsync(repo.Id, "setup", true, "profile", "Chưa nhận được hồ sơ hợp lệ. Tôi sẽ thử hồ sơ đã lưu hoặc lệnh tìm được từ repository.",
+                    null, by, null, null, null, ct);
+                return fallback;
+            }
+            if (ex is not AiOutputException invalid) throw;
+            await envs.RecordAsync(repo.Id, "setup", false, "analyze",
+                $"Chưa có hồ sơ hợp lệ sau {invalid.Attempts} lần: {string.Join("; ", invalid.Errors.Take(5))}", null, by, "failed", null, null, ct);
             return null;
         }
         var blocker = mockOnly ? MockCoverage.Blocker(proposal) : null;
