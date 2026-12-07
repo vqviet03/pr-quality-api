@@ -492,8 +492,11 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             var shot = await ReadScreenshot("screenshot.png");
             var later = await ReadScreenshot("screenshot-later.png");
             var detail = await ReadScreenshot("screenshot-detail.png");
+            var annotated = await ReadScreenshot("screenshot-annotated.png");
+            var videoFile = new FileInfo(Path.Combine(outDir, "video.webm"));
+            var video = videoFile.Exists && videoFile.Length is > 0 and <= BrowserResult.MaxVideoBytes ? await File.ReadAllBytesAsync(videoFile.FullName, ct) : null;
             var trace = result.TryGetProperty("trace", out var t) && t.ValueKind == JsonValueKind.String && t.GetString() is { } tp && File.Exists(tp) ? await File.ReadAllBytesAsync(tp, ct) : null;
-            return new BrowserResult(result, shot, trace, later, detail);
+            return new BrowserResult(result, shot, trace, later, detail, annotated, video);
         }
         finally
         {

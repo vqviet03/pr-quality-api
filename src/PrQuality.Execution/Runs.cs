@@ -285,7 +285,8 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     var traceRequested = Flag("trace");
                     var capture = privateRuntime ? null : new BrowserCaptureOptions(
                         Field("readySelector"), Timeout("navigationTimeoutMs", 60_000), Timeout("dataTimeoutMs", 45_000),
-                        Field("expectedRoute"), Field("captureSelector"), RecordSteps: recordReplay || Flag("recordSteps"), KeepTraceOnSuccess: traceRequested);
+                        Field("expectedRoute"), Field("captureSelector"), RecordSteps: recordReplay || Flag("recordSteps"), KeepTraceOnSuccess: traceRequested,
+                        Video: !cfg.TryGetValue("video", out var vid) || vid.ValueKind != System.Text.Json.JsonValueKind.False);
                     string? Field(string name) => cfg.TryGetValue(name, out var field) && field.ValueKind == System.Text.Json.JsonValueKind.String ? field.GetString() : null;
                     bool Flag(string name) => cfg.TryGetValue(name, out var field) && field.ValueKind == System.Text.Json.JsonValueKind.True;
                     int Timeout(string name, int fallback) => cfg.TryGetValue(name, out var t) && t.ValueKind == System.Text.Json.JsonValueKind.Number && t.TryGetInt32(out var ms)
@@ -298,7 +299,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     VisualEvidenceInspector.Inspection? inspection = null;
                     var (captureRoute, captureSteps) = (route, baseSteps);
                     var seenCaptures = new HashSet<string>();
-                    var appliedAdjustments = new HashSet<(string? Route, string? Selector, string? Click, int? Wait)>();
+                    var appliedAdjustments = new HashSet<(string? Route, string? Selector, string? Click, int? Wait, string? Zoom)>();
                     var attempt = 0;
                     while (true)
                     {
@@ -319,11 +320,14 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                             continue;
                         }
                         inspection = await inspector.LookAsync(orgId, repoId, browse, captureRoute, viewport, purpose, ParseSteps(browse.Result), ct);
-                        if (inspection.Passed || inspection.Retry is not { } retry || attempt >= VisualEvidenceInspector.MaxAttempts) break;
-                        if (!appliedAdjustments.Add((retry.Route, retry.ReadySelector, retry.Click, retry.WaitMs))) break;
+                        // A usable image with a region the inspector could not read is captured again, zoomed on that region, before it is judged.
+                        if (inspection.Retry is not { } retry || attempt >= VisualEvidenceInspector.MaxAttempts) break;
+                        if (inspection.Passed && retry.Zoom is null) break;
+                        if (!appliedAdjustments.Add((retry.Route, retry.ReadySelector, retry.Click, retry.WaitMs, retry.Zoom))) break;
                         var nextRoute = retry.Route ?? captureRoute;
                         var nextSteps = VisualEvidenceInspector.Adjust(captureSteps, retry, beforeSteps: !ParseSteps(browse.Result).All(s => s.Status == "passed"));
                         var nextCapture = retry.ReadySelector is { } sel ? capture! with { ReadySelector = sel } : capture;
+                        if (retry.Zoom is { } zoom && nextCapture is not null) nextCapture = nextCapture with { CaptureSelector = zoom };
                         if (nextCapture is not null)
                             nextCapture = VisualEvidenceInspector.AlignRetryCapture(nextCapture, captureRoute, observed.Route, retry);
                         if (seenCaptures.Contains(Json.Serialize(new { captureRoute = nextRoute, captureSteps = nextSteps, capture = nextCapture }))) break;
@@ -373,6 +377,10 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         if (inspection.Image is { } shot)
                             pending.Add(new("screenshot", $"{s.Name} · {visual.Route} · {viewport[0]}×{viewport[1]}.png", "image/png", shot, 30));
                     }
+                    if (!privateRuntime && browse.AnnotatedScreenshot is { } marked)
+                        pending.Add(new("annotated", $"{s.Name} · {route} · {viewport[0]}×{viewport[1]} · đánh dấu lỗi đo được.png", "image/png", marked, 30));
+                    if (!privateRuntime && browse.Video is { } recording)
+                        pending.Add(new("video", $"{s.Name} · {viewport[0]}×{viewport[1]}.webm", "video/webm", recording, 14));
                     if (!privateRuntime && (status != "passed" || traceRequested) && browse.Trace is { Length: <= 10_000_000 } trace)
                         pending.Add(new("trace", $"{s.Name} · trace.zip", "application/zip", trace, 14));
                     break;
