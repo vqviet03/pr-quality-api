@@ -207,7 +207,7 @@ public sealed record GeneratedAnswer(string Code, string Name, [property: Allowe
         Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role, ReadySelector, VisualPurpose, ExpectedRoute, CaptureSelector);
 }
 public sealed record StepAnswer([property: AllowedValues("click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait")] string Action,
-    string? Selector, string? Value, string? Text, string? Pattern, string? Level, int? Ms, string Name)
+    string? Selector, string? Value, string? Text, string? Pattern, string? Level, int? Ms, string Name, bool? InitialViewport = null)
 {
     public Dictionary<string, object?> ToObject()
     {
@@ -218,6 +218,7 @@ public sealed record StepAnswer([property: AllowedValues("click", "fill", "selec
         if (Pattern is not null) o["pattern"] = Pattern;
         if (Level is not null) o["level"] = Level;
         if (Ms is not null) o["ms"] = Ms;
+        if (Action == "expectVisibleInViewport" && InitialViewport == true) o["initialViewport"] = true;
         return o;
     }
 }
@@ -237,7 +238,7 @@ public sealed class PlannerRules
     public const string Format =
         " Rules for the answer: plan: exactly one entry per criterion code listed; scenarioIds only from the listed scenarios (else []); note: what is missing when no scenario and no test covers it, else null. " +
         "generated: tests you write (or []); each test: code (a listed criterion or finding code, or PAGE for a screenshot only), name, kind playwright|http|command, and only the fields of its kind (others null): " +
-        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), readySelector (a CSS selector for the specific loaded content, never the generic page shell; required for PAGE), expectedRoute (the final app path after the steps, or null if unchanged), captureSelector (the visible section to capture, or null for the viewport), visualPurpose (what issue, criterion or change the screenshot should demonstrate), steps (action, selector for click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, name); " +
+        "playwright: route (an app path starting with /), viewport [width,height] (240-2560), role (a listed role or null), readySelector (a CSS selector for the specific loaded content, never the generic page shell; required for PAGE), expectedRoute (the final app path after the steps, or null if unchanged), captureSelector (the section to inspect in detail, or null for only page context), visualPurpose (what issue, criterion or change the screenshot should demonstrate), steps (action, selector for click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport, value for fill|select, text for expectText, pattern/level for expectNoConsole, ms for wait, initialViewport=true only when the requirement demands visibility before scrolling, name); " +
         "http: method GET|POST|PUT|PATCH|DELETE, path (app path), body (a JSON text or null), expectStatus 100-599; command: command (one line), stdin or null, expectOutput or null. " +
         "mocks: [{mockId, scenario}] only from the listed mocks, else []. " +
         "Common mistakes the app rejects: a full URL as route or path (use /groups, not http://localhost/groups); a role that is not listed; a scenarioId you made up; " +

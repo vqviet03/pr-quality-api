@@ -207,7 +207,7 @@ async function main() {
     steps.push({ name: `open ${cfg.route || '/'}`, status: 'passed', action: 'open', frame: initialLoading ? undefined : await frame() });
     for (const s of cfg.steps || []) {
       const name = s.name || `${s.action} ${s.selector || ''}`.trim();
-      const box = await boxOf(s.selector);
+      let box = await boxOf(s.selector);
       try {
         if (needsSelector.has(s.action) && (typeof s.selector !== 'string' || !s.selector.trim()))
           throw new Error(`Bước ${s.action} cần selector.`);
@@ -234,24 +234,37 @@ async function main() {
             throw new Error(`Không thấy "${s.text}" trong ${s.selector}. Nội dung thấy được: ${actual?.trim().slice(0, 500) || 'không có'}`);
           }
         } else if (s.action === 'expectVisibleInViewport') {
-          const el = await page.waitForSelector(s.selector, { state: 'visible', timeout: remaining(12_000) });
-          const box = await el.boundingBox();
+          const el = page.locator(s.selector).first();
+          await el.waitFor({ state: 'visible', timeout: remaining(12_000) });
+          const bounds = await el.boundingBox({ timeout: remaining(3_000) });
           const vw = page.viewportSize().width;
-          const info = await page.evaluate((sel) => {
-            const e = document.querySelector(sel);
+          const vh = page.viewportSize().height;
+          if (!s.initialViewport && bounds && bounds.x >= 0 && bounds.x + bounds.width <= vw + 0.5 &&
+              (bounds.y < 0 || bounds.y + bounds.height > vh + 0.5)) {
+            await el.evaluate(target => target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }));
+          }
+          box = await boxOf(s.selector);
+          const info = await el.evaluate(e => {
             const r = e.getBoundingClientRect();
-            const cx = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1);
-            const cy = r.top + r.height / 2;
-            const hit = document.elementFromPoint(cx, cy);
+            const left = Math.max(0, r.left);
+            const right = Math.min(innerWidth, r.right);
+            const top = Math.max(0, r.top);
+            const bottom = Math.min(innerHeight, r.bottom);
+            const outside = bottom <= top || right <= left;
+            const hit = outside ? null : document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
             let clipped = false;
             for (let p = e.parentElement; p; p = p.parentElement) {
-              const cs = getComputedStyle(p);
-              if (cs.overflowX !== 'visible') { const pr = p.getBoundingClientRect(); if (r.right > pr.right + 0.5 || r.left < pr.left - 0.5) clipped = true; }
+              if (getComputedStyle(p).overflowX !== 'visible') {
+                const pr = p.getBoundingClientRect();
+                if (r.right > pr.right + 0.5 || r.left < pr.left - 0.5) clipped = true;
+              }
             }
-            return { covered: !(hit === e || e.contains(hit)), clipped, scrollWidth: document.documentElement.scrollWidth, innerWidth };
-          }, s.selector);
+            return { outside, covered: hit !== null && hit !== e && !e.contains(hit), clipped };
+          });
           const problems = [];
-          if (!box || box.x < 0 || box.x + box.width > vw + 0.5) problems.push(`nằm ngoài viewport (${box ? Math.round(box.x) + '..' + Math.round(box.x + box.width) : '?'} / ${vw}px)`);
+          if (!box || box.x < 0 || box.x + box.w > vw + 0.5 || info.outside ||
+              (s.initialViewport && (box.y < 0 || box.y + box.h > vh + 0.5)))
+            problems.push('nằm ngoài viewport');
           if (info.clipped) problems.push('bị cắt bởi vùng chứa');
           if (info.covered) problems.push('bị phần tử khác che');
           if (problems.length) throw new Error(`${s.selector} ${problems.join(', ')}`);

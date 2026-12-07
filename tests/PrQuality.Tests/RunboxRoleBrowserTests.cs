@@ -82,6 +82,15 @@ public sealed class RunboxRoleBrowserTests
             Assert.Null(targeted.Trace);
             Assert.All(targeted.Result.GetProperty("steps").EnumerateArray(), s => Assert.False(s.TryGetProperty("frame", out _)));
 
+            var belowFold = JsonSerializer.SerializeToElement(new[] { new { action = "expectVisibleInViewport", selector = "#export" } });
+            var scrolled = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], belowFold, false, role, Capture: false), default);
+            Assert.Equal("passed", scrolled.Result.GetProperty("status").GetString());
+            var strict = JsonSerializer.SerializeToElement(new[] { new { action = "expectVisibleInViewport", selector = "#export", initialViewport = true } });
+            var beforeScroll = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], strict, false, role, Capture: false), default);
+            var failure = beforeScroll.Result.GetProperty("steps")[2].GetProperty("error").GetString();
+            Assert.Contains("nằm ngoài viewport", failure);
+            Assert.DoesNotContain("bị phần tử khác che", failure);
+
             var wrongPage = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, false, role,
                 Evidence: new("#missing-target", DataTimeoutMs: 5_000, ExpectedRoute: "/elsewhere")), default);
             Assert.Null(wrongPage.Screenshot);

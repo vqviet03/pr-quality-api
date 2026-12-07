@@ -36,6 +36,7 @@ public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, s
     [System.Text.Json.Serialization.JsonIgnore]
     public bool CredentialRejected { get; init; }
     public VisualEvidence? Visual { get; init; }
+    public string? ChecksStatus { get; init; }
     /// <summary>What the page showed and asked the network for: the evidence the environment agent reads when a page did not render.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public PageEvidence? Page { get; init; }
@@ -267,6 +268,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
         string status;
         var credentialRejected = false;
         VisualEvidence? visual = null;
+        string? checksStatus = null;
         PageEvidence? page = null;
         try
         {
@@ -322,6 +324,8 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         var nextRoute = retry.Route ?? captureRoute;
                         var nextSteps = VisualEvidenceInspector.Adjust(captureSteps, retry, beforeSteps: !ParseSteps(browse.Result).All(s => s.Status == "passed"));
                         var nextCapture = retry.ReadySelector is { } sel ? capture! with { ReadySelector = sel } : capture;
+                        if (nextCapture is not null)
+                            nextCapture = VisualEvidenceInspector.AlignRetryCapture(nextCapture, captureRoute, observed.Route, retry);
                         if (seenCaptures.Contains(Json.Serialize(new { captureRoute = nextRoute, captureSteps = nextSteps, capture = nextCapture }))) break;
                         await onLog("system", "info", $"Ảnh lần {attempt} chưa đạt: {inspection.Evidence.Caption} Chụp lại: {retry.Reason}");
                         (captureRoute, captureSteps, capture) = (nextRoute, nextSteps, nextCapture);
@@ -329,12 +333,13 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     route = captureRoute;
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
+                    checksStatus = status;
                     if (!privateRuntime) page = PageEvidence.From(result, route, viewport, browse.Screenshot);
                     // A page that never showed its content proves nothing: the scenario cannot pass on it, whatever its steps said.
                     if (status == "passed" && capture is not null && page?.CaptureError is { } notShown)
                     {
                         status = "error";
-                        steps.Add(new StepResult("Trang hiển thị nội dung", "error", $"Trang không hiển thị được nội dung nên không dùng làm bằng chứng: {notShown}"));
+                        steps.Add(new StepResult("Xác nhận ảnh bằng chứng", "error", notShown));
                     }
                     foreach (var step in result.GetProperty("steps").EnumerateArray())
                     {
@@ -422,7 +427,7 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
             await onLog("system", "error", $"{s.Name}: {error}");
         }
         var outcome = new ScenarioResult(s.Id, s.Name, s.Kind, status, sw.ElapsedMilliseconds, steps, evidence, tags)
-        { CredentialRejected = credentialRejected, Visual = visual, Page = page };
+        { CredentialRejected = credentialRejected, Visual = visual, Page = page, ChecksStatus = checksStatus };
         outcome.PendingBrowserArtifacts.AddRange(pending);
         if (!deferBrowserArtifacts) await artifacts.PublishBrowserAsync(orgId, repoId, runId, sessionId, sha, version, outcome, ct);
         return outcome;

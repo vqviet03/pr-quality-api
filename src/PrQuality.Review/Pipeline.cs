@@ -161,7 +161,7 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
             {
                 var result = results.FirstOrDefault(r => r.ScenarioId == g.Id);
                 if (result is null) continue;
-                if (g.Code == GeneratedTests.Page) { screens.Add(new ReviewScreen(g.Name.Replace("[AI] ", ""), result.Status, result.EvidenceIds, result.Visual, result.Steps)); continue; }
+                if (g.Code == GeneratedTests.Page) { screens.Add(new ReviewScreen(g.Name.Replace("[AI] ", ""), result.Status, result.EvidenceIds, result.Visual, result.Steps, result.ChecksStatus)); continue; }
                 if (findings.FirstOrDefault(f => f.Code == g.Code) is not { } f) continue;
                 var label = result.Status switch { "failed" => "Tái hiện khi chạy app", "passed" => "Chạy app không thấy lỗi", _ => "Không chạy được kịch bản" };
                 var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
