@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -38,7 +39,7 @@ public sealed class RunboxRoleBrowserTests
                 res.end('<p>Console fixture</p><script>for (let i=0;i<2166;i++) console.error("Missing mock");console.error("Different problem");</script>');
               } else if (req.headers.cookie === 'role=manager') {
                 res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                res.end('<span id="role">Manager</span><button id="export">Export</button>');
+                res.end('<span id="role">Manager</span><main style="height:1400px">Report</main><button id="export">Export</button>');
               } else {
                 res.writeHead(302, { Location: '/login' });
                 res.end();
@@ -70,6 +71,12 @@ public sealed class RunboxRoleBrowserTests
             var targeted = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role,
                 Evidence: new("text=Export", ExpectedRoute: "/home", CaptureSelector: "#export")), default);
             Assert.NotNull(targeted.Screenshot);
+            Assert.Equal("full_page", targeted.CaptureScope);
+            Assert.Equal(1600, BinaryPrimitives.ReadInt32BigEndian(targeted.Screenshot.AsSpan(16, 4)));
+            Assert.True(BinaryPrimitives.ReadInt32BigEndian(targeted.Screenshot.AsSpan(20, 4)) >= 2800);
+            Assert.NotNull(targeted.DetailScreenshot);
+            Assert.Equal(1600, BinaryPrimitives.ReadInt32BigEndian(targeted.DetailScreenshot.AsSpan(16, 4)));
+            Assert.Equal(1200, BinaryPrimitives.ReadInt32BigEndian(targeted.DetailScreenshot.AsSpan(20, 4)));
             Assert.Null(targeted.LaterScreenshot);
             Assert.Null(targeted.Trace);
             Assert.All(targeted.Result.GetProperty("steps").EnumerateArray(), s => Assert.False(s.TryGetProperty("frame", out _)));

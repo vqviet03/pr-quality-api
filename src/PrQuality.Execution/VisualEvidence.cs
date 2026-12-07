@@ -58,6 +58,15 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
             return new(Missing("unusable", reason ?? "Trang chưa có ảnh chụp đủ điều kiện kiểm tra."), null, null);
         var controls = browse.Result.TryGetProperty("page", out var info) && info.ValueKind == System.Text.Json.JsonValueKind.Object &&
             info.TryGetProperty("controls", out var visible) ? visible.GetRawText() : "[]";
+        var scope = browse.CaptureScope switch
+        {
+            "full_page" => "toàn trang",
+            "viewport" => "phần đang hiển thị",
+            _ => "phạm vi không xác định"
+        };
+        var modelImages = images.Select((data, i) => new ModelImage("image/png", data, $"Ảnh {i + 1} · {actualRoute} · {scope}")).ToList();
+        if (browse.DetailScreenshot is { } detail && modelImages.Count > 0)
+            modelImages.Add(new ModelImage("image/png", detail, "Ảnh chi tiết PNG 2× của vùng đang hiển thị trong ảnh 1"));
         try
         {
             var result = await agents.RunStructuredAsync<VisualAnswer>(orgId, repoId, AgentRole.VisualInspector,
@@ -65,7 +74,9 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 "When there is no image, return status unusable and candidate null. Use the observed route, controls and failing steps to propose a recovery only if the evidence supports it. " +
                 "Select the first candidate that shows the intended page with loaded content (including a legitimate empty or error state if it is part of the test). " +
                 "An image with the visible defect under test can be usable evidence. Do not accept a spinner, skeleton, blank page or unrelated login screen. " +
-                "If the first is incomplete, inspect the later candidate. Return unusable and candidate null if none is usable. " +
+                "If the first is incomplete, inspect any other numbered candidate. Return unusable and candidate null if none is usable. " +
+                "An unnumbered 2× viewport image is supplementary detail for candidate 1. Use it to read small text and inspect the target region. " +
+                "Never cite content outside the supplied coverage or treat unreadable details as a defect. " +
                 "For a usable image, report visible layout issues like clipping, overlap, off-screen controls, broken assets or a reproducible error state. " +
                 "Return issues=[] and put observations in observations. Return status issues if observations are present, otherwise ready. " +
                 "For each observation provide location (specific visible region or control), description (what was expected and what is visible), severity and certainty. " +
@@ -77,11 +88,11 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 "that does not show that part is shows=false. When shows is false or no image is usable, give retry: a short Vietnamese reason and at most one of each " +
                 "adjustment that would reach the right state — route (a path starting with /), readySelector (a CSS selector to wait for), click (a CSS selector to click first), " +
                 "waitMs (100-10000). Give retry null when nothing would help, and say why in the caption.",
-                $"Start route {route}. Capture route {actualRoute}. Viewport {viewport[0]}×{viewport[1]}. Purpose: {purpose}\n" +
+                $"Start route {route}. Capture route {actualRoute}. Viewport {viewport[0]}×{viewport[1]}. Capture coverage: {scope}. Selectable candidates: {images.Count}. Purpose: {purpose}\n" +
                 $"Capture problem: {reason ?? "none"}\n{page.Describe(1000)}\nObserved controls: {controls}\n" +
                 "Observed steps:\n" + string.Join("\n", steps.Take(24).Select(s => $"{s.Name}: {s.Status} {s.Error}")),
-                new VisualFixtureContext(images.Count, purpose), [], ct,
-                new AgentCallOptions(Images: images.Select((data, i) => new ModelImage("image/png", data, $"Ảnh {i + 1} · {actualRoute} · {viewport[0]}×{viewport[1]}")).ToList(),
+                new VisualFixtureContext(images.Count, purpose, modelImages.Count), [], ct,
+                new AgentCallOptions(Images: modelImages,
                     Activity: "inspect_screenshot"), validate: a => Check(a, images.Count), maxRepairs: 1);
             var answer = result.Value;
             var retry = answer.Retry is { } rt && Usable(rt) ? rt : null;
@@ -98,7 +109,10 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 .Distinct().Take(6).ToArray();
             var issues = observations.Select(o => o.Description).ToArray();
             var status = issues.Length == 0 ? "ready" : "issues";
-            return new(new VisualEvidence(status, answer.Caption.Trim(), actualRoute, viewport, purpose, issues, number,
+            var caption = browse.CaptureScope == "viewport"
+                ? $"{answer.Caption.Trim()} Ảnh chỉ bao phủ vùng đang hiển thị."
+                : answer.Caption.Trim();
+            return new(new VisualEvidence(status, caption, actualRoute, viewport, purpose, issues, number,
                 Observations: observations), images[number - 1], null);
         }
         catch (Exception ex) when (ex is AiOutputException or TransientAiException or AppException)
@@ -147,11 +161,11 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
     }
 }
 
-public sealed record VisualFixtureContext(int Candidates, string Purpose);
+public sealed record VisualFixtureContext(int Candidates, string Purpose, int? Images = null);
 public sealed class VisualEvidenceFixture : IFixtureResponder
 {
     public string Role => AgentRole.VisualInspector.Name;
-    public string Respond(ModelRequest r) => r.Context is VisualFixtureContext c && c.Candidates > 0 && r.Images.Count == c.Candidates
+    public string Respond(ModelRequest r) => r.Context is VisualFixtureContext c && c.Candidates > 0 && r.Images.Count == (c.Images ?? c.Candidates)
         ? Json.Serialize(new VisualAnswer("ready", 1, $"Ảnh fixture cho {c.Purpose}.", [], true))
         : Json.Serialize(new VisualAnswer("unusable", null, "Không có ảnh để đối chiếu.", []));
 }

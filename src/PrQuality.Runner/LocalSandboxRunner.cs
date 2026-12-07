@@ -487,12 +487,13 @@ public sealed partial class LocalSandboxRunner(IConfiguration config, ILogger<Lo
             async Task<byte[]?> ReadScreenshot(string file)
             {
                 var source = new FileInfo(Path.Combine(outDir, file));
-                return source.Exists && source.Length is > 0 and <= 1_500_000 ? await File.ReadAllBytesAsync(source.FullName, ct) : null;
+                return source.Exists && source.Length is > 0 and <= BrowserResult.MaxScreenshotBytes ? await File.ReadAllBytesAsync(source.FullName, ct) : null;
             }
             var shot = await ReadScreenshot("screenshot.png");
             var later = await ReadScreenshot("screenshot-later.png");
+            var detail = await ReadScreenshot("screenshot-detail.png");
             var trace = result.TryGetProperty("trace", out var t) && t.ValueKind == JsonValueKind.String && t.GetString() is { } tp && File.Exists(tp) ? await File.ReadAllBytesAsync(tp, ct) : null;
-            return new BrowserResult(result, shot, trace, later);
+            return new BrowserResult(result, shot, trace, later, detail);
         }
         finally
         {

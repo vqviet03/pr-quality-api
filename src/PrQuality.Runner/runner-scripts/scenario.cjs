@@ -17,7 +17,7 @@ async function main() {
   const browser = await chromium.launch();
   await new Promise((r) => forwarder.listen(0, '127.0.0.1', r));
   const port = forwarder.address().port;
-  const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+  const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 2, serviceWorkers: 'block' });
   const page = await context.newPage();
   const consoleLines = new Map();
   const steps = [];
@@ -108,7 +108,7 @@ async function main() {
   const frame = async () => {
     if (cfg.capture === false || cfg.evidence?.recordSteps === false || frames >= 12) return undefined;
     frames++;
-    try { return (await page.screenshot({ type: 'jpeg', quality: 55, timeout: remaining(4_000) })).toString('base64'); } catch { return undefined; }
+    try { return (await page.screenshot({ type: 'jpeg', quality: 80, scale: 'css', timeout: remaining(4_000) })).toString('base64'); } catch { return undefined; }
   };
   const boxOf = async (selector) => {
     if (!selector) return undefined;
@@ -277,6 +277,7 @@ async function main() {
   let captureError = null;
   let captureIssue = null;
   let firstRoute;
+  let captureScope = null;
   const uiAssertions = new Set(['expectText', 'expectHidden', 'expectVisibleInViewport']);
   const failedSteps = steps.filter(step => step.status === 'failed');
   const failedUiAssertion = failedSteps.some(step => uiAssertions.has(step.action));
@@ -303,13 +304,52 @@ async function main() {
       }
       if (!captureError) {
         if (!current) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
-        const target = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
-        const capture = failedUiAssertion && target && !await target.isVisible() ? null : target;
-        if (!capture && ready && !capturePage)
-          await page.locator(ready).first().scrollIntoViewIfNeeded({ timeout: remaining(8_000) });
-        const options = { path: path.join(cfg.outDir, 'screenshot.png'), animations: 'disabled', timeout: remaining(8_000) };
-        if (capture) await capture.screenshot(options);
-        else await page.screenshot(options);
+        const selector = cfg.evidence?.captureSelector || (!capturePage && ready);
+        const target = selector ? page.locator(selector).first() : null;
+        if (target && await target.isVisible())
+          await target.scrollIntoViewIfNeeded({ timeout: remaining(5_000) }).catch(() => {});
+        const options = { type: 'png', animations: 'disabled', timeout: remaining(8_000) };
+        const size = await page.evaluate(() => ({
+          width: Math.max(innerWidth, document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+          height: Math.max(innerHeight, document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
+        }));
+        const maxBytes = 3_500_000;
+        const detail = await page.screenshot(options).catch(() => null);
+        const overviewScale = Math.min(1, 7800 / Math.max(size.width, size.height), Math.sqrt(12_000_000 / (size.width * size.height)));
+        const full = async () => {
+          if (overviewScale === 1) {
+            if (size.width * size.height * 4 <= 12_000_000 && Math.max(size.width, size.height) * 2 <= 7800) {
+              const sharp = await page.screenshot({ ...options, fullPage: true });
+              if (sharp.length <= maxBytes) return sharp;
+            }
+            const png = await page.screenshot({ ...options, fullPage: true, scale: 'css' });
+            if (png.length <= maxBytes) return png;
+          }
+          const cdp = await context.newCDPSession(page);
+          try {
+            // Bound the encoded overview while keeping the entire document in frame.
+            const scale = overviewScale < 1 ? overviewScale : 0.75;
+            for (const ratio of [scale, scale * 0.6]) {
+              const screenshot = await cdp.send('Page.captureScreenshot', {
+                format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, ...size, scale: ratio },
+              });
+              const png = Buffer.from(screenshot.data, 'base64');
+              if (png.length <= maxBytes) return png;
+            }
+            return null;
+          } finally {
+            await cdp.detach();
+          }
+        };
+        const detailFits = detail && detail.length <= maxBytes;
+        const fitsViewport = size.width <= w && size.height <= h;
+        const overview = fitsViewport && detailFits ? detail : await full().catch(() => null);
+        const primary = overview || (detailFits ? detail : await page.screenshot({ ...options, scale: 'css' }));
+        if (primary.length > maxBytes) throw new Error('Ảnh vượt dung lượng cho phép.');
+        fs.writeFileSync(path.join(cfg.outDir, 'screenshot.png'), primary);
+        captureScope = overview ? 'full_page' : 'viewport';
+        if (overview && !fitsViewport && detailFits)
+          fs.writeFileSync(path.join(cfg.outDir, 'screenshot-detail.png'), detail);
         firstRoute = current;
       }
     } catch (e) {
@@ -340,6 +380,6 @@ async function main() {
   } catch { /* the page is gone */ }
   await browser.close();
   forwarder.close();
-  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
+  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, captureScope, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
 }
 main().catch((e) => { console.log('PRQ_RESULT ' + JSON.stringify({ status: 'error', steps: [{ name: 'runner', status: 'error', error: String(e) }], console: [] })); });
