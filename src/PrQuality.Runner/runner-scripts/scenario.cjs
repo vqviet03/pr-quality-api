@@ -17,7 +17,23 @@ async function main() {
   const browser = await chromium.launch();
   await new Promise((r) => forwarder.listen(0, '127.0.0.1', r));
   const port = forwarder.address().port;
-  const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 2, serviceWorkers: 'block' });
+  const mobile = w <= 480; // a phone: touch input and mobile user agent behaviour, not only a narrow window
+  const videoDir = cfg.evidence?.video ? path.join(cfg.outDir, 'video') : null;
+  const context = await browser.newContext({ viewport: { width: w, height: h }, deviceScaleFactor: 2, serviceWorkers: 'block',
+    isMobile: mobile, hasTouch: mobile, ...(videoDir ? { recordVideo: { dir: videoDir, size: { width: Math.min(w, 1280), height: Math.min(h, 800) } } } : {}) });
+  // Same inputs give the same page: a fixed clock start, a seeded Math.random and no animations or blinking carets (evidence runs only).
+  if (cfg.evidence && cfg.evidence.stable !== false) {
+    const start = cfg.evidence.fixedTime || (new Date().toISOString().slice(0, 10) + 'T09:00:00Z');
+    await context.addInitScript(() => {
+      let seed = 0x2f6b1e3d;
+      Math.random = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+      const calm = () => { const st = document.createElement('style'); st.setAttribute('data-prq', 'calm');
+        st.textContent = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important;scroll-behavior:auto!important}';
+        (document.head || document.documentElement).appendChild(st); };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', calm, { once: true }); else calm();
+    });
+    try { await context.clock?.setSystemTime?.(new Date(start)); } catch { /* older Playwright: real clock */ }
+  }
   const page = await context.newPage();
   const consoleLines = new Map();
   const steps = [];
@@ -292,6 +308,85 @@ async function main() {
   let firstRoute;
   let captureScope = null;
   let detailScope = null;
+  let signals = [];
+  let annotated = null;
+  let expanded = 0;
+  // Automatic checks of the rendered page (no AI): what overflows, is cut off, overlaps, failed to load or cannot be named.
+  // Boxes are in page coordinates, so a person can see each problem marked on the screenshot.
+  const measure = () => page.evaluate(() => {
+    const out = [];
+    const box = (r) => ({ x: Math.round(r.left + scrollX), y: Math.round(r.top + scrollY), w: Math.round(r.width), h: Math.round(r.height) });
+    const shown = (el) => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0.05; };
+    const label = (el) => (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.textContent || el.getAttribute('name') || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+    const name = (el) => { const id = el.id ? '#' + el.id : ''; const t = el.getAttribute('data-testid'); return el.tagName.toLowerCase() + (t ? `[data-testid="${t}"]` : id); };
+    const vw = document.documentElement.clientWidth;
+    if (document.documentElement.scrollWidth > vw + 2)
+      out.push({ kind: 'page_overflow_x', message: `Trang rộng ${document.documentElement.scrollWidth}px, vượt màn hình ${vw}px: phải cuộn ngang.` });
+    const all = [...document.querySelectorAll('body *')].filter(shown);
+    for (const el of all) {
+      if (out.length >= 40) break;
+      const r = el.getBoundingClientRect();
+      // Cut by the right edge (partly visible). Wholly off-screen is usually deliberate (a closed drawer, a hidden menu).
+      if (r.left < vw - 2 && r.right > vw + 2 && r.width < vw * 3 && !el.closest('[aria-hidden=true],[inert]') && getComputedStyle(el).position !== 'fixed')
+        { const p = el.parentElement && getComputedStyle(el.parentElement); if (!p || !/(auto|scroll|hidden)/.test(p.overflowX)) out.push({ kind: 'offscreen', element: name(el), text: label(el), box: box(r), message: `Phần tử vượt mép phải màn hình ${Math.round(r.right - vw)}px.` }); }
+      const cs = getComputedStyle(el);
+      if (el.children.length === 0 && (el.textContent || '').trim() && (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 2) &&
+          /(hidden|clip)/.test(cs.overflow + cs.overflowX + cs.overflowY) && cs.textOverflow !== 'ellipsis' && !/-webkit-box/.test(cs.display))
+        out.push({ kind: 'clipped_text', element: name(el), text: label(el), box: box(r), message: 'Chữ bị cắt mất, không có dấu "…".' });
+      if (el.tagName === 'IMG' && el.complete && el.naturalWidth === 0)
+        out.push({ kind: 'broken_image', element: name(el), text: el.getAttribute('alt') || el.getAttribute('src') || '', box: box(r), message: 'Ảnh không tải được.' });
+    }
+    const controls = all.filter(el => el.matches('a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=tab],[role=link]'));
+    for (const el of controls) {
+      if (out.length >= 40) break;
+      if (!label(el) && !(el.labels && el.labels.length) && !el.querySelector('img[alt]:not([alt=""]),svg title'))
+        out.push({ kind: 'unlabeled_control', element: name(el), box: box(el.getBoundingClientRect()), message: 'Nút/ô nhập không có nhãn hoặc chữ để người dùng (và trình đọc màn hình) biết là gì.' });
+    }
+    const big = controls.slice(0, 120);
+    for (let i = 0; i < big.length && out.length < 40; i++) for (let j = i + 1; j < big.length && out.length < 40; j++) {
+      const a = big[i], b = big[j]; if (a.contains(b) || b.contains(a)) continue;
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left), iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+      if (ix > 4 && iy > 4 && ix * iy > 0.25 * Math.min(ra.width * ra.height, rb.width * rb.height))
+        out.push({ kind: 'overlap', element: name(a) + ' / ' + name(b), text: label(a) + ' / ' + label(b), box: box({ left: Math.min(ra.left, rb.left), top: Math.min(ra.top, rb.top), width: Math.max(ra.right, rb.right) - Math.min(ra.left, rb.left), height: Math.max(ra.bottom, rb.bottom) - Math.min(ra.top, rb.top) }), message: 'Hai phần tử bấm được đè lên nhau.' });
+    }
+    // Text contrast against the nearest opaque background (WCAG: 4.5:1, 3:1 for large text).
+    const rgb = (c) => (c.match(/[\d.]+/g) || []).map(Number);
+    const lum = ([r, g, b]) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
+    const bg = (el) => { for (let n = el; n; n = n.parentElement) { const c = rgb(getComputedStyle(n).backgroundColor); if (c.length >= 3 && (c[3] === undefined || c[3] > 0.9)) return c; } return [255, 255, 255]; };
+    let low = 0;
+    for (const el of all) {
+      if (low >= 8 || out.length >= 40) break;
+      if (!(el.childNodes.length && [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()))) continue;
+      const cs = getComputedStyle(el); const fg = rgb(cs.color); if (fg.length < 3) continue;
+      const a = lum(fg), b = lum(bg(el)); const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      const large = parseFloat(cs.fontSize) >= 24 || (parseFloat(cs.fontSize) >= 18.66 && Number(cs.fontWeight) >= 700);
+      if (ratio < (large ? 3 : 4.5)) { low++; out.push({ kind: 'low_contrast', element: name(el), text: label(el), box: box(el.getBoundingClientRect()), message: `Chữ khó đọc: độ tương phản ${ratio.toFixed(1)}:1 (cần ≥ ${large ? 3 : 4.5}:1).` }); }
+    }
+    return out;
+  });
+  // The page with each measured problem framed and numbered, for people (the plain screenshots stay untouched).
+  const annotate = async (list, options) => {
+    const boxes = list.filter(x => x.box);
+    if (!boxes.length) return null;
+    await page.evaluate((items) => {
+      const layer = document.createElement('div'); layer.id = '__prq_marks';
+      layer.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none';
+      items.forEach((it, i) => {
+        const d = document.createElement('div');
+        d.style.cssText = `position:absolute;left:${it.box.x - 2}px;top:${it.box.y - 2}px;width:${it.box.w + 4}px;height:${it.box.h + 4}px;border:3px solid #ff1744;border-radius:4px;box-sizing:border-box`;
+        const tag = document.createElement('span'); tag.textContent = String(i + 1);
+        tag.style.cssText = 'position:absolute;left:-3px;top:-22px;background:#ff1744;color:#fff;font:700 12px/18px sans-serif;padding:0 6px;border-radius:3px';
+        d.appendChild(tag); layer.appendChild(d);
+      });
+      document.body.appendChild(layer);
+    }, boxes);
+    try {
+      const png = await page.screenshot({ ...options, fullPage: true, scale: 'css' });
+      return png.length <= 3_500_000 ? png : null;
+    } finally { await page.evaluate(() => document.getElementById('__prq_marks')?.remove()).catch(() => {}); }
+  };
   const uiAssertions = new Set(['expectText', 'expectHidden', 'expectVisibleInViewport']);
   const failedSteps = steps.filter(step => step.status === 'failed');
   const failedUiAssertion = failedSteps.some(step => uiAssertions.has(step.action));
@@ -323,12 +418,39 @@ async function main() {
         if (target && await target.isVisible())
           await target.scrollIntoViewIfNeeded({ timeout: remaining(5_000) }).catch(() => {});
         const options = { type: 'png', animations: 'disabled', timeout: remaining(8_000) };
+        await page.evaluate(() => document.fonts?.ready).catch(() => {});
+        signals = await measure().catch(() => []);
+        annotated = await annotate(signals, options).catch(() => null);
+        if (annotated) fs.writeFileSync(path.join(cfg.outDir, 'screenshot-annotated.png'), annotated);
         const size = await page.evaluate(() => ({
           width: Math.max(innerWidth, document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
           height: Math.max(innerHeight, document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
         }));
         const maxBytes = 3_500_000;
         const detail = await page.screenshot(options).catch(() => null);
+        // Content inside inner scroll areas (lists, panels) is part of the page: open them up so the full-page image shows all of it.
+        expanded = cfg.evidence?.expandScroll === false ? 0 : await page.evaluate(() => {
+          let n = 0;
+          for (const el of document.querySelectorAll('body *')) {
+            const cs = getComputedStyle(el);
+            if (!/(auto|scroll|hidden)/.test(cs.overflowY) || el.scrollHeight <= el.clientHeight + 2 || el.clientHeight < 40) continue;
+            if (cs.overflowY === 'hidden' && !/(auto|scroll)/.test(cs.overflowX)) continue; // hidden on purpose (e.g. a collapsed panel)
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+            el.style.setProperty('height', 'auto', 'important'); el.style.setProperty('max-height', 'none', 'important');
+            el.style.setProperty('overflow', 'visible', 'important');
+            if (++n >= 40) break;
+          }
+          for (const el of [document.documentElement, document.body]) if (el) { el.style.setProperty('height', 'auto', 'important'); el.style.setProperty('overflow', 'visible', 'important'); }
+          return n;
+        }).catch(() => 0);
+        if (expanded) {
+          await page.waitForTimeout(150);
+          Object.assign(size, await page.evaluate(() => ({
+            width: Math.max(innerWidth, document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+            height: Math.max(innerHeight, document.documentElement.scrollHeight, document.body?.scrollHeight || 0),
+          })));
+        }
         const overviewScale = Math.min(1, 7800 / Math.max(size.width, size.height), Math.sqrt(12_000_000 / (size.width * size.height)));
         const full = async () => {
           if (overviewScale === 1) {
@@ -404,8 +526,11 @@ async function main() {
         .slice(0, 25).map(el => ({ tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 100),
           id: el.id.slice(0, 100) || undefined, testId: el.getAttribute('data-testid')?.slice(0, 100), href: el.getAttribute('href')?.split(/[?#]/)[0]?.slice(0, 160) })) }));
   } catch { /* the page is gone */ }
+  const video = page.video();
+  await context.close().catch(() => {});
+  if (video) { try { fs.copyFileSync(await video.path(), path.join(cfg.outDir, 'video.webm')); } catch { /* no video */ } }
   await browser.close();
   forwarder.close();
-  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, captureScope, detailScope, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
+  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, captureScope, detailScope, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo, signals, expandedRegions: expanded, mobile }));
 }
 main().catch((e) => { console.log('PRQ_RESULT ' + JSON.stringify({ status: 'error', steps: [{ name: 'runner', status: 'error', error: String(e) }], console: [] })); });

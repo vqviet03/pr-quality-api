@@ -115,7 +115,7 @@ public sealed record ExecResult(int ExitCode, bool TimedOut, string Stdout, stri
 /// <summary>One browser check: open <see cref="Route"/> in the workspace's app at <see cref="Viewport"/> and run the steps.</summary>
 public sealed record BrowserRequest(string Route, int[] Viewport, JsonElement? Steps, bool Trace, BrowserRole? Role = null, bool Capture = true, bool UseMocks = true, BrowserCaptureOptions? Evidence = null);
 public sealed record BrowserCaptureOptions(string? ReadySelector = null, int NavigationTimeoutMs = 60_000, int DataTimeoutMs = 45_000,
-    string? ExpectedRoute = null, string? CaptureSelector = null, bool RecordSteps = false, bool KeepTraceOnSuccess = false);
+    string? ExpectedRoute = null, string? CaptureSelector = null, bool RecordSteps = false, bool KeepTraceOnSuccess = false, bool Video = false);
 
 /// <summary>Login steps for a test-only account, followed by an assertion that identifies its role.</summary>
 public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string VerifySelector, string VerifyText);
@@ -124,9 +124,13 @@ public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string Ve
 /// <see cref="Result"/> is the scenario script's result (status, steps, console). Screenshot and trace come back as bytes,
 /// so the caller (which owns artifact storage) never reads the runner's disk.
 /// </summary>
-public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[]? Trace, byte[]? LaterScreenshot = null, byte[]? DetailScreenshot = null)
+/// <param name="AnnotatedScreenshot">The full page with each automatically measured problem framed and numbered (for people).</param>
+/// <param name="Video">A recording of the whole scenario (WebM).</param>
+public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[]? Trace, byte[]? LaterScreenshot = null, byte[]? DetailScreenshot = null,
+    byte[]? AnnotatedScreenshot = null, byte[]? Video = null)
 {
     public const int MaxScreenshotBytes = 3_500_000;
+    public const int MaxVideoBytes = 15_000_000;
     [System.Text.Json.Serialization.JsonIgnore]
     public string? CaptureScope => Scope("captureScope");
     [System.Text.Json.Serialization.JsonIgnore]
