@@ -163,8 +163,15 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
             : capture;
     }
 
-    private static bool SamePage(string first, string second) =>
-        first.Split('?', '#')[0].TrimEnd('/') == second.Split('?', '#')[0].TrimEnd('/');
+    private static bool SamePage(string first, string second)
+    {
+        static string Normalize(string route)
+        {
+            var suffix = route.IndexOfAny(['?', '#']);
+            return suffix < 0 ? route.TrimEnd('/') : route[..suffix].TrimEnd('/') + route[suffix..];
+        }
+        return Normalize(first) == Normalize(second);
+    }
 
     /// <summary>The steps of the next capture: the test's own steps, then the adjustment (a click, a wait).</summary>
     public static System.Text.Json.JsonElement? Adjust(System.Text.Json.JsonElement? steps, VisualRetry retry, bool beforeSteps = false)

@@ -23,6 +23,7 @@ public sealed class VisualRetryTests
     [InlineData("/admin/agents", "/admin/agents", "/admin/skills")]
     [InlineData("/admin/agents/", "/admin/agents", "/admin/skills")]
     [InlineData("/admin/agents", "/login", "/admin/agents")]
+    [InlineData("/admin/agents?mode=edit", "/admin/agents", "/admin/agents?mode=edit")]
     [InlineData("/admin/skills/editor", "/admin/agents", "/admin/skills/editor")]
     public void An_entry_route_retry_rebases_a_stale_capture_route_without_waiving_explicit_destinations(
         string expected, string observed, string destination)
