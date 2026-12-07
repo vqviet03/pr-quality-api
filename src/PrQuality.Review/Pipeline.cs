@@ -766,6 +766,8 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
               $"- kind playwright (screens): route, viewport [w,h], {(rc.BrowserRoles.Count == 0 ? "role always null (the app has no sign-in roles)" : $"optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}] or null")}, steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — include a loaded-content selector for evidence;\n" +
               "- kind http (API): method, path, body (JSON), expectStatus;\n" +
               "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
+              "Each test gives reason (the criterion or finding code it checks, or the suspicion that the changed code could break this interaction) and expected (what the correct result looks like). " +
+              "Only add clicks, typing, selects, hovers or other interactions that the requirement or finding calls for, or that the changed code could plausibly break; never explore beyond the change. " +
               "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code and router first. Use the exact final route, the selector from the target component, and concrete IDs supported by the available mock data. An index page is not evidence for a feature on a detail tab. Do not assume an API endpoint is served by the running frontend." +
               FindingVerification.Prompt(toReproduce, true) + Projects.Code.RepoTools.Hint(toolCalls)
             : "";
@@ -941,9 +943,16 @@ public static class GeneratedTests
     public static List<GeneratedScenario> Clean(IEnumerable<GeneratedTest> tests, HashSet<string> codes, RuntimeConfig rc)
     {
         var list = new List<GeneratedScenario>();
+        var extra = 0;   // phone/desktop copies of screens, outside the limit
         foreach (var t in tests)
         {
-            if (list.Count >= Max || !codes.Contains(t.Code) || string.IsNullOrWhiteSpace(t.Name)) continue;
+            if (list.Count - extra >= Max || !codes.Contains(t.Code) || string.IsNullOrWhiteSpace(t.Name)) continue;
+            // An interaction needs a reason tied to the change (a criterion, a finding, a suspicion about the changed code): no exploring beyond it.
+            var interacts = t.Steps is { ValueKind: System.Text.Json.JsonValueKind.Array } ss && ss.EnumerateArray().Any(x => x.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                x.TryGetProperty("action", out var a0) && a0.GetString() is "click" or "fill" or "select" or "expectDownload");
+            if (interacts && string.IsNullOrWhiteSpace(t.Reason)) continue;
+            var reason = t.Reason is { Length: > 0 } rs ? rs.Trim()[..Math.Min(400, rs.Trim().Length)] : null;
+            var expected = t.Expected is { Length: > 0 } ex ? ex.Trim()[..Math.Min(400, ex.Trim().Length)] : null;
             var name = t.Name.Trim().Length > 120 ? t.Name.Trim()[..120] : t.Name.Trim();
             var mocks = (t.Mocks ?? []).Where(m => rc.Mocks.Any(x => x.Id == m.Key && x.Scenarios.Any(sc => sc.Name == m.Value))).ToDictionary();
             string? config = t.Kind switch
@@ -952,23 +961,34 @@ public static class GeneratedTests
                 {
                     route, viewport = t.Viewport is [var w, var h] && w is >= 240 and <= 2560 && h is >= 240 and <= 2560 ? t.Viewport : [1280, 800],
                     steps = Steps(t.Steps), role = rc.BrowserRoles.Count == 0 ? null : t.Role,
-                    readySelector = t.ReadySelector, expectedRoute = Route(t.ExpectedRoute), captureSelector = t.CaptureSelector,
+                    readySelector = t.ReadySelector, expectedRoute = Route(t.ExpectedRoute), captureSelector = t.CaptureSelector, reason, expected,
                 }),
                 "http" when Methods.Contains((t.Method ?? "").ToUpperInvariant()) && Route(t.Path) is { } path => Json.Serialize(new
                 {
                     method = t.Method!.ToUpperInvariant(), path, body = t.Body is { ValueKind: not System.Text.Json.JsonValueKind.Undefined and not System.Text.Json.JsonValueKind.Null } b && b.GetRawText().Length <= 20_000 ? b : (object?)null,
-                    expectStatus = t.ExpectStatus is >= 100 and <= 599 ? t.ExpectStatus : 200,
+                    expectStatus = t.ExpectStatus is >= 100 and <= 599 ? t.ExpectStatus : 200, reason, expected,
                 }),
                 "command" when !string.IsNullOrWhiteSpace(t.Command) && t.Command.Length <= 500 && !t.Command.Contains('\n') => Json.Serialize(new
                 {
-                    stdin = t.Stdin is { Length: <= 20_000 } i ? i : null, expectOutput = t.ExpectOutput is { Length: > 0 and <= 500 } o ? o : null,
+                    stdin = t.Stdin is { Length: <= 20_000 } i ? i : null, expectOutput = t.ExpectOutput is { Length: > 0 and <= 500 } o ? o : null, reason, expected,
                 }),
                 _ => null,
             };
             if (config is null || list.Any(g => g.Code == t.Code && g.Kind == t.Kind && g.ConfigJson == config &&
                 g.VisualPurpose == t.VisualPurpose && Json.Serialize(g.Mocks ?? []) == Json.Serialize(mocks))) continue;
             var label = t.Kind == "playwright" && t.Role is { } role ? $"{name} · {role}" : name;
-            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks, t.VisualPurpose is { Length: > 0 } purpose ? purpose[..Math.Min(400, purpose.Length)] : null));
+            var visual = t.VisualPurpose is { Length: > 0 } purpose ? purpose[..Math.Min(400, purpose.Length)] : null;
+            list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks, visual));
+            // A screen is captured on a desktop and on a phone: the other size is added (it does not count against the limit).
+            if (t.Code == Page && t.Kind == "playwright" && Json.Deserialize(config, new Dictionary<string, System.Text.Json.JsonElement>()) is { } pageCfg &&
+                pageCfg.TryGetValue("viewport", out var vpEl) && vpEl.GetArrayLength() == 2)
+            {
+                var other = vpEl[0].GetInt32() <= 480 ? new[] { 1280, 800 } : new[] { 390, 844 };
+                pageCfg["viewport"] = System.Text.Json.JsonSerializer.SerializeToElement(other);
+                var otherConfig = Json.Serialize(pageCfg);
+                if (!list.Any(g => g.Code == Page && g.ConfigJson == otherConfig) && ++extra > 0)
+                    list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label} · {other[0]}×{other[1]}", t.Kind, null, otherConfig, mocks.Count == 0 ? null : mocks, visual));
+            }
         }
         return list;
     }

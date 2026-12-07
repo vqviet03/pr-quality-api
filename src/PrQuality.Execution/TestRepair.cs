@@ -63,7 +63,7 @@ public sealed class TestRepairFixture : IFixtureResponder
             {
                 Cause = "test", Reason = "fixture: thử bỏ kiểm tra", Config = "{\"route\":\"/\",\"steps\":[]}", Change = "Bỏ bước kiểm tra",
             });
-        return Json.Serialize(new TestRepairAnswer { Cause = c.Error.Contains("Không thấy", StringComparison.Ordinal) ? "product" : "unclear", Reason = "fixture" });
+        return Json.Serialize(new TestRepairAnswer { Cause = c.Error.Contains("Không thấy", StringComparison.Ordinal) || c.Error.Contains("mong đợi", StringComparison.Ordinal) ? "product" : "unclear", Reason = "fixture" });
     }
 }
 
