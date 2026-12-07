@@ -277,6 +277,9 @@ async function main() {
   let captureError = null;
   let captureIssue = null;
   let firstRoute;
+  const uiAssertions = new Set(['expectText', 'expectHidden', 'expectVisibleInViewport']);
+  const failedSteps = steps.filter(step => step.status === 'failed');
+  const failedUiAssertion = failedSteps.some(step => uiAssertions.has(step.action));
   const routeNow = () => {
     const url = new URL(page.url());
     return url.origin === base ? url.pathname + url.search + url.hash : null;
@@ -284,7 +287,8 @@ async function main() {
   if (cfg.capture !== false && steps.some((step) => step.action === 'open' && step.status === 'passed')) {
     try {
       const ready = cfg.evidence?.readySelector || null;
-      const readiness = cfg.evidence ? await settle(dataMs, ready, 800) : null;
+      const capturePage = failedUiAssertion && ready && !await page.locator(ready).first().isVisible();
+      const readiness = cfg.evidence ? await settle(dataMs, capturePage ? null : ready, 800) : null;
       captureError = readiness?.reason ?? null;
       captureIssue = readiness?.issue ?? null;
       const current = routeNow();
@@ -293,10 +297,15 @@ async function main() {
         captureIssue = 'wrong_route';
         captureError = `Trang cần chụp là ${expected}, nhưng đang ở ${current}.`;
       }
+      if (!captureError && failedUiAssertion && network.some(entry => entry.outcome === 'no_mock')) {
+        captureIssue = 'no_mock';
+        captureError = 'Thiếu dữ liệu giả lập cần thiết để kiểm tra giao diện.';
+      }
       if (!captureError) {
         if (!current) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
-        const capture = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
-        if (!capture && ready)
+        const target = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
+        const capture = failedUiAssertion && target && !await target.isVisible() ? null : target;
+        if (!capture && ready && !capturePage)
           await page.locator(ready).first().scrollIntoViewIfNeeded({ timeout: remaining(8_000) });
         const options = { path: path.join(cfg.outDir, 'screenshot.png'), animations: 'disabled', timeout: remaining(8_000) };
         if (capture) await capture.screenshot(options);
@@ -307,6 +316,12 @@ async function main() {
       captureIssue ??= 'target_capture';
       captureError = String(e.message || e).split('\n')[0];
     }
+  }
+  const unreliablePage = ['wrong_route', 'loading', 'empty', 'pending', 'unstable', 'no_mock'];
+  if (failedUiAssertion && failedSteps.every(step => uiAssertions.has(step.action)) && unreliablePage.includes(captureIssue)) {
+    status = 'error';
+    for (const step of failedSteps) step.status = 'unverified';
+    steps.push({ name: 'Xác nhận trạng thái trang', status: 'error', error: captureError });
   }
   let trace = null;
   if (tracing) {

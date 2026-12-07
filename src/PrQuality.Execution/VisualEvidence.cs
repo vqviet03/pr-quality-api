@@ -7,13 +7,21 @@ namespace PrQuality.Execution;
 
 /// <param name="Attempts">How many captures the agent took before this result (it retries with adjusted steps when the image misses the point).</param>
 public sealed record VisualEvidence(string Status, string Caption, string Route, int[] Viewport, string Purpose,
-    string[] Issues, int? Candidate = null, int Attempts = 1);
+    string[] Issues, int? Candidate = null, int Attempts = 1, VisualObservation[]? Observations = null);
 
 /// <param name="Shows">The selected image shows what the purpose says should be demonstrated (the bug, or the changed part working).</param>
 /// <param name="Retry">How to capture again when no image shows it: another route, a selector to wait for, one click, or a wait.</param>
 public sealed record VisualAnswer(
     [property: AllowedValues("ready", "issues", "unusable")] string Status,
-    int? Candidate, string Caption, string[] Issues, bool? Shows = null, VisualRetry? Retry = null);
+    int? Candidate, string Caption, string[] Issues, bool? Shows = null, VisualRetry? Retry = null, VisualObservation[]? Observations = null);
+
+public sealed record VisualObservation(
+    string Location, string Description,
+    [property: AllowedValues("low", "medium", "high")] string Severity,
+    [property: AllowedValues("confirmed", "suspected")] string Certainty)
+{
+    public bool BlocksPass() => Severity == "high" && Certainty == "confirmed";
+}
 
 public sealed record VisualRetry(string Reason, string? Route = null, string? ReadySelector = null, string? Click = null, int? WaitMs = null);
 
@@ -59,7 +67,11 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 "An image with the visible defect under test can be usable evidence. Do not accept a spinner, skeleton, blank page or unrelated login screen. " +
                 "If the first is incomplete, inspect the later candidate. Return unusable and candidate null if none is usable. " +
                 "For a usable image, report visible layout issues like clipping, overlap, off-screen controls, broken assets or a reproducible error state. " +
-                "Return ready with an empty issues list, or issues with specific visible defects. In Vietnamese, describe what is actually visible and how it relates to the stated purpose. " +
+                "Return issues=[] and put observations in observations. Return status issues if observations are present, otherwise ready. " +
+                "For each observation provide location (specific visible region or control), description (what was expected and what is visible), severity and certainty. " +
+                "Use confirmed high only for direct, unambiguous evidence of missing required UI, clearly broken layout or incorrect required content on the intended loaded page. " +
+                "Mark possible defects as suspected, including ambiguity about expected content or whether a layout is intentional. Suspicions never block a pass. " +
+                "For a passing image explain exactly which visible content satisfies the purpose. Use Vietnamese for location, description and caption. " +
                 "Do not deduce source changes or claim a fix solely from the image. Candidate numbers are one-based. " +
                 "Set shows=true only when the selected image visibly demonstrates the stated purpose (the bug itself, or the changed part working); a correct page " +
                 "that does not show that part is shows=false. When shows is false or no image is usable, give retry: a short Vietnamese reason and at most one of each " +
@@ -77,11 +89,17 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 return new(Missing(answer.Status, answer.Caption.Trim()), null, retry);
             if (answer.Shows != true)
                 return new(Missing("unusable", answer.Caption.Trim()), null, retry);
-            var measured = steps.Where(s => s.Action == "expectVisibleInViewport" && s.Status == "failed" && !string.IsNullOrWhiteSpace(s.Error))
-                .Select(s => s.Error!).Distinct().ToList();
-            var issues = measured.Concat(answer.Issues).Distinct().Take(8).ToArray();
+            var measured = steps.Where(s => s.Action == "expectVisibleInViewport" && s.Status == "failed" &&
+                    s.Box is not null && s.Error is { } error &&
+                    (error.Contains("nằm ngoài viewport") || error.Contains("bị cắt bởi vùng chứa") || error.Contains("bị phần tử khác che")))
+                .Select(s => new VisualObservation(s.Name, s.Error!, "high", "confirmed"));
+            var observations = measured.Concat(answer.Observations ?? [])
+                .Concat(answer.Issues.Select(issue => new VisualObservation("Giao diện", issue, "low", "suspected")))
+                .Distinct().Take(6).ToArray();
+            var issues = observations.Select(o => o.Description).ToArray();
             var status = issues.Length == 0 ? "ready" : "issues";
-            return new(new VisualEvidence(status, answer.Caption.Trim(), actualRoute, viewport, purpose, issues, number), images[number - 1], null);
+            return new(new VisualEvidence(status, answer.Caption.Trim(), actualRoute, viewport, purpose, issues, number,
+                Observations: observations), images[number - 1], null);
         }
         catch (Exception ex) when (ex is AiOutputException or TransientAiException or AppException)
         {
@@ -99,12 +117,19 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
             errors.Add("candidate: phải chọn một ảnh có thật, hoặc null nếu không ảnh nào dùng được.");
         if (answer.Candidate is not null && answer.Shows is null) errors.Add("shows: xác nhận ảnh có chứng minh đúng mục tiêu hay không.");
         if (string.IsNullOrWhiteSpace(answer.Caption) || answer.Caption.Length > 800) errors.Add("caption: mô tả từ 1 đến 800 ký tự.");
-        if (answer.Issues.Length > 6 || answer.Issues.Any(i => string.IsNullOrWhiteSpace(i) || i.Length > 350) ||
-            (answer.Status == "issues") != (answer.Issues.Length > 0)) errors.Add("issues: liệt kê lỗi nhìn thấy khi status=issues.");
+        var observations = answer.Observations ?? [];
+        if (observations.Length > 6 || observations.Any(o => o is null ||
+            !HasText(o.Location, 160) || !HasText(o.Description, 350) ||
+            o.Severity is not ("low" or "medium" or "high") || o.Certainty is not ("confirmed" or "suspected")))
+            errors.Add("observations: tối đa 6, mỗi mục cần vị trí, mô tả, mức độ và độ chắc chắn.");
+        if (answer.Issues is null || answer.Issues.Length > 6 || answer.Issues.Any(i => string.IsNullOrWhiteSpace(i) || i.Length > 350) ||
+            (answer.Status == "issues") != (answer.Issues.Length + observations.Length > 0)) errors.Add("issues: liệt kê lỗi nhìn thấy khi status=issues.");
         if (answer.Retry is { } r && !Usable(r))
             errors.Add("retry: lý do 1-300 ký tự; route bắt đầu bằng / (tối đa 300 ký tự); readySelector, click tối đa 240 ký tự; waitMs 100-10000; cần ít nhất một điều chỉnh.");
         return errors;
     }
+
+    private static bool HasText(string? value, int limit) => !string.IsNullOrWhiteSpace(value) && value.Length <= limit;
 
     internal static bool Usable(VisualRetry r) =>
         !string.IsNullOrWhiteSpace(r.Reason) && r.Reason.Length <= 300 &&

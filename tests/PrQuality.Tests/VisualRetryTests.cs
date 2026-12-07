@@ -5,6 +5,19 @@ namespace PrQuality.Tests;
 
 public sealed class VisualRetryTests
 {
+    [Theory]
+    [InlineData("high", "confirmed", true)]
+    [InlineData("high", "suspected", false)]
+    [InlineData("medium", "confirmed", false)]
+    public void Only_clear_high_severity_visual_defects_block_a_pass(string severity, string certainty, bool blocks)
+    {
+        var observation = new VisualObservation("Toolbar", "Save is hidden under the toolbar.", severity, certainty);
+        Assert.Equal(blocks, observation.BlocksPass());
+        Assert.Empty(VisualEvidenceInspector.Check(new("issues", 1, "Loaded editor", [], true, Observations: [observation]), 1));
+        Assert.Contains(VisualEvidenceInspector.Check(new("issues", 1, "Loaded editor", [], true,
+            Observations: [observation with { Location = "" }]), 1), e => e.StartsWith("observations:"));
+    }
+
     [Fact]
     public void Requires_explicit_confirmation_of_the_image_and_allows_retry_without_an_image()
     {
