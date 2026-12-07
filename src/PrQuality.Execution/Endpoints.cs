@@ -923,6 +923,8 @@ public static class ExecutionRegistration
         s.AddScoped<WorkspaceBuilder>();
         s.AddScoped<ScenarioExecutor>();
         s.AddScoped<VisualEvidenceInspector>();
+        s.AddScoped<TestDoctor>();
+        s.AddScoped<IFixtureResponder, TestRepairFixture>();
         s.AddScoped<IFixtureResponder, VisualEvidenceFixture>();
         s.AddScoped<RunService>();
         s.AddScoped<PersonalRuntimeInputs>();
