@@ -357,7 +357,8 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
         foreach (var r in output.Requirements)
         {
             var hash = Hashing.Sha256Hex(r.Text.Trim().ToLowerInvariant());
-            var prev = prevReqs.FirstOrDefault(p => p.TextHash == hash && p.Kind == r.Kind);
+            var prev = prevReqs.FirstOrDefault(p => p.TextHash == hash && p.Kind == r.Kind &&
+                (run.Trigger != "manual" || p.Status == CriterionStatus.Passed));
             i++;
             db.Requirements.Add(new Requirement
             {
@@ -756,7 +757,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
               $"- kind playwright (screens): route, viewport [w,h], {(rc.BrowserRoles.Count == 0 ? "role always null (the app has no sign-in roles)" : $"optional role from [{string.Join(", ", rc.BrowserRoles.Keys)}] or null")}, steps [{{action:click|fill|select|expectHidden|expectDownload|expectText|expectVisibleInViewport|expectNoConsole|wait, selector, value, text, name}}] — include a loaded-content selector for evidence;\n" +
               "- kind http (API): method, path, body (JSON), expectStatus;\n" +
               "- kind command (terminal programs, libraries, CLIs): command, stdin (optional input), expectOutput (text the output must contain).\n" +
-              "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code first to use real selectors, routes and commands." +
+              "Add mocks {mockId: scenarioName} to run a case on other mock data. Read the changed code and router first. Use the exact final route, the selector from the target component, and concrete IDs supported by the available mock data. An index page is not evidence for a feature on a detail tab. Do not assume an API endpoint is served by the running frontend." +
               FindingVerification.Prompt(toReproduce, true) + Projects.Code.RepoTools.Hint(toolCalls)
             : "";
         var unverified = reqs.Where(r => r.Status == CriterionStatus.Unverified).Select(r => r.Code).ToList();

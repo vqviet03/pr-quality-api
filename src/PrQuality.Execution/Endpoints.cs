@@ -87,6 +87,8 @@ public static class ExecutionEndpoints
             var mode = await RunModeAsync(req?.DataMode ?? (r.PrivateOwnerId is not null && MockCoverage.ConfiguredAllowed(config) ? "configured" : "mock"), req?.Confirm == true, r.RepoId, auth, config);
             var pr = r.PrId is null ? null : await projects.Pulls.AsNoTracking().FirstAsync(p => p.Id == r.PrId);
             var generated = Json.Deserialize(r.GeneratedJson, new List<GeneratedScenario>());
+            if (generated.Any(ScenarioExecutor.HasMissingBrowserSelector))
+                throw AppException.Conflict("run_plan_obsolete", "Kịch bản cũ thiếu bộ chọn giao diện. Hãy chạy lại review từ trang pull request để tạo kịch bản mới.");
             var generatedIds = generated.Select(g => g.Id).ToHashSet();
             var configured = Json.Deserialize(r.ScenarioIdsJson, new List<Guid>()).Where(id => !generatedIds.Contains(id));
             var again = await svc.CreateAsync(a.Repo, pr, r.HeadSha, r.VersionLabel, configured, $"{user.DisplayName} (thử lại)", mode ? null : r.ReviewRunId, r.SolutionId, r.DraftVersion, default,

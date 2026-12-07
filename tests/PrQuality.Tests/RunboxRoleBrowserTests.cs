@@ -68,7 +68,7 @@ public sealed class RunboxRoleBrowserTests
             Assert.Contains(replay, step => step.TryGetProperty("action", out var action) && action.GetString() == "expectText" &&
                 step.TryGetProperty("box", out _) && step.TryGetProperty("frame", out _));
             var targeted = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, true, role,
-                Evidence: new("#export", ExpectedRoute: "/home", CaptureSelector: "#export")), default);
+                Evidence: new("text=Export", ExpectedRoute: "/home", CaptureSelector: "#export")), default);
             Assert.NotNull(targeted.Screenshot);
             Assert.Null(targeted.LaterScreenshot);
             Assert.Null(targeted.Trace);
