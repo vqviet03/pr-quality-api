@@ -333,13 +333,17 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     route = captureRoute;
                     var result = browse.Result;
                     status = result.GetProperty("status").GetString()!;
-                    checksStatus = status;
+                    checksStatus = status == "passed" && !ParseSteps(result).Any(step =>
+                        step.Action is "expectText" or "expectVisibleInViewport" or "expectHidden" or "expectDownload" or "expectNoConsole")
+                        ? null : status;
                     if (!privateRuntime) page = PageEvidence.From(result, route, viewport, browse.Screenshot);
                     // A page that never showed its content proves nothing: the scenario cannot pass on it, whatever its steps said.
                     if (status == "passed" && capture is not null && page?.CaptureError is { } notShown)
                     {
                         status = "error";
-                        steps.Add(new StepResult("Xác nhận ảnh bằng chứng", "error", notShown));
+                        steps.Add(page.CaptureIssue == "wrong_route"
+                            ? new StepResult("Xác nhận ảnh bằng chứng", "error", notShown)
+                            : new StepResult("Trang hiển thị nội dung", "error", $"Trang không hiển thị được nội dung nên không dùng làm bằng chứng: {notShown}"));
                     }
                     foreach (var step in result.GetProperty("steps").EnumerateArray())
                     {
