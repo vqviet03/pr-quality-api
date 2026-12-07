@@ -375,12 +375,26 @@ public static class ReviewEndpoints
             var checks = await auth.HostFor(a.Server).GetCheckRunsAsync(a.Server, a.Ref, pr.HeadSha, default);
             var shown = await DisplayRun(db, id);
             var reqs = shown is null ? [] : await db.Requirements.AsNoTracking().Where(r => r.ReviewRunId == shown.Id && r.Kind == "requirement").OrderBy(r => r.Order).ToListAsync();
-            // Screens the review captured on the app's mock data (desktop and phone), with their images.
             var screens = shown is null ? [] : Json.Deserialize(shown.ScreensJson, new List<ReviewScreen>());
+            // Retries are separate executions. Attribute their verified screenshots to the displayed review and commit.
+            var screenshots = arts.Where(x => x.Kind == "screenshot" && x.DeletedAt == null).Select(x => x.Id).ToHashSet();
+            if (shown is not null && shown.HeadSha == pr.HeadSha)
+            {
+                var retryScreens = runs.Where(r => r.ReviewRunId == shown.Id && r.HeadSha == shown.HeadSha && r.SolutionId == null && r.Id != shown.VerificationRunId)
+                    .SelectMany(r => Json.Deserialize(r.ResultsJson, new List<ScenarioResult>()))
+                    .Where(r => r.Visual?.Candidate is not null && r.EvidenceIds.Any(screenshots.Contains))
+                    .DistinctBy(r => r.ScenarioId);
+                foreach (var result in retryScreens)
+                {
+                    var name = result.Name.Replace("[AI] ", "");
+                    screens.RemoveAll(sc => sc.Name == name && sc.Visual?.Viewport.SequenceEqual(result.Visual!.Viewport) == true);
+                    screens.Add(new ReviewScreen(name, result.Status, result.EvidenceIds, result.Visual));
+                }
+            }
             return Ok(new
             {
                 headSha = pr.HeadSha, ci = checks,
-                screens = screens.Select(sc => new { sc.Name, sc.Status, sc.Visual, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && x.Kind == "screenshot").Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
+                screens = screens.Select(sc => new { sc.Name, sc.Status, sc.Visual, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && screenshots.Contains(x.Id)).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
                 criteria = reqs.Select(r => new { r.Code, r.Text, r.Status, evidence = Json.Deserialize(r.EvidenceJson, new List<EvidenceRef>()), missing = r.Status is "unverified" or "needs_clarification" ? r.Rationale : null }),
                 runs = runs.Select(r => new { run = ExecutionEndpoints.RunDto(r), stale = r.HeadSha != pr.HeadSha, artifacts = arts.Where(x => x.RunId == r.Id).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
             });

@@ -34,6 +34,19 @@ public sealed class MockNormalizeTests
 /// <summary>What the browser reports, read back: a blocked or failed request has no status.</summary>
 public sealed class PageEvidenceTests
 {
+    [Theory]
+    [InlineData("fetch", 404, true)]
+    [InlineData("http", 404, true)]
+    [InlineData("document", 404, false)]
+    [InlineData("fetch", 200, false)]
+    public void Classifies_missing_data_independently_of_a_missing_capture_selector(string type, int status, bool shouldRepair)
+    {
+        var page = new PageEvidence("/projects/1/skills", [1280, 800], "Missing selector", [],
+            [new("GET", "/v1/repos/1/skills", type, status, "app")], null, null, 0)
+        { CaptureIssue = "target_missing" };
+        Assert.Equal(shouldRepair, page.Suspect);
+    }
+
     [Fact]
     public void Requests_without_a_status_are_read_as_problems_not_as_an_error()
     {

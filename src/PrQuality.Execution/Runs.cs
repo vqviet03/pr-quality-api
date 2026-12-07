@@ -65,7 +65,8 @@ public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureE
     public bool NotReady => CaptureError is not null;
 
     /// <summary>Signs that the environment, not the code, kept the page from working.</summary>
-    public bool Suspect => NotReady && CaptureIssue is not ("target_missing" or "wrong_route" or "target_capture") || Network.Any(n => n.Outcome is "no_mock" or "blocked" || (n.Outcome == "failed" && n.Type is "fetch" or "xhr")) ||
+    public bool MissingAppData => Network.Any(n => n.Status == 404 && (n.Type is "fetch" or "xhr" or "http"));
+    public bool Suspect => MissingAppData || NotReady && CaptureIssue is not ("target_missing" or "wrong_route" or "target_capture") || Network.Any(n => n.Outcome is "no_mock" or "blocked" || (n.Outcome == "failed" && n.Type is "fetch" or "xhr")) ||
         (Errors.Count > 0 && (Text?.Length ?? 0) < 40);
 
     /// <summary>Same symptoms: used to see whether a change made any progress.</summary>
@@ -303,6 +304,18 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         seenCaptures.Add(Json.Serialize(new { captureRoute, captureSteps, capture }));
                         browse = await runner.BrowseAsync(ws, new BrowserRequest(captureRoute, viewport, captureSteps, !privateRuntime, role, Capture: !privateRuntime, UseMocks: !privateRuntime, Evidence: capture), ct);
                         if (privateRuntime) break;
+                        var observed = PageEvidence.From(browse.Result, captureRoute, viewport, browse.Screenshot);
+                        // A direct visit is safe only for assertions. Keep interactive scenarios intact.
+                        if (attempt < VisualEvidenceInspector.MaxAttempts && observed.CaptureIssue == "wrong_route" &&
+                            capture?.ExpectedRoute is { } target && target != captureRoute && VisualEvidenceInspector.Usable(new VisualRetry("Trang đích", Route: target)) &&
+                            (captureSteps is null || captureSteps.Value.ValueKind == System.Text.Json.JsonValueKind.Array &&
+                                captureSteps.Value.EnumerateArray().All(step => step.TryGetProperty("action", out var action) &&
+                                    action.GetString() is ("expectText" or "expectHidden" or "expectVisibleInViewport" or "expectNoConsole" or "wait"))))
+                        {
+                            await onLog("system", "info", $"Đang mở trực tiếp trang đích {target} sau khi trình duyệt đến {observed.Route}.");
+                            captureRoute = target;
+                            continue;
+                        }
                         inspection = await inspector.LookAsync(orgId, repoId, browse, captureRoute, viewport, purpose, ParseSteps(browse.Result), ct);
                         if (inspection.Passed || inspection.Retry is not { } retry || attempt >= VisualEvidenceInspector.MaxAttempts) break;
                         if (!appliedAdjustments.Add((retry.Route, retry.ReadySelector, retry.Click, retry.WaitMs))) break;
@@ -369,8 +382,11 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                     credentialRejected = privateRuntime && expect is >= 200 and < 300 && (int)res.StatusCode is 401 or 403;
                     steps.Add(new StepResult($"{method} {path} trả {expect}", status, status == "passed" ? null : $"Nhận {(int)res.StatusCode}, mong đợi {expect}"));
                     if (privateRuntime) break;
+                    // An HTTP assertion still hits the real app. Repair its routing/backend, never substitute a passing response.
+                    if (status != "passed" && method == "GET" && (int)res.StatusCode == 404 && expect is >= 200 and < 300)
+                        page = new(path.Split('?', '#')[0], [1280, 800], null, [], [new(method, path.Split('?', '#')[0], "http", 404, "app")], null, null, 0);
                     var exchange = Json.Serialize(new { request = new { method, path, body = cfg.GetValueOrDefault("body") }, response = new { status = (int)res.StatusCode, timeMs = t.ElapsedMilliseconds, headers = res.Headers.Concat(res.Content.Headers).ToDictionary(h => h.Key, h => string.Join(", ", h.Value)), body = text } });
-                    evidence.Add((await artifacts.SaveAsync(orgId, repoId, runId, sessionId, "http", $"{s.Name}.json", "application/json", new MemoryStream(Encoding.UTF8.GetBytes(exchange)), sha, version, 30, ct)).Id);
+                    pending.Add(new("http", $"{s.Name}.json", "application/json", Encoding.UTF8.GetBytes(exchange), 30));
                     break;
                 }
                 default:
@@ -734,7 +750,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     // Better: it passed, the page now shows its content, or it got past the screen it was stuck on (other text, more of it).
                     // More failing requests do not count against it: a page that gets further makes more calls.
                     var better = again.Status == "passed" || again.Page is { } now &&
-                        ((seen.NotReady && !now.NotReady) ||
+                        ((seen.NotReady && !now.NotReady) || (seen.MissingAppData && !now.MissingAppData && !now.NotReady) ||
                          (now.NotReady == seen.NotReady && now.Text != seen.Text && (now.Text?.Length ?? 0) > (seen.Text?.Length ?? 0)));
                     if (!better)
                     {

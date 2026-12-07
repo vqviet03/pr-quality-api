@@ -46,7 +46,7 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
             return new(Missing("unverified", "Runner chưa cung cấp trạng thái dữ liệu lúc chụp ảnh."), null, null);
         var page = PageEvidence.From(browse.Result, route, viewport, browse.Screenshot);
         var reason = page.CaptureError ?? steps.FirstOrDefault(s => s.Status != "passed")?.Error;
-        if (images.Count == 0 && (page.Network.Any(request => request.Outcome == "no_mock") || page.Text is null && reason is null))
+        if (images.Count == 0 && ((page.MissingAppData || page.Network.Any(request => request.Outcome == "no_mock")) || page.Text is null && reason is null))
             return new(Missing("unusable", reason ?? "Trang chưa có ảnh chụp đủ điều kiện kiểm tra."), null, null);
         var controls = browse.Result.TryGetProperty("page", out var info) && info.ValueKind == System.Text.Json.JsonValueKind.Object &&
             info.TryGetProperty("controls", out var visible) ? visible.GetRawText() : "[]";
