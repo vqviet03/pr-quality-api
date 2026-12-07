@@ -124,7 +124,17 @@ public sealed record BrowserRole(string LoginRoute, JsonElement Steps, string Ve
 /// <see cref="Result"/> is the scenario script's result (status, steps, console). Screenshot and trace come back as bytes,
 /// so the caller (which owns artifact storage) never reads the runner's disk.
 /// </summary>
-public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[]? Trace, byte[]? LaterScreenshot = null);
+public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[]? Trace, byte[]? LaterScreenshot = null, byte[]? DetailScreenshot = null)
+{
+    public const int MaxScreenshotBytes = 3_500_000;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? CaptureScope => Scope("captureScope");
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? DetailScope => Scope("detailScope");
+
+    private string? Scope(string key) => Result.ValueKind == JsonValueKind.Object &&
+        Result.TryGetProperty(key, out var scope) && scope.ValueKind == JsonValueKind.String ? scope.GetString() : null;
+}
 
 /// <summary>
 /// Runner contract (v1). A workspace is addressed by the id given to <see cref="PrepareAsync"/>; the runner owns

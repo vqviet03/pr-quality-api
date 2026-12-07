@@ -351,7 +351,7 @@ public sealed class SolutionCheckHandler(FixesDbContext db, ReviewDbContext revi
                     var art = await execution.Artifacts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.Kind == "screenshot", ct);
                     if (art is null || Json.Deserialize<VisualEvidence?>(art.VisualJson, null) is not { Candidate: not null } visual) continue;
                     visualNotes.Add($"{i.Id} · {side}: {visual.Caption} {string.Join(" / ", visual.Issues)}");
-                    if (art.Size > 1_500_000 || await store.OpenAsync(art.StorageKey, ct) is not { } file) continue;
+                    if (art.Size > BrowserResult.MaxScreenshotBytes || art.Size + images.Sum(image => image.Data.Length) > 12_000_000 || await store.OpenAsync(art.StorageKey, ct) is not { } file) continue;
                     using var ms = new MemoryStream();
                     await file.Content.CopyToAsync(ms, ct);
                     images.Add(new ModelImage(art.ContentType.StartsWith("image/") ? art.ContentType : "image/png", ms.ToArray(), $"{i.Id} · {side} khi sửa · {art.Name}"));

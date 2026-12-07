@@ -81,14 +81,15 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
         new AgentTool("app_output", "The latest lines the app, its install and its build printed (newest last).",
             new Dictionary<string, object> { ["lines"] = new { type = "integer", description = "How many lines, at most 300 (default 120)" } }, []),
         new AgentTool("browse",
-            "Open a route of the running app in a real browser (the same one the scenarios use, with the current mocks) and see it: you get a screenshot " +
-            "to look at, whether the page became ready, its title and visible text, page errors and every request it made with how it ended " +
+            "Open a route of the running app in a real browser with the current mocks. Get a full-page screenshot, or request a high-resolution detail with capture_selector. " +
+            "The result also tells you whether the page became ready, its title and visible text, page errors and every request it made with how it ended " +
             "(app, mock, no_mock = no mock for that path, blocked = a host outside the sandbox, failed). Use it to see the problem for yourself and to check a change worked.",
             new Dictionary<string, object>
             {
                 ["route"] = new { type = "string", description = "App route, e.g. /runs" },
                 ["viewport"] = new { type = "array", items = new { type = "integer" }, description = "[width, height], default [1280, 800]" },
                 ["ready_selector"] = new { type = "string", description = "CSS selector that shows the data is there (optional)" },
+                ["capture_selector"] = new { type = "string", description = "CSS selector to bring into view for the high-resolution detail image (optional)" },
                 ["steps"] = new { type = "array", description = "Optional clicks or typing after it opens", items = new { type = "object", properties = new {
                     action = new { type = "string", @enum = new[] { "click", "fill", "wait" } }, selector = new { type = "string" }, value = new { type = "string" } }, required = new[] { "action" } } },
             }, ["route"]),
@@ -231,12 +232,18 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
             steps = JsonSerializer.SerializeToElement(allowed);
         }
         await Emit("agent.browse", new { route = redact(route), viewport });
+        var selector = Str(input, "capture_selector");
         var result = await runner.BrowseAsync(ws, new BrowserRequest(route, viewport, steps, Trace: false, Capture: true, UseMocks: true,
-            Evidence: new BrowserCaptureOptions(Str(input, "ready_selector"), 45_000, 20_000)), ct);
+            Evidence: new BrowserCaptureOptions(Str(input, "ready_selector"), 45_000, 20_000, CaptureSelector: selector)), ct);
         var page = PageEvidence.From(result.Result, route, viewport, result.Screenshot);
         Pages[route] = page;
-        if (result.Screenshot is { Length: > 0 and < 4_000_000 } shot)
-            lock (_images) _images.Add(new ModelImage("image/png", shot, $"{route} · {viewport[0]}×{viewport[1]}"));
+        var detail = selector is not null ? result.DetailScreenshot : null;
+        var image = detail ?? result.Screenshot;
+        var coverage = detail is not null
+            ? result.DetailScope == "target" ? "2× detail of the requested element" : "2× viewport detail; check that it shows the requested region"
+            : result.CaptureScope == "full_page" ? "full page" : "viewport or legacy capture";
+        if (image is not null)
+            lock (_images) _images.Add(new ModelImage("image/png", image, $"{page.Route} · {coverage}"));
         var bad = page.Network.Where(n => n.Bad).ToList();
         await Emit("agent.browse_result", new { route = redact(route), ready = !page.NotReady, reason = page.CaptureError is null ? null : redact(page.CaptureError),
             errors = page.Errors.Count, problems = bad.Take(8).Select(n => redact(n.ToString())).ToList(), text = redact(Cut(page.Text, 160)) });
@@ -246,7 +253,7 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
         if (_symptoms.Count >= 3 && _symptoms.TakeLast(3).Distinct().Count() == 1 && _tried.Count >= 2)
             text += "\nNo progress: the last changes left exactly the same symptoms. Stop changing things at random: read the code that makes the failing requests " +
                 "(where the base URL comes from, what the response is unwrapped into) and base the next change on it, or answer that you are stuck and why.";
-        return text + (result.Screenshot is null ? "\n(no screenshot: the page could not be captured)" : "\nThe screenshot follows.");
+        return text + (image is null ? "\n(no screenshot: the page could not be captured)" : $"\nScreenshot coverage: {coverage}.");
     }
 
     private async Task<string> SetMocksAsync(JsonElement input, CancellationToken ct)
