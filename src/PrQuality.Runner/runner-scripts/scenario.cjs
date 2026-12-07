@@ -277,6 +277,9 @@ async function main() {
   let captureError = null;
   let captureIssue = null;
   let firstRoute;
+  const uiAssertions = new Set(['expectText', 'expectHidden', 'expectVisibleInViewport']);
+  const failedSteps = steps.filter(step => step.status === 'failed');
+  const failedUiAssertion = failedSteps.some(step => uiAssertions.has(step.action));
   const routeNow = () => {
     const url = new URL(page.url());
     return url.origin === base ? url.pathname + url.search + url.hash : null;
@@ -284,8 +287,6 @@ async function main() {
   if (cfg.capture !== false && steps.some((step) => step.action === 'open' && step.status === 'passed')) {
     try {
       const ready = cfg.evidence?.readySelector || null;
-      const failedUiAssertion = steps.some(step => step.status === 'failed' &&
-        ['expectText', 'expectHidden', 'expectVisibleInViewport'].includes(step.action));
       const capturePage = failedUiAssertion && ready && !await page.locator(ready).first().isVisible();
       const readiness = cfg.evidence ? await settle(dataMs, capturePage ? null : ready, 800) : null;
       captureError = readiness?.reason ?? null;
@@ -295,6 +296,10 @@ async function main() {
       if (current && expected && routePath(new URL(current, base)) !== routePath(new URL(expected, base))) {
         captureIssue = 'wrong_route';
         captureError = `Trang cần chụp là ${expected}, nhưng đang ở ${current}.`;
+      }
+      if (!captureError && failedUiAssertion && network.some(entry => entry.outcome === 'no_mock')) {
+        captureIssue = 'no_mock';
+        captureError = 'Thiếu dữ liệu giả lập cần thiết để kiểm tra giao diện.';
       }
       if (!captureError) {
         if (!current) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
@@ -311,6 +316,12 @@ async function main() {
       captureIssue ??= 'target_capture';
       captureError = String(e.message || e).split('\n')[0];
     }
+  }
+  const unreliablePage = ['wrong_route', 'loading', 'empty', 'pending', 'unstable', 'no_mock'];
+  if (failedUiAssertion && failedSteps.every(step => uiAssertions.has(step.action)) && unreliablePage.includes(captureIssue)) {
+    status = 'error';
+    for (const step of failedSteps) step.status = 'unverified';
+    steps.push({ name: 'Xác nhận trạng thái trang', status: 'error', error: captureError });
   }
   let trace = null;
   if (tracing) {
