@@ -75,9 +75,10 @@ public sealed class RunboxRoleBrowserTests
             Assert.All(targeted.Result.GetProperty("steps").EnumerateArray(), s => Assert.False(s.TryGetProperty("frame", out _)));
 
             var wrongPage = await runner.BrowseAsync(workspace, new BrowserRequest("/home", [800, 600], steps, false, role,
-                Evidence: new("#export", ExpectedRoute: "/elsewhere")), default);
+                Evidence: new("#missing-target", DataTimeoutMs: 5_000, ExpectedRoute: "/elsewhere")), default);
             Assert.Null(wrongPage.Screenshot);
             Assert.Contains("/elsewhere", wrongPage.Result.GetProperty("captureError").GetString());
+            Assert.Equal("wrong_route", wrongPage.Result.GetProperty("captureIssue").GetString());
             Assert.Contains(wrongPage.Result.GetProperty("page").GetProperty("controls").EnumerateArray(), c =>
                 c.GetProperty("id").GetString() == "export");
             var hidden = JsonSerializer.SerializeToElement(new[] { new { action = "expectHidden", selector = "#export" } });

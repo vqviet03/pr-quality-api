@@ -287,13 +287,14 @@ async function main() {
       const readiness = cfg.evidence ? await settle(dataMs, ready, 800) : null;
       captureError = readiness?.reason ?? null;
       captureIssue = readiness?.issue ?? null;
+      const current = routeNow();
+      const expected = cfg.evidence?.expectedRoute;
+      if (current && expected && routePath(new URL(current, base)) !== routePath(new URL(expected, base))) {
+        captureIssue = 'wrong_route';
+        captureError = `Trang cần chụp là ${expected}, nhưng đang ở ${current}.`;
+      }
       if (!captureError) {
-        const current = routeNow();
         if (!current) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
-        if (cfg.evidence?.expectedRoute && routePath(new URL(current, base)) !== routePath(new URL(cfg.evidence.expectedRoute, base))) {
-          captureIssue = 'wrong_route';
-          throw new Error(`Trang cần chụp là ${cfg.evidence.expectedRoute}, nhưng đang ở ${current}.`);
-        }
         const capture = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
         if (!capture && ready)
           await page.locator(ready).first().scrollIntoViewIfNeeded({ timeout: remaining(8_000) });
