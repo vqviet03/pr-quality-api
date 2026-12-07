@@ -71,6 +71,47 @@ public static class ReviewEndpoints
         await db.Runs.AsNoTracking().Where(r => r.PrId == prId && r.Status != "Cancelled" && (r.Status == "Completed" || r.Status == "Stale" || r.Status == "Verifying" || r.Status == "Publishing" || r.Status == "WaitingCi"))
             .OrderByDescending(r => r.CreatedAt).FirstOrDefaultAsync() ?? await LatestRun(db, prId);
 
+    private static async Task<List<(EvidenceRef Ref, Execution.Run Run, GeneratedScenario Test)>> TestCaseSources(Finding f, ExecutionDbContext execution)
+    {
+        var refs = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>()).Where(e => e.Type == "run" && e.RunId is not null && e.ScenarioId is not null).ToList();
+        var ids = refs.Select(r => r.RunId!.Value).Distinct().ToList();
+        var runs = await execution.Runs.AsNoTracking().Where(r => ids.Contains(r.Id)).ToListAsync();
+        var list = new List<(EvidenceRef, Execution.Run, GeneratedScenario)>();
+        foreach (var e in refs)
+            if (runs.FirstOrDefault(r => r.Id == e.RunId) is { } run && Json.Deserialize(run.GeneratedJson, new List<GeneratedScenario>()).FirstOrDefault(g => g.Id == e.ScenarioId) is { } test)
+                list.Add((e, run, test));
+        return list;
+    }
+
+    private static async Task<List<object>> TestCases(Finding f, ExecutionDbContext execution, ArtifactService artifacts, Guid userId)
+    {
+        var items = new List<object>();
+        foreach (var (e, run, test) in await TestCaseSources(f, execution))
+        {
+            // The evidence of this test: screenshots, the marked page, the video, step frames and logs, with links that expire.
+            var res0 = Json.Deserialize(run.ResultsJson, new List<ScenarioResult>()).FirstOrDefault(r => r.ScenarioId == test.Id);
+            var fileIds = (res0?.EvidenceIds ?? e.ArtifactIds).Concat(res0?.Steps.Where(s => s.Frame is not null).Select(s => s.Frame!.Value) ?? []).ToList();
+            var files = await execution.Artifacts.AsNoTracking().Where(a => fileIds.Contains(a.Id)).ToListAsync();
+            var evidenceFiles = files.Select(a => new { a.Id, a.Kind, a.Name, expired = a.ExpiresAt < DateTimeOffset.UtcNow, url = a.ExpiresAt < DateTimeOffset.UtcNow ? null : artifacts.SignedUrl(a, userId) }).ToList();
+            var cfg = Json.Deserialize(test.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
+            string? Str(string key) => cfg.TryGetValue(key, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+            var result = Json.Deserialize(run.ResultsJson, new List<ScenarioResult>()).FirstOrDefault(r => r.ScenarioId == test.Id);
+            var failing = result?.Steps.FirstOrDefault(s => s.Status is "failed" or "error" or "unverified");
+            items.Add(new
+            {
+                scenarioId = test.Id, runId = run.Id, run.VersionLabel, run.HeadSha, runStatus = run.Status, name = test.Name.Replace("[AI] ", ""), test.Kind, test.Code,
+                reason = Str("reason"), expected = Str("expected") ?? Str("expectOutput"), route = Str("route") ?? Str("path"), command = test.Command,
+                viewport = cfg.TryGetValue("viewport", out var vp) && vp.ValueKind == System.Text.Json.JsonValueKind.Array ? vp.EnumerateArray().Select(x => x.GetInt32()).ToArray() : null,
+                mocks = test.Mocks,
+                steps = cfg.TryGetValue("steps", out var st) && st.ValueKind == System.Text.Json.JsonValueKind.Array ? st : (System.Text.Json.JsonElement?)null,
+                status = result?.Status ?? run.Status, actual = failing is null ? (result?.Status == "passed" ? "Đạt như mong đợi." : null) : $"{failing.Name}: {failing.Error ?? failing.Status}",
+                results = result?.Steps, evidenceIds = result?.EvidenceIds ?? e.ArtifactIds, visual = result?.Visual,
+                reproduced = result?.Reproduced, baseline = result?.Baseline, repairs = result?.Repairs, files = evidenceFiles,
+            });
+        }
+        return items;
+    }
+
     public static object FindingDto(Finding f, ReviewRun? run, PullRequest pr) => new
     {
         f.Id, f.Code, f.Title, f.Summary, f.Severity, f.Verification, f.Status, f.FilePath, f.Line, f.EndLine, f.CommitSha, f.Category, f.CreatedAt, f.RequirementId,
@@ -325,6 +366,35 @@ public static class ReviewEndpoints
                 run = RunDto(run, pr, full), items = list.OrderBy(f => Array.IndexOf(SeverityOrder, f.Severity)).ThenBy(f => f.Code).Select(f => FindingDto(f, run, pr)),
                 counts = new { unresolved = all.Count(f => FindingStatus.IsActive(f.Status)), all = all.Count, byStatus = counts },
             });
+        });
+
+        // The tests that reproduce a finding, as test cases a person can read and run again: why the test exists, its steps, what
+        // should happen, what happened, how sure the result is (repeated, compared with the base commit, repaired) and the evidence.
+        g.MapGet("/findings/{id:guid}/testcases", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user) =>
+        {
+            var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
+            await LoadPr(f.PrId, projects, auth);
+            return Ok(new { items = await TestCases(f, execution, artifacts, user.UserId) });
+        });
+
+        g.MapPost("/findings/{id:guid}/testcases/{scenarioId:guid}/rerun", async (Guid id, Guid scenarioId, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth,
+            ExecutionDbContext execution, RunService runs, ICurrentUser user, IAuditSink audit) =>
+        {
+            var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
+            var (pr, a) = await LoadPr(f.PrId, projects, auth);
+            await auth.RequireAsync(a.Repo.Id, RepoAction.Trigger);
+            var test = (await TestCaseSources(f, execution)).Select(x => x.Test).FirstOrDefault(t => t.Id == scenarioId)
+                ?? throw AppException.NotFoundOrForbidden("test case");
+            // The same test on the pull request's current commit (a new id, so its result is its own).
+            var again = test with { Id = Guid.NewGuid() };
+            var run = await runs.CreateAsync(a.Repo, pr, pr.HeadSha, pr.HeadSha[..7], [], "testcase", null, null, null, default, generated: [again]);
+            await audit.WriteAsync("finding.testcase_rerun", "finding", id.ToString(), new { scenarioId, runId = run.Id }, a.Repo.Id);
+            var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
+            var tracked = await db.Findings.FirstAsync(x => x.Id == id);
+            ev.Add(new EvidenceRef("run", run.Id, again.Id, $"Chạy lại test case: {test.Name.Replace("[AI] ", "")}", "Queued", [], run.VersionLabel));
+            tracked.EvidenceJson = Json.Serialize(ev);
+            await db.SaveChangesAsync();
+            return Results.Json(new { data = new { runId = run.Id, scenarioId = again.Id } }, statusCode: StatusCodes.Status202Accepted);
         });
 
         g.MapGet("/findings/{id:guid}", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user, PrQuality.Access.AccessPolicy policy) =>

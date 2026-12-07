@@ -199,12 +199,14 @@ public sealed record PlannerAnswer(List<PlanAnswer> Plan, List<GeneratedAnswer> 
 }
 public sealed record PlanAnswer(string Code, List<string> ScenarioIds, string? Note);
 public sealed record GeneratedAnswer(string Code, string Name, [property: AllowedValues("playwright", "http", "command")] string Kind, string? Route, List<int>? Viewport, string? Role,
-    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks, string? ReadySelector = null, string? VisualPurpose = null, string? ExpectedRoute = null, string? CaptureSelector = null)
+    List<StepAnswer> Steps, string? Method, string? Path, string? Body, int? ExpectStatus, string? Command, string? Stdin, string? ExpectOutput, List<MockChoice> Mocks, string? ReadySelector = null, string? VisualPurpose = null, string? ExpectedRoute = null, string? CaptureSelector = null,
+    [property: System.ComponentModel.Description("Why this test is needed: the criterion or finding code it checks, or the suspicion from the changed code. Required for tests that click, type or select.")] string? Reason = null,
+    [property: System.ComponentModel.Description("What the correct behaviour looks like (the result a person should see).")] string? Expected = null)
 {
     public GeneratedTest ToTest() => new(Code, Name.Trim(), Kind, Route, Viewport?.ToArray(),
         Steps.Count == 0 ? null : System.Text.Json.JsonSerializer.SerializeToElement(Steps.Select(s => s.ToObject()).ToList(), PrQuality.Shared.Json.Options),
         Method, Path, string.IsNullOrWhiteSpace(Body) ? null : System.Text.Json.JsonDocument.Parse(Body).RootElement.Clone(), ExpectStatus, Command, Stdin, ExpectOutput,
-        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role, ReadySelector, VisualPurpose, ExpectedRoute, CaptureSelector);
+        Mocks.Count == 0 ? null : Mocks.ToDictionary(m => m.MockId, m => m.Scenario), Role, ReadySelector, VisualPurpose, ExpectedRoute, CaptureSelector, Reason, Expected);
 }
 public sealed record StepAnswer([property: AllowedValues("click", "fill", "select", "expectHidden", "expectDownload", "expectText", "expectVisibleInViewport", "expectNoConsole", "wait")] string Action,
     string? Selector, string? Value, string? Text, string? Pattern, string? Level, int? Ms, string Name, bool? InitialViewport = null)

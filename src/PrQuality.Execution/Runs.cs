@@ -37,11 +37,20 @@ public sealed record ScenarioResult(Guid ScenarioId, string Name, string Kind, s
     public bool CredentialRejected { get; init; }
     public VisualEvidence? Visual { get; init; }
     public string? ChecksStatus { get; init; }
+    /// <summary>How many times the failure showed up out of how many runs of the same test (a failure counts only when it repeats).</summary>
+    public int[]? Reproduced { get; init; }
+    /// <summary>The same test on the pull request's base commit: whether the failure was already there before this pull request.</summary>
+    public BaselineCheck? Baseline { get; init; }
+    /// <summary>The agent's attempts to make this AI-written test run (diagnosis, change, outcome), oldest first; null when none were needed.</summary>
+    public List<TestRepairAttempt>? Repairs { get; init; }
     /// <summary>What the page showed and asked the network for: the evidence the environment agent reads when a page did not render.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public PageEvidence? Page { get; init; }
     internal List<PendingBrowserArtifact> PendingBrowserArtifacts { get; } = [];
 }
+
+/// <param name="Status">passes (the pull request caused the failure), fails_same (already failing the same way before it), fails_other (failing differently before it), unavailable (the base could not be run).</param>
+public sealed record BaselineCheck(string Status, string Sha, string? Failure, string Detail);
 
 internal sealed record PendingBrowserArtifact(string Kind, string Name, string ContentType, byte[] Bytes, int TtlDays, int? StepIndex = null);
 
@@ -62,6 +71,8 @@ public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureE
 {
     public byte[]? Screenshot { get; init; }
     public string? CaptureIssue { get; init; }
+    /// <summary>The links, buttons and tabs on the page (JSON), for agents that fix selectors.</summary>
+    public string? Controls { get; init; }
 
     public bool NotReady => CaptureError is not null;
 
@@ -102,7 +113,8 @@ public sealed record PageEvidence(string Route, int[] Viewport, string? CaptureE
                 Num(x, "status"), Str(x, "outcome") ?? "app", Str(x, "mock"), Str(x, "error"))).ToList() : [];
         var page = result.TryGetProperty("page", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Object ? p : default;
         return new PageEvidence(Str(result, "capturedRoute") ?? route, viewport, Str(result, "captureError"), errors, network, Str(page, "title"), Str(page, "text"),
-            Num(page, "elements") ?? 0) { Screenshot = screenshot, CaptureIssue = Str(result, "captureIssue") };
+            Num(page, "elements") ?? 0) { Screenshot = screenshot, CaptureIssue = Str(result, "captureIssue"),
+                Controls = page.ValueKind == System.Text.Json.JsonValueKind.Object && page.TryGetProperty("controls", out var ctl) ? ctl.GetRawText() : null };
     }
 }
 
@@ -237,6 +249,8 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
         return new StepResult(step.GetProperty("name").GetString()!, step.GetProperty("status").GetString()!, step.TryGetProperty("error", out var e) ? e.GetString() : null,
             step.TryGetProperty("action", out var ac) ? ac.GetString() : null, box);
     }
+
+    public static string FailureOf(ScenarioResult r) => TestDoctor.FailureOf(r);
 
     private static List<StepResult> ParseSteps(System.Text.Json.JsonElement result) =>
         result.TryGetProperty("steps", out var list) ? list.EnumerateArray().Select(Step).ToList() : [];
@@ -518,13 +532,17 @@ public sealed class RunCheckpoint
 
 public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext projects, WorkspaceBuilder builder, IRunner runner, ScenarioExecutor exec, RunboxEnvRunner envRunner,
     IEnumerable<IDraftSource> drafts, IEnumerable<IRunCompletionListener> listeners, IUsageMeter usage, IClock clock, ILogger<RunVerifyHandler> log, RunLogSink logs, JobQueue jobs, RunboxEnvAgent envAgent, PersonalRuntimeInputs personalInputs, CurrentUserAccessor actor, RepoAuthorizer auth,
-    RetryAdvisor advisor, IEnumerable<IRunAttentionListener> attention) : IJobHandler
+    RetryAdvisor advisor, IEnumerable<IRunAttentionListener> attention, TestDoctor testDoctor) : IJobHandler
 {
     public string Kind => "run.verify";
 
     /// <summary>How many times the agent may repair the environment for one scenario's page.</summary>
     public const int MaxPageRepairs = 2;
     public const int MaxPageRepairsPerRun = 4;
+    /// <summary>Diagnoses of failed AI-written tests per run (each scenario gets at most <see cref="TestDoctor.MaxAttempts"/> runs).</summary>
+    public const int MaxTestRepairsPerRun = 12;
+    /// <summary>Runs of a solution check (old code vs the fix): their tests are expected to fail on the old code, so they are compared, not repaired.</summary>
+    private static bool SolutionCheck(Run run) => run.SolutionId is not null || run.TriggeredBy.StartsWith("kiểm tra ", StringComparison.Ordinal);
 
     private static string PublicMocks(RuntimeConfig rc) => Json.Serialize(rc.Mocks.Select(m => new
     {
@@ -729,6 +747,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             // Symptoms the agent could not fix are not handed to it again in this run; the agent is called a few times per run at most.
             var hopeless = new HashSet<string>();
             var pageRepairs = 0;
+            var testRepairs = 0;
             foreach (var s in scenarios.Where(s => cp.Done.All(d => d.ScenarioId != s.Id)))
             {
                 ct.ThrowIfCancellationRequested();
@@ -740,7 +759,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                     ? runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (mocks.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct)
                     : Task.CompletedTask;
                 await UseScenarioMocks();
-                Task<ScenarioResult> Execute() => exec.ExecuteAsync(ws, s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}", deferBrowserArtifacts: true,
+                Task<ScenarioResult> Execute(CheckScenario? test = null) => exec.ExecuteAsync(ws, test ?? s, rc, run.OrgId, run.RepoId, run.Id, null, run.HeadSha, run.VersionLabel, (src, lvl, text) => Log(run.Id, src, lvl, s.Name, text, CancellationToken.None), ct, privateRuntime: privateRun, visualPurpose: $"{run.TriggeredBy} · {scenario?.VisualPurpose ?? (scenario is null ? s.Name : $"{scenario.Code} · {s.Name}")}", deferBrowserArtifacts: true,
                     recordReplay: scenario is not null && RunnerHistory.RunType(run) == "check");
                 var r = await Execute();
                 // The page did not work and the signs point at the environment (not ready, requests without data, a crash on an empty page):
@@ -794,6 +813,82 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                         catch (Exception ex) when (ex is not OperationCanceledException) { log.LogWarning(ex, "Run {Id}: could not remember the repaired profile", run.Id); }
                     }
                 }
+                // An AI-written test that still fails: suspect the test before the product. The agent reads the failure, corrects the test
+                // (never loosening it) and runs it again, up to TestDoctor.MaxAttempts runs, stopping when the same failure comes back after a
+                // change. A test that never ran cleanly is "not verified", never a product bug; only a sound test that fails is.
+                if (scenario is not null && !privateRun && !SolutionCheck(run) && r.Status != "passed")
+                {
+                    var attempts = new List<TestRepairAttempt>();
+                    var current = s;
+                    var seen = new Dictionary<string, int>();
+                    string? cause = null;
+                    for (var attempt = 1; attempt < TestDoctor.MaxAttempts && r.Status != "passed" && testRepairs < MaxTestRepairsPerRun; attempt++)
+                    {
+                        var failure = TestDoctor.FailureOf(r);
+                        if ((seen[failure] = seen.GetValueOrDefault(failure) + 1) >= 2 && attempts.Count > 0)
+                        {
+                            await Log(run.Id, "system", "info", s.Name, "Sau khi sửa, test vẫn lỗi y như trước: dừng thử lại.", ct);
+                            break;
+                        }
+                        testRepairs++;
+                        TestRepairAnswer d;
+                        try { d = await testDoctor.DiagnoseAsync(run.OrgId, run.RepoId, current, scenario.VisualPurpose ?? scenario.Name, r, attempts, ct); }
+                        catch (AiOutputException ex)
+                        {
+                            // Its corrections kept breaking the rules (loosening the test…): refused, the test stays unverified.
+                            attempts.Add(new(attempt, failure, "test", "Agent chỉ đề xuất được bản sửa vi phạm quy tắc.", null, null, string.Join(" ", ex.Errors.Take(4)), null));
+                            await Log(run.Id, "system", "warn", s.Name, $"Bản sửa test bị từ chối: {string.Join(" ", ex.Errors.Take(4))}", ct);
+                            cause = "unclear";
+                            break;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            log.LogWarning("Run {Id}: test doctor unavailable: {Error}", run.Id, ex.Message);
+                            attempts.Add(new(attempt, failure, "unclear", "Chưa nhận được chẩn đoán hợp lệ của agent.", null, null, null, null));
+                            cause = "unclear";
+                            break;
+                        }
+                        cause = d.Cause;
+                        if (d.Cause != "test" || d.Parsed() is not { } fixedConfig)
+                        {
+                            attempts.Add(new(attempt, failure, d.Cause, d.Reason, null, null, null, null));
+                            await Log(run.Id, "system", d.Cause == "product" ? "warn" : "info", s.Name, $"Agent xem lỗi test: {d.Reason}", ct);
+                            break;
+                        }
+                        var refused = TestDoctor.Guard(current, d);
+                        var (before, after) = TestDoctor.Diff(current.ConfigJson, fixedConfig);
+                        if (refused.Count > 0)
+                        {
+                            attempts.Add(new(attempt, failure, d.Cause, d.Reason, d.Change, d.ExpectationChange, string.Join(" ", refused), null, before, after));
+                            await Log(run.Id, "system", "warn", s.Name, $"Bản sửa test bị từ chối: {string.Join(" ", refused)}", ct);
+                            cause = "unclear";
+                            break;
+                        }
+                        await Log(run.Id, "system", "info", s.Name, $"Lần {attempt + 1}: agent sửa test ({d.Change}) và chạy lại. {d.Reason}", ct);
+                        current = new CheckScenario { Id = s.Id, RepoId = s.RepoId, Name = s.Name, Kind = s.Kind, Command = s.Command, ConfigJson = fixedConfig.GetRawText(), CriteriaTagsJson = s.CriteriaTagsJson, Required = false };
+                        await UseScenarioMocks();
+                        r = await Execute(current);
+                        attempts.Add(new(attempt, failure, d.Cause, d.Reason, d.Change, d.ExpectationChange, null, r.Status, before, after));
+                    }
+                    if (attempts.Count > 0)
+                    {
+                        // The test as it finally ran is what the run reports (and what a person re-runs).
+                        if (!ReferenceEquals(current, s))
+                            generated[generated.FindIndex(g => g.Id == s.Id)] = scenario with { ConfigJson = current.ConfigJson };
+                        if (!ReferenceEquals(current, s)) run.GeneratedJson = Json.Serialize(generated);
+                        if (r.Status != "passed" && cause != "product")
+                        {
+                            var why = attempts[^1].Rejected ?? attempts[^1].Reason;
+                            r = r with
+                            {
+                                Status = "error",
+                                Steps = [.. r.Steps, new StepResult("Chưa kiểm chứng được", "error",
+                                    $"Sau {attempts.Count(a => a.Outcome is not null) + 1} lần chạy, test do AI viết vẫn chưa chạy đúng ({cause switch { "environment" => "môi trường", "test" => "test", _ => "chưa rõ nguyên nhân" }}): {why}")],
+                            };
+                        }
+                        r = r with { Repairs = attempts };
+                    }
+                }
                 if (r.CredentialRejected && trial?.AuthInputs is { Count: > 0 } stale)
                 {
                     await personalInputs.InvalidateAsync(personalScope, trial, stale, ct);
@@ -811,6 +906,12 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             }
             if (cp.Done.Count != ids.Count || !ids.ToHashSet().SetEquals(cp.Done.Select(d => d.ScenarioId)))
                 throw new InvalidOperationException("Lượt chạy chưa có đủ kết quả cho các kịch bản đã yêu cầu.");
+            // A failing AI-written test is a finding only when it fails again, and it is the pull request's only when the base commit passes it.
+            if (!privateRun && needsApp && !SolutionCheck(run) && generated.Count > 0 && cp.Done.Any(d => d.Status == "failed" && generated.Any(g => g.Id == d.ScenarioId)))
+            {
+                var oldWs = ws;
+                await ConfirmFailuresAsync(run, repo, ws, rc, generated, cp.Done, OnEvent, OnOutput, () => { ws = ""; return runner.DestroyAsync(oldWs, CancellationToken.None); }, ct);
+            }
             ct.ThrowIfCancellationRequested();
             run.Error = null;
             run.InputsJson = "[]";
@@ -910,6 +1011,96 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             if (ws != "") { try { await runner.DestroyAsync(ws, CancellationToken.None); } catch (Exception ex) { log.LogWarning(ex, "Could not remove workspace {Ws}", ws); } }
         }
     }
+
+    /// <summary>
+    /// Confirms each failing AI-written test: it runs again (a failure that does not repeat is unstable, not a finding), then the head
+    /// workspace is removed and the same tests run on the pull request's base commit, to tell a failure the pull request caused from
+    /// one that was already there.
+    /// </summary>
+    private async Task ConfirmFailuresAsync(Run run, Repository repo, string ws, RuntimeConfig rc, List<GeneratedScenario> generated, List<ScenarioResult> done,
+        Func<string, object, Task> onEvent, Func<string, string, string, Task> onOutput, Func<Task> releaseHead, CancellationToken ct)
+    {
+        Task UseMocks(GeneratedScenario g) => g.Mocks is { Count: > 0 } chosen && rc.Mocks.Count > 0
+            ? runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (chosen.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct)
+            : runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
+        Task<ScenarioResult> Run(string workspace, GeneratedScenario g) => exec.ExecuteAsync(workspace, g.ToScenario(run.RepoId), rc, run.OrgId, run.RepoId, null, null, run.HeadSha, run.VersionLabel,
+            (src, lvl, text) => Log(run.Id, src, lvl, g.Name, text, CancellationToken.None), ct, visualPurpose: g.VisualPurpose, deferBrowserArtifacts: true);
+        var failing = done.Select((d, i) => (d, i)).Where(x => x.d.Status == "failed" && generated.Any(g => g.Id == x.d.ScenarioId)).Take(4).ToList();
+        var confirmed = new List<(int Index, GeneratedScenario Test, string Failure)>();
+        foreach (var (d, i) in failing)
+        {
+            var g = generated.First(x => x.Id == d.ScenarioId);
+            await Log(run.Id, "system", "info", g.Name, "Test lỗi: chạy lại lần nữa để chắc lỗi lặp lại được.", ct);
+            await UseMocks(g);
+            var again = await Run(ws, g);
+            if (again.Status == "passed")
+            {
+                done[i] = d with
+                {
+                    Status = "error", Reproduced = [1, 2],
+                    Steps = [.. d.Steps, new StepResult("Chưa kiểm chứng được", "error", "Kết quả không ổn định: chạy lại cùng điều kiện thì đạt. Không tính là lỗi.")],
+                };
+                await Log(run.Id, "system", "warn", g.Name, "Lần chạy lại đạt: kết quả không ổn định, không tính là lỗi.", ct);
+                continue;
+            }
+            done[i] = d with { Reproduced = [2, 2] };
+            confirmed.Add((i, g, ScenarioExecutor.FailureOf(d)));
+        }
+        await runner.WriteFilesAsync(ws, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
+        if (confirmed.Count == 0) return;
+        var pr = run.PrId is { } prId ? await projects.Pulls.AsNoTracking().FirstOrDefaultAsync(p => p.Id == prId, ct) : null;
+        var baseSha = pr?.BaseSha;
+        void Mark(string status, string? failure, string detail, int index) => done[index] = done[index] with { Baseline = new(status, baseSha ?? "", failure, detail) };
+        if (string.IsNullOrEmpty(baseSha) || baseSha == run.HeadSha || pr!.Kind != "pull")
+        {
+            foreach (var c in confirmed) Mark("unavailable", null, "Không có commit gốc để so sánh.", c.Index);
+            return;
+        }
+        // One workspace at a time on the runner: the head one is no longer needed.
+        await releaseHead();
+        var baseWs = $"base-{run.Id:N}";
+        try
+        {
+            await Log(run.Id, "system", "info", "", $"Chạy đối chứng {confirmed.Count} test lỗi trên commit gốc {baseSha[..Math.Min(7, baseSha.Length)]} của PR.", ct);
+            var files = await builder.FilesAsync(repo, baseSha, null, ct);
+            await runner.PrepareAsync(baseWs, files, rc, ct, waitForVm: false);
+            var boot = await envRunner.RunAsync(repo, baseWs, rc, files, null, onEvent, onOutput, maxRepairs: 1, ct, sessionDraft: true, allowSharedSecrets: false);
+            if (!boot.Ok)
+            {
+                foreach (var c in confirmed) Mark("unavailable", null, $"Không khởi động được app ở commit gốc: {boot.Diagnosis?.Summary ?? boot.Last.Message}", c.Index);
+                return;
+            }
+            foreach (var (index, g, failure) in confirmed)
+            {
+                if (g.Mocks is { Count: > 0 } chosen && rc.Mocks.Count > 0)
+                    await runner.WriteFilesAsync(baseWs, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks.Select(m => { var c = Json.Deserialize(Json.Serialize(m), new MockDef()); if (chosen.TryGetValue(m.Id, out var a)) c.Active = a; return c; })))], ct);
+                var before = await Run(baseWs, g);
+                var then = ScenarioExecutor.FailureOf(before);
+                var (status, detail) = before.Status switch
+                {
+                    "passed" => ("passes", "Commit gốc chạy đạt: lỗi do PR này gây ra."),
+                    "failed" when StepOf(then) == StepOf(failure) => ("fails_same", $"Commit gốc cũng lỗi ở cùng bước: lỗi có từ trước PR, không do PR gây ra. Commit gốc: {then}"),
+                    "failed" => ("fails_other", $"Commit gốc cũng lỗi nhưng khác: {then}"),
+                    _ => ("unavailable", $"Không chạy được test ở commit gốc: {then}"),
+                };
+                Mark(status, before.Status == "passed" ? null : then, detail, index);
+                await Log(run.Id, "system", status == "passes" ? "warn" : "info", g.Name, detail, ct);
+                if (g.Mocks is { Count: > 0 }) await runner.WriteFilesAsync(baseWs, [(RunboxBooter.MocksFile, Json.Serialize(rc.Mocks))], ct);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            log.LogWarning(ex, "Run {Id}: baseline check failed", run.Id);
+            foreach (var c in confirmed.Where(c => done[c.Index].Baseline is null)) Mark("unavailable", null, "Không chạy được đối chứng ở commit gốc.", c.Index);
+        }
+        finally
+        {
+            try { await runner.DestroyAsync(baseWs, CancellationToken.None); } catch (Exception ex) { log.LogWarning(ex, "Could not remove workspace {Ws}", baseWs); }
+        }
+    }
+
+    /// <summary>The failing step's name (before the error text, which may quote page content that differs between commits).</summary>
+    private static string StepOf(string failure) => failure.Split(": ", 2)[0];
 
     /// <summary>Ends a run that is not tried again (the agent said retrying cannot help, the person chose to stop, nobody chose in time).</summary>
     private async Task<JobOutcome> StopAsync(Run run, RunCheckpoint cp, bool privateRun, string error)

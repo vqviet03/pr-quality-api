@@ -30,7 +30,7 @@ public sealed class AgentTests(ApiFactory f) : IClassFixture<ApiFactory>
     {
         var owner = await f.LoginAsync("minh-tran");
         var d = await owner.GetData("/v1/admin/agents");
-        Assert.Equal(12, d.GetProperty("agents").GetArrayLength());
+        Assert.Equal(13, d.GetProperty("agents").GetArrayLength());
         var reviewer = Agent(d, "reviewer");
         Assert.Equal("Người review", reviewer.GetProperty("name").GetString());
         Assert.Contains(reviewer.GetProperty("skills").EnumerateArray(), s => s.GetProperty("name").GetString() == "Tiêu chí review");
