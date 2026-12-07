@@ -1,5 +1,6 @@
 using System.Text.Json;
 using PrQuality.Execution;
+using PrQuality.Runner;
 
 namespace PrQuality.Tests;
 
@@ -16,6 +17,20 @@ public sealed class VisualRetryTests
         Assert.Empty(VisualEvidenceInspector.Check(new("issues", 1, "Loaded editor", [], true, Observations: [observation]), 1));
         Assert.Contains(VisualEvidenceInspector.Check(new("issues", 1, "Loaded editor", [], true,
             Observations: [observation with { Location = "" }]), 1), e => e.StartsWith("observations:"));
+    }
+
+    [Theory]
+    [InlineData("/admin/agents", "/admin/agents", "/admin/skills")]
+    [InlineData("/admin/agents/", "/admin/agents", "/admin/skills")]
+    [InlineData("/admin/agents", "/login", "/admin/agents")]
+    [InlineData("/admin/agents?mode=edit", "/admin/agents", "/admin/agents?mode=edit")]
+    [InlineData("/admin/skills/editor", "/admin/agents", "/admin/skills/editor")]
+    public void An_entry_route_retry_rebases_a_stale_capture_route_without_waiving_explicit_destinations(
+        string expected, string observed, string destination)
+    {
+        var capture = new BrowserCaptureOptions(ExpectedRoute: expected);
+        var retry = new VisualRetry("The skill editor is on the skills page", Route: "/admin/skills");
+        Assert.Equal(destination, VisualEvidenceInspector.AlignRetryCapture(capture, "/admin/agents", observed, retry).ExpectedRoute);
     }
 
     [Fact]

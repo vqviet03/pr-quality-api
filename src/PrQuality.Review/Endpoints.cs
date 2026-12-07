@@ -388,13 +388,13 @@ public static class ReviewEndpoints
                 {
                     var name = result.Name.Replace("[AI] ", "");
                     screens.RemoveAll(sc => sc.Name == name && sc.Visual?.Viewport.SequenceEqual(result.Visual!.Viewport) == true);
-                    screens.Add(new ReviewScreen(name, result.Status, result.EvidenceIds, result.Visual, result.Steps));
+                    screens.Add(new ReviewScreen(name, result.Status, result.EvidenceIds, result.Visual, result.Steps, result.ChecksStatus));
                 }
             }
             return Ok(new
             {
                 headSha = pr.HeadSha, ci = checks,
-                screens = screens.Select(sc => new { sc.Name, sc.Status, sc.Visual, sc.Steps, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && screenshots.Contains(x.Id)).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
+                screens = screens.Select(sc => new { sc.Name, sc.Status, sc.Visual, sc.Steps, sc.ChecksStatus, images = arts.Where(x => sc.EvidenceIds.Contains(x.Id) && screenshots.Contains(x.Id)).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
                 criteria = reqs.Select(r => new { r.Code, r.Text, r.Status, evidence = Json.Deserialize(r.EvidenceJson, new List<EvidenceRef>()), missing = r.Status is "unverified" or "needs_clarification" ? r.Rationale : null }),
                 runs = runs.Select(r => new { run = ExecutionEndpoints.RunDto(r), stale = r.HeadSha != pr.HeadSha, artifacts = arts.Where(x => x.RunId == r.Id).Select(x => ExecutionEndpoints.ArtifactDto(x, artifacts, user.UserId)) }),
             });

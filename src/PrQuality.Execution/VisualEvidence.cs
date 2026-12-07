@@ -153,6 +153,26 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
         (r.ReadySelector is null || r.ReadySelector.Length is > 0 and <= 240) && (r.Click is null || r.Click.Length is > 0 and <= 240) &&
         (r.WaitMs is null or >= 100 and <= 10_000) && ((r.Route ?? r.ReadySelector ?? r.Click) is not null || r.WaitMs is not null);
 
+    internal static BrowserCaptureOptions AlignRetryCapture(BrowserCaptureOptions capture, string startRoute, string observedRoute, VisualRetry retry)
+    {
+        // The inspector identified a different entry page. Rebase an expectation that merely
+        // repeated the original entry page, but preserve an explicit destination after navigation.
+        return retry.Route is { } next && next != startRoute && Usable(retry) &&
+            capture.ExpectedRoute is { } expected && SamePage(expected, startRoute) && SamePage(observedRoute, startRoute)
+            ? capture with { ExpectedRoute = next }
+            : capture;
+    }
+
+    private static bool SamePage(string first, string second)
+    {
+        static string Normalize(string route)
+        {
+            var suffix = route.IndexOfAny(['?', '#']);
+            return suffix < 0 ? route.TrimEnd('/') : route[..suffix].TrimEnd('/') + route[suffix..];
+        }
+        return Normalize(first) == Normalize(second);
+    }
+
     /// <summary>The steps of the next capture: the test's own steps, then the adjustment (a click, a wait).</summary>
     public static System.Text.Json.JsonElement? Adjust(System.Text.Json.JsonElement? steps, VisualRetry retry, bool beforeSteps = false)
     {
