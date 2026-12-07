@@ -239,7 +239,8 @@ public sealed class RunboxWorkspaceTools(IRunner runner, RunboxBooter booter, st
         Pages[route] = page;
         var detail = selector is not null ? result.DetailScreenshot : null;
         var image = detail ?? result.Screenshot;
-        var coverage = detail is not null ? "2× detail around the requested region"
+        var coverage = detail is not null
+            ? result.DetailScope == "target" ? "2× detail of the requested element" : "2× viewport detail; check that it shows the requested region"
             : result.CaptureScope == "full_page" ? "full page" : "viewport or legacy capture";
         if (image is not null)
             lock (_images) _images.Add(new ModelImage("image/png", image, $"{page.Route} · {coverage}"));

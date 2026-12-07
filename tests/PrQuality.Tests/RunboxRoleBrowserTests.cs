@@ -75,8 +75,9 @@ public sealed class RunboxRoleBrowserTests
             Assert.Equal(1600, BinaryPrimitives.ReadInt32BigEndian(targeted.Screenshot.AsSpan(16, 4)));
             Assert.True(BinaryPrimitives.ReadInt32BigEndian(targeted.Screenshot.AsSpan(20, 4)) >= 2800);
             Assert.NotNull(targeted.DetailScreenshot);
-            Assert.Equal(1600, BinaryPrimitives.ReadInt32BigEndian(targeted.DetailScreenshot.AsSpan(16, 4)));
-            Assert.Equal(1200, BinaryPrimitives.ReadInt32BigEndian(targeted.DetailScreenshot.AsSpan(20, 4)));
+            Assert.Equal("target", targeted.DetailScope);
+            Assert.InRange(BinaryPrimitives.ReadInt32BigEndian(targeted.DetailScreenshot.AsSpan(16, 4)), 80, 200);
+            Assert.InRange(BinaryPrimitives.ReadInt32BigEndian(targeted.DetailScreenshot.AsSpan(20, 4)), 30, 80);
             Assert.Null(targeted.LaterScreenshot);
             Assert.Null(targeted.Trace);
             Assert.All(targeted.Result.GetProperty("steps").EnumerateArray(), s => Assert.False(s.TryGetProperty("frame", out _)));

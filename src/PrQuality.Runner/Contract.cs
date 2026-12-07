@@ -128,8 +128,12 @@ public sealed record BrowserResult(JsonElement Result, byte[]? Screenshot, byte[
 {
     public const int MaxScreenshotBytes = 3_500_000;
     [System.Text.Json.Serialization.JsonIgnore]
-    public string? CaptureScope => Result.TryGetProperty("captureScope", out var scope) && scope.ValueKind == JsonValueKind.String
-        ? scope.GetString() : null;
+    public string? CaptureScope => Scope("captureScope");
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? DetailScope => Scope("detailScope");
+
+    private string? Scope(string key) => Result.ValueKind == JsonValueKind.Object &&
+        Result.TryGetProperty(key, out var scope) && scope.ValueKind == JsonValueKind.String ? scope.GetString() : null;
 }
 
 /// <summary>

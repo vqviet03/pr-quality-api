@@ -278,6 +278,7 @@ async function main() {
   let captureIssue = null;
   let firstRoute;
   let captureScope = null;
+  let detailScope = null;
   const uiAssertions = new Set(['expectText', 'expectHidden', 'expectVisibleInViewport']);
   const failedSteps = steps.filter(step => step.status === 'failed');
   const failedUiAssertion = failedSteps.some(step => uiAssertions.has(step.action));
@@ -348,8 +349,20 @@ async function main() {
         if (primary.length > maxBytes) throw new Error('Ảnh vượt dung lượng cho phép.');
         fs.writeFileSync(path.join(cfg.outDir, 'screenshot.png'), primary);
         captureScope = overview ? 'full_page' : 'viewport';
-        if (overview && !fitsViewport && detailFits)
-          fs.writeFileSync(path.join(cfg.outDir, 'screenshot-detail.png'), detail);
+        if (overview && (!fitsViewport || cfg.evidence?.captureSelector)) {
+          const focus = cfg.evidence?.captureSelector && target && await target.isVisible()
+            ? await target.boundingBox({ timeout: remaining(1_000) }).catch(() => null) : null;
+          // A small lossless crop survives provider-side resizing better than a wide desktop image.
+          const crop = focus && focus.width <= 750 && focus.height <= 750
+            ? await target.screenshot({ ...options, timeout: remaining(3_000) }).catch(() => null) : null;
+          if (crop && crop.length <= maxBytes) {
+            detailScope = 'target';
+            fs.writeFileSync(path.join(cfg.outDir, 'screenshot-detail.png'), crop);
+          } else if (!fitsViewport && detailFits) {
+            detailScope = 'viewport';
+            fs.writeFileSync(path.join(cfg.outDir, 'screenshot-detail.png'), detail);
+          }
+        }
         firstRoute = current;
       }
     } catch (e) {
@@ -380,6 +393,6 @@ async function main() {
   } catch { /* the page is gone */ }
   await browser.close();
   forwarder.close();
-  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, captureScope, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
+  console.log('PRQ_RESULT ' + JSON.stringify({ status, steps, console: [...consoleLines.values()], captureError, captureIssue, captureScope, detailScope, trace, viewport: [w, h], route: cfg.route, capturedRoute: pageRoute, network, page: pageInfo }));
 }
 main().catch((e) => { console.log('PRQ_RESULT ' + JSON.stringify({ status: 'error', steps: [{ name: 'runner', status: 'error', error: String(e) }], console: [] })); });

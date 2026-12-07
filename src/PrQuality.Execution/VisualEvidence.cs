@@ -66,7 +66,9 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
         };
         var modelImages = images.Select((data, i) => new ModelImage("image/png", data, $"Ảnh {i + 1} · {actualRoute} · {scope}")).ToList();
         if (browse.DetailScreenshot is { } detail && modelImages.Count > 0)
-            modelImages.Add(new ModelImage("image/png", detail, "Ảnh chi tiết PNG 2× của vùng đang hiển thị trong ảnh 1"));
+            modelImages.Add(new ModelImage("image/png", detail, browse.DetailScope == "target"
+                ? "Ảnh PNG 2× của phần tử cần kiểm tra trong ảnh 1"
+                : "Ảnh PNG 2× của vùng đang hiển thị trong ảnh 1"));
         try
         {
             var result = await agents.RunStructuredAsync<VisualAnswer>(orgId, repoId, AgentRole.VisualInspector,
@@ -75,7 +77,7 @@ public sealed class VisualEvidenceInspector(AgentRunner agents)
                 "Select the first candidate that shows the intended page with loaded content (including a legitimate empty or error state if it is part of the test). " +
                 "An image with the visible defect under test can be usable evidence. Do not accept a spinner, skeleton, blank page or unrelated login screen. " +
                 "If the first is incomplete, inspect any other numbered candidate. Return unusable and candidate null if none is usable. " +
-                "An unnumbered 2× viewport image is supplementary detail for candidate 1. Use it to read small text and inspect the target region. " +
+                "An unnumbered 2× detail image is supplementary detail for candidate 1. Use it to read small text and inspect the target region. " +
                 "Never cite content outside the supplied coverage or treat unreadable details as a defect. " +
                 "For a usable image, report visible layout issues like clipping, overlap, off-screen controls, broken assets or a reproducible error state. " +
                 "Return issues=[] and put observations in observations. Return status issues if observations are present, otherwise ready. " +
