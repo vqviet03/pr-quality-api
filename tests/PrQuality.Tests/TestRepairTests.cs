@@ -82,5 +82,10 @@ public sealed class TestRepairTests(ConfiguredRunnerFactory f) : IClassFixture<C
         }));
         Assert.Equal("failed", product.GetProperty("status").GetString());
         Assert.Equal("product", Assert.Single(product.GetProperty("repairs").EnumerateArray()).GetProperty("cause").GetString());
+        // Counted only because it failed again, then compared with the pull request's base commit (which lacks that text too).
+        Assert.Equal([2, 2], product.GetProperty("reproduced").EnumerateArray().Select(x => x.GetInt32()));
+        var baseline = product.GetProperty("baseline");
+        Assert.Equal("fails_same", baseline.GetProperty("status").GetString());
+        Assert.Contains("có từ trước PR", baseline.GetProperty("detail").GetString());
     }
 }

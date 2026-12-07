@@ -164,6 +164,15 @@ public sealed class ReviewRunListener(ReviewDbContext db, Shared.Jobs.JobsDbCont
                 if (g.Code == GeneratedTests.Page) { screens.Add(new ReviewScreen(g.Name.Replace("[AI] ", ""), result.Status, result.EvidenceIds, result.Visual, result.Steps, result.ChecksStatus)); continue; }
                 if (findings.FirstOrDefault(f => f.Code == g.Code) is not { } f) continue;
                 var label = result.Status switch { "failed" => "Tái hiện khi chạy app", "passed" => "Chạy app không thấy lỗi", _ => "Không chạy được kịch bản" };
+                // Reproduced twice, and compared with the pull request's base commit: say whether this pull request caused it.
+                if (result.Status == "failed" && result.Baseline is { } baseline)
+                    label += baseline.Status switch
+                    {
+                        "passes" => " (lặp lại 2/2 lần; commit gốc đạt: do PR gây ra)",
+                        "fails_same" => " (lặp lại 2/2 lần; commit gốc cũng lỗi y vậy: lỗi có từ trước PR)",
+                        "fails_other" => " (lặp lại 2/2 lần; commit gốc lỗi khác)",
+                        _ => " (lặp lại 2/2 lần; chưa so được với commit gốc)",
+                    };
                 var ev = Json.Deserialize(f.EvidenceJson, new List<EvidenceRef>());
                 ev.Add(new EvidenceRef("run", run.Id, g.Id, $"{label}: {g.Name.Replace("[AI] ", "")}", result.Status, result.EvidenceIds, run.VersionLabel));
                 f.EvidenceJson = Json.Serialize(ev);
