@@ -355,10 +355,11 @@ public sealed class ScenarioExecutor(IRunner runner, ArtifactService artifacts, 
                         if (!inspection.Passed)
                             visual = visual with { Status = visual.Status == "unverified" ? "unverified" : "unusable", Caption = $"Chưa chụp được sau {attempt} lần: {visual.Caption}" };
                         await onLog("system", visual.Status is "issues" or "unusable" or "unverified" ? "warn" : "info", visual.Caption);
-                        if (status == "passed" && tags.Contains("PAGE") && (inspection.Image is null || visual.Status == "issues"))
+                        var blocking = (visual.Observations ?? []).Where(o => o.BlocksPass()).ToArray();
+                        if (status == "passed" && tags.Contains("PAGE") && (inspection.Image is null || blocking.Length > 0))
                         {
                             status = inspection.Image is null ? "error" : "failed";
-                            steps.Add(new StepResult("Kiểm tra ảnh", status, visual.Issues.Length == 0 ? visual.Caption : string.Join(" · ", visual.Issues)));
+                            steps.Add(new StepResult("Kiểm tra ảnh", status, blocking.Length == 0 ? visual.Caption : string.Join(" · ", blocking.Select(o => $"{o.Location} — {o.Description}"))));
                         }
                         if (inspection.Image is { } shot)
                             pending.Add(new("screenshot", $"{s.Name} · {visual.Route} · {viewport[0]}×{viewport[1]}.png", "image/png", shot, 30));

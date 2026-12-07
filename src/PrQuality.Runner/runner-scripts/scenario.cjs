@@ -284,7 +284,10 @@ async function main() {
   if (cfg.capture !== false && steps.some((step) => step.action === 'open' && step.status === 'passed')) {
     try {
       const ready = cfg.evidence?.readySelector || null;
-      const readiness = cfg.evidence ? await settle(dataMs, ready, 800) : null;
+      const failedUiAssertion = steps.some(step => step.status === 'failed' &&
+        ['expectText', 'expectHidden', 'expectVisibleInViewport'].includes(step.action));
+      const capturePage = failedUiAssertion && ready && !await page.locator(ready).first().isVisible();
+      const readiness = cfg.evidence ? await settle(dataMs, capturePage ? null : ready, 800) : null;
       captureError = readiness?.reason ?? null;
       captureIssue = readiness?.issue ?? null;
       const current = routeNow();
@@ -295,8 +298,9 @@ async function main() {
       }
       if (!captureError) {
         if (!current) throw new Error("Ảnh không thuộc ứng dụng đang kiểm thử.");
-        const capture = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
-        if (!capture && ready)
+        const target = cfg.evidence?.captureSelector ? page.locator(cfg.evidence.captureSelector).first() : null;
+        const capture = failedUiAssertion && target && !await target.isVisible() ? null : target;
+        if (!capture && ready && !capturePage)
           await page.locator(ready).first().scrollIntoViewIfNeeded({ timeout: remaining(8_000) });
         const options = { path: path.join(cfg.outDir, 'screenshot.png'), animations: 'disabled', timeout: remaining(8_000) };
         if (capture) await capture.screenshot(options);

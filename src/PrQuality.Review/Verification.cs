@@ -12,7 +12,7 @@ using PrQuality.Shared.Jobs;
 namespace PrQuality.Review;
 
 /// <summary>A screenshot set of one screen a review touched (desktop or phone), with the run's evidence ids.</summary>
-public sealed record ReviewScreen(string Name, string Status, List<Guid> EvidenceIds, VisualEvidence? Visual = null);
+public sealed record ReviewScreen(string Name, string Status, List<Guid> EvidenceIds, VisualEvidence? Visual = null, List<StepResult>? Steps = null);
 
 /// <summary>
 /// Running the project to check findings: the repository's Runbox environment (install, start, mocks) must exist. When it
