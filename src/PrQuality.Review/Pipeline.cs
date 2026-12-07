@@ -795,7 +795,7 @@ public sealed class ReviewHandler(ReviewDbContext db, ProjectsDbContext projects
             .Select(group => new PlanItem(group.Key, group.SelectMany(p => p.ScenarioIds ?? [])
                 .Where(id => scenarios.Any(s => s.Id == id)).Distinct().ToList(), group.First().Note)).ToList();
         // The agent's own tests, checked before anything runs.
-        var generated = generate ? GeneratedTests.Clean(output.Generated ?? [], codes.Concat(toReproduce.Select(f => f.Code)).Append(GeneratedTests.Page).ToHashSet(), rc) : [];
+        var generated = generate ? GeneratedTests.Clean(output.Generated ?? [], codes.Concat(toReproduce.Select(f => f.Code)).Append(GeneratedTests.Page).ToHashSet(), rc, review: true) : [];
         var visualTargets = reqs.Select(r => (r.Code, Purpose: r.Text))
             .Concat(toReproduce.Select(f => (f.Code, Purpose: $"{f.Title}: {f.Summary}")))
             .ToDictionary(x => x.Code, x => x.Purpose);
@@ -940,17 +940,16 @@ public static class GeneratedTests
     /// <summary>Code of a test that only opens a screen to capture it.</summary>
     public const string Page = "PAGE";
 
-    public static List<GeneratedScenario> Clean(IEnumerable<GeneratedTest> tests, HashSet<string> codes, RuntimeConfig rc)
+    public static List<GeneratedScenario> Clean(IEnumerable<GeneratedTest> tests, HashSet<string> codes, RuntimeConfig rc, bool review = false)
     {
         var list = new List<GeneratedScenario>();
-        var extra = 0;   // phone/desktop copies of screens, outside the limit
         foreach (var t in tests)
         {
-            if (list.Count - extra >= Max || !codes.Contains(t.Code) || string.IsNullOrWhiteSpace(t.Name)) continue;
+            if (list.Count >= Max || !codes.Contains(t.Code) || string.IsNullOrWhiteSpace(t.Name)) continue;
             // An interaction needs a reason tied to the change (a criterion, a finding, a suspicion about the changed code): no exploring beyond it.
             var interacts = t.Steps is { ValueKind: System.Text.Json.JsonValueKind.Array } ss && ss.EnumerateArray().Any(x => x.ValueKind == System.Text.Json.JsonValueKind.Object &&
                 x.TryGetProperty("action", out var a0) && a0.GetString() is "click" or "fill" or "select" or "expectDownload");
-            if (interacts && string.IsNullOrWhiteSpace(t.Reason)) continue;
+            if (review && interacts && string.IsNullOrWhiteSpace(t.Reason)) continue;
             var reason = t.Reason is { Length: > 0 } rs ? rs.Trim()[..Math.Min(400, rs.Trim().Length)] : null;
             var expected = t.Expected is { Length: > 0 } ex ? ex.Trim()[..Math.Min(400, ex.Trim().Length)] : null;
             var name = t.Name.Trim().Length > 120 ? t.Name.Trim()[..120] : t.Name.Trim();
@@ -979,17 +978,22 @@ public static class GeneratedTests
             var label = t.Kind == "playwright" && t.Role is { } role ? $"{name} · {role}" : name;
             var visual = t.VisualPurpose is { Length: > 0 } purpose ? purpose[..Math.Min(400, purpose.Length)] : null;
             list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label}", t.Kind, t.Kind == "command" ? t.Command!.Trim() : null, config, mocks.Count == 0 ? null : mocks, visual));
-            // A screen is captured on a desktop and on a phone: the other size is added (it does not count against the limit).
-            if (t.Code == Page && t.Kind == "playwright" && Json.Deserialize(config, new Dictionary<string, System.Text.Json.JsonElement>()) is { } pageCfg &&
-                pageCfg.TryGetValue("viewport", out var vpEl) && vpEl.GetArrayLength() == 2)
-            {
-                var other = vpEl[0].GetInt32() <= 480 ? new[] { 1280, 800 } : new[] { 390, 844 };
-                pageCfg["viewport"] = System.Text.Json.JsonSerializer.SerializeToElement(other);
-                var otherConfig = Json.Serialize(pageCfg);
-                if (!list.Any(g => g.Code == Page && g.ConfigJson == otherConfig) && ++extra > 0)
-                    list.Add(new GeneratedScenario(Guid.NewGuid(), t.Code, $"[AI] {label} · {other[0]}×{other[1]}", t.Kind, null, otherConfig, mocks.Count == 0 ? null : mocks, visual));
-            }
         }
+        // A screen is captured on a desktop and on a phone: when the agent asked for only one size, the other is added (outside the limit).
+        if (review)
+            foreach (var g in list.Where(g => g.Code == Page && g.Kind == "playwright").ToList())
+            {
+                var pageCfg = Json.Deserialize(g.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
+                if (!pageCfg.TryGetValue("viewport", out var vpEl) || vpEl.GetArrayLength() != 2) continue;
+                var phone = vpEl[0].GetInt32() <= 480;
+                var route = pageCfg.TryGetValue("route", out var r0) ? r0.GetRawText() : "";
+                if (list.Any(o => o.Code == Page && Json.Deserialize(o.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>()) is { } oc &&
+                        (oc.TryGetValue("route", out var r1) ? r1.GetRawText() : "") == route && oc.TryGetValue("viewport", out var v1) && v1.GetArrayLength() == 2 && (v1[0].GetInt32() <= 480) != phone))
+                    continue;
+                var other = phone ? new[] { 1280, 800 } : new[] { 390, 844 };
+                pageCfg["viewport"] = System.Text.Json.JsonSerializer.SerializeToElement(other);
+                list.Add(g with { Id = Guid.NewGuid(), Name = $"{g.Name} · {other[0]}px", ConfigJson = Json.Serialize(pageCfg) });
+            }
         return list;
     }
 

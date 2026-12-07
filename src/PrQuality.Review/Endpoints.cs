@@ -83,11 +83,16 @@ public static class ReviewEndpoints
         return list;
     }
 
-    private static async Task<List<object>> TestCases(Finding f, ExecutionDbContext execution)
+    private static async Task<List<object>> TestCases(Finding f, ExecutionDbContext execution, ArtifactService artifacts, Guid userId)
     {
         var items = new List<object>();
         foreach (var (e, run, test) in await TestCaseSources(f, execution))
         {
+            // The evidence of this test: screenshots, the marked page, the video, step frames and logs, with links that expire.
+            var res0 = Json.Deserialize(run.ResultsJson, new List<ScenarioResult>()).FirstOrDefault(r => r.ScenarioId == test.Id);
+            var fileIds = (res0?.EvidenceIds ?? e.ArtifactIds).Concat(res0?.Steps.Where(s => s.Frame is not null).Select(s => s.Frame!.Value) ?? []).ToList();
+            var files = await execution.Artifacts.AsNoTracking().Where(a => fileIds.Contains(a.Id)).ToListAsync();
+            var evidenceFiles = files.Select(a => new { a.Id, a.Kind, a.Name, expired = a.ExpiresAt < DateTimeOffset.UtcNow, url = a.ExpiresAt < DateTimeOffset.UtcNow ? null : artifacts.SignedUrl(a, userId) }).ToList();
             var cfg = Json.Deserialize(test.ConfigJson, new Dictionary<string, System.Text.Json.JsonElement>());
             string? Str(string key) => cfg.TryGetValue(key, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
             var result = Json.Deserialize(run.ResultsJson, new List<ScenarioResult>()).FirstOrDefault(r => r.ScenarioId == test.Id);
@@ -101,7 +106,7 @@ public static class ReviewEndpoints
                 steps = cfg.TryGetValue("steps", out var st) && st.ValueKind == System.Text.Json.JsonValueKind.Array ? st : (System.Text.Json.JsonElement?)null,
                 status = result?.Status ?? run.Status, actual = failing is null ? (result?.Status == "passed" ? "Đạt như mong đợi." : null) : $"{failing.Name}: {failing.Error ?? failing.Status}",
                 results = result?.Steps, evidenceIds = result?.EvidenceIds ?? e.ArtifactIds, visual = result?.Visual,
-                reproduced = result?.Reproduced, baseline = result?.Baseline, repairs = result?.Repairs,
+                reproduced = result?.Reproduced, baseline = result?.Baseline, repairs = result?.Repairs, files = evidenceFiles,
             });
         }
         return items;
@@ -365,11 +370,11 @@ public static class ReviewEndpoints
 
         // The tests that reproduce a finding, as test cases a person can read and run again: why the test exists, its steps, what
         // should happen, what happened, how sure the result is (repeated, compared with the base commit, repaired) and the evidence.
-        g.MapGet("/findings/{id:guid}/testcases", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution) =>
+        g.MapGet("/findings/{id:guid}/testcases", async (Guid id, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth, ExecutionDbContext execution, ArtifactService artifacts, ICurrentUser user) =>
         {
             var f = await db.Findings.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id) ?? throw AppException.NotFoundOrForbidden("phát hiện");
             await LoadPr(f.PrId, projects, auth);
-            return Ok(new { items = await TestCases(f, execution) });
+            return Ok(new { items = await TestCases(f, execution, artifacts, user.UserId) });
         });
 
         g.MapPost("/findings/{id:guid}/testcases/{scenarioId:guid}/rerun", async (Guid id, Guid scenarioId, ReviewDbContext db, ProjectsDbContext projects, RepoAuthorizer auth,

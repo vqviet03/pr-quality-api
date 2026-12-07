@@ -541,6 +541,8 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
     public const int MaxPageRepairsPerRun = 4;
     /// <summary>Diagnoses of failed AI-written tests per run (each scenario gets at most <see cref="TestDoctor.MaxAttempts"/> runs).</summary>
     public const int MaxTestRepairsPerRun = 12;
+    /// <summary>Runs of a solution check (old code vs the fix): their tests are expected to fail on the old code, so they are compared, not repaired.</summary>
+    private static bool SolutionCheck(Run run) => run.SolutionId is not null || run.TriggeredBy.StartsWith("kiểm tra ", StringComparison.Ordinal);
 
     private static string PublicMocks(RuntimeConfig rc) => Json.Serialize(rc.Mocks.Select(m => new
     {
@@ -814,7 +816,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
                 // An AI-written test that still fails: suspect the test before the product. The agent reads the failure, corrects the test
                 // (never loosening it) and runs it again, up to TestDoctor.MaxAttempts runs, stopping when the same failure comes back after a
                 // change. A test that never ran cleanly is "not verified", never a product bug; only a sound test that fails is.
-                if (scenario is not null && !privateRun && r.Status != "passed")
+                if (scenario is not null && !privateRun && !SolutionCheck(run) && r.Status != "passed")
                 {
                     var attempts = new List<TestRepairAttempt>();
                     var current = s;
@@ -905,7 +907,7 @@ public sealed class RunVerifyHandler(ExecutionDbContext db, ProjectsDbContext pr
             if (cp.Done.Count != ids.Count || !ids.ToHashSet().SetEquals(cp.Done.Select(d => d.ScenarioId)))
                 throw new InvalidOperationException("Lượt chạy chưa có đủ kết quả cho các kịch bản đã yêu cầu.");
             // A failing AI-written test is a finding only when it fails again, and it is the pull request's only when the base commit passes it.
-            if (!privateRun && needsApp && run.SolutionId is null && generated.Count > 0 && cp.Done.Any(d => d.Status == "failed" && generated.Any(g => g.Id == d.ScenarioId)))
+            if (!privateRun && needsApp && !SolutionCheck(run) && generated.Count > 0 && cp.Done.Any(d => d.Status == "failed" && generated.Any(g => g.Id == d.ScenarioId)))
             {
                 var oldWs = ws;
                 await ConfirmFailuresAsync(run, repo, ws, rc, generated, cp.Done, OnEvent, OnOutput, () => { ws = ""; return runner.DestroyAsync(oldWs, CancellationToken.None); }, ct);

@@ -25,7 +25,7 @@ public sealed class TestCaseTests(ApiFactory f) : IClassFixture<ApiFactory>
                 Reason: "F-01: nút Lưu mới thêm trong PR", Expected: "Hiện thông báo Đã lưu"),
             new GeneratedTest(GeneratedTests.Page, "Trang chủ", "playwright", "/", [1280, 800], null, null, null, null, null, null, null, null, null),
         };
-        var clean = GeneratedTests.Clean(tests, ["F-01", GeneratedTests.Page], rc);
+        var clean = GeneratedTests.Clean(tests, ["F-01", GeneratedTests.Page], rc, review: true);
         Assert.DoesNotContain(clean, g => g.Name.Contains("Không lý do"));
         var kept = Assert.Single(clean, g => g.Name.Contains("Có lý do"));
         Assert.Contains("\"reason\":\"F-01: nút Lưu mới thêm trong PR\"", kept.ConfigJson);

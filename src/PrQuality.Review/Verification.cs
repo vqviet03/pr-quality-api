@@ -107,7 +107,7 @@ public sealed class VerifyFindingsHandler(ReviewDbContext db, ProjectsDbContext 
         var res = planned.Last;
         await code.RecordReadsAsync(res.RunId, tools.Reads, ct);
         var output = planned.Value.ToOutput();
-        var generated = GeneratedTests.Clean(output.Generated, findings.Select(f => f.Code).Append(GeneratedTests.Page).ToHashSet(), rc);
+        var generated = GeneratedTests.Clean(output.Generated, findings.Select(f => f.Code).Append(GeneratedTests.Page).ToHashSet(), rc, review: true);
         generated = generated.Select(g => findings.FirstOrDefault(f => f.Code == g.Code) is { } finding
             ? g with { VisualPurpose = $"{finding.Code} · {finding.Title}: {finding.Summary} · {g.VisualPurpose}".TrimEnd(' ', '·') }
             : g).ToList();
